@@ -5,7 +5,7 @@
 
 import React, { useEffect, useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
-import { SalesCharts } from "../components/SalesCharts";
+import { SalesCharts } from "../components/SalesChart";
 import { DashboardStats } from "../components/DashboardStats";
 import { InteractiveFilters } from "../components/InteractiveFilters";
 import { ComparisonMetrics } from "../components/ComparisonMetrics";
@@ -16,7 +16,6 @@ import { Scale, CalendarRange, ArrowLeftRight, Activity } from "lucide-react";
 import { ExportButton } from "../components/ExportButton";
 
 import { PageWrapper } from "../components/layout/PageWrapper";
-import { PageLoader } from "../components/ui/PageLoader";
 
 export const Analytics: React.FC = () => {
   const { 
@@ -51,9 +50,7 @@ export const Analytics: React.FC = () => {
     }
   }, [rawText, navigate, isProcessing]);
 
-  if (!rawText.trim()) {
-    return <PageLoader variant="contained" />;
-  }
+  if (!rawText.trim() && !isProcessing) return null;
 
   return (
     <PageWrapper className="space-y-8">

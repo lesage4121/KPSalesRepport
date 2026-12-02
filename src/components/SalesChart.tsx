@@ -1,230 +1,355 @@
-import React, { useState, useMemo } from 'react';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, LineChart, Line } from 'recharts';
-import { Calendar, TrendingUp, BarChart3, Activity } from 'lucide-react';
-import { SalesData } from '../types';
-import { CurrencyService } from '../services/CurrencyService';
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
-interface SalesChartProps {
-  data: SalesData[];
-  displayCurrency: string;
+import React, { useMemo, useState } from "react";
+import { StationReport } from "../types";
+import { SingleTaxExplanationModal } from "./SingleTaxExplanationModal";
+import { 
+  BarChart, 
+  Bar, 
+  XAxis, 
+  YAxis, 
+  Tooltip, 
+  ResponsiveContainer, 
+  Cell, 
+  LineChart, 
+  Line, 
+  CartesianGrid 
+} from "recharts";
+import { 
+  Landmark,
+  LayoutGrid,
+  Activity,
+  MonitorCheck
+} from "lucide-react";
+import { Skeleton } from "./ui/Skeleton";
+import { Donut3DChart } from "./ui/Donut3DChart";
+
+interface SalesChartsProps {
+  reports: StationReport[];
+  selectedCurrency: string; // The filtered currency or first available
+  loading?: boolean;
 }
 
-type ChartPeriod = 'day' | 'week' | 'month';
-type ChartType = 'bar' | 'line';
+const COLORS = ["#4F46E5", "#06B6D4", "#F59E0B", "#10B981", "#EC4899", "#8B5CF6", "#EF4444"];
 
-export const SalesChart: React.FC<SalesChartProps> = ({ data, displayCurrency }) => {
-  const [period, setPeriod] = useState<ChartPeriod>('day');
-  const [chartType, setChartType] = useState<ChartType>('bar');
+export const SalesCharts: React.FC<SalesChartsProps> = ({ reports, selectedCurrency, loading = false }) => {
+  const activeReports = useMemo(() => reports.filter(r => !r.isEmpty), [reports]);
+  const [selectedTaxItem, setSelectedTaxItem] = useState<{ code: string; amount: number; currency: string } | null>(null);
 
-  const chartData = useMemo(() => {
-    const groupedData = new Map<string, { total: number; totalHT: number; count: number }>();
-
-    data.forEach(item => {
-      let key: string;
-      const date = new Date(item.date.split('/').reverse().join('-'));
-      
-      switch (period) {
-        case 'day':
-          key = item.date;
-          break;
-        case 'week':
-          const weekStart = new Date(date);
-          weekStart.setDate(date.getDate() - date.getDay());
-          key = `Semaine du ${weekStart.toLocaleDateString('fr-FR')}`;
-          break;
-        case 'month':
-          key = `${date.toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' })}`;
-          break;
-        default:
-          key = item.date;
-      }
-
-      const convertedTotal = CurrencyService.convertAmount(item.totalAmount, item.currency, displayCurrency);
-      const convertedHT = CurrencyService.convertAmount(item.totalHt, item.currency, displayCurrency);
-
-      if (groupedData.has(key)) {
-        const existing = groupedData.get(key)!;
-        existing.total += convertedTotal;
-        existing.totalHT += convertedHT;
-        existing.count += 1;
-      } else {
-        groupedData.set(key, {
-          total: convertedTotal,
-          totalHT: convertedHT,
-          count: 1
-        });
+  // Determine standard currency for chart
+  const currencyToAnalyze = useMemo(() => {
+    if (selectedCurrency && selectedCurrency !== "ALL") return selectedCurrency;
+    
+    // Fallback to currency with highest volume
+    const counts: Record<string, number> = {};
+    activeReports.forEach(r => {
+      r.currencyBlocks.forEach(b => {
+        counts[b.currency] = (counts[b.currency] || 0) + b.amountTotal;
+      });
+    });
+    let maxCur = "XOF";
+    let maxVal = 0;
+    Object.entries(counts).forEach(([cur, val]) => {
+      if (val > maxVal) {
+        maxVal = val;
+        maxCur = cur;
       }
     });
+    return maxCur;
+  }, [activeReports, selectedCurrency]);
 
-    return Array.from(groupedData.entries())
-      .map(([date, values]) => ({
-        date,
-        total: Math.round(values.total * 100) / 100,
-        totalHT: Math.round(values.totalHT * 100) / 100,
-        count: values.count
-      }))
-      .sort((a, b) => {
-        if (period === 'day') {
-          const dateA = new Date(a.date.split('/').reverse().join('-'));
-          const dateB = new Date(b.date.split('/').reverse().join('-'));
-          return dateA.getTime() - dateB.getTime();
+  // 1. DATA FOR STATION BAR-CHART
+  // Sum sales in selected currency by station
+  const stationChartData = useMemo(() => {
+    const stationMap: Record<string, number> = {};
+    activeReports.forEach(rep => {
+      rep.currencyBlocks.forEach(block => {
+        if (block.currency === currencyToAnalyze) {
+          stationMap[rep.stationName] = (stationMap[rep.stationName] || 0) + block.amountTotal;
         }
-        return a.date.localeCompare(b.date);
       });
-  }, [data, period, displayCurrency]);
+    });
 
-  const CustomTooltip = ({ active, payload, label }: any) => {
-    if (active && payload && payload.length) {
-      return (
-        <div className="bg-white p-4 border border-gray-200 rounded-lg shadow-lg">
-          <p className="font-semibold text-gray-800 mb-2">{label}</p>
-          <div className="space-y-1">
-            <p className="text-asky-blue">
-              <span className="font-medium">Total TTC:</span> {CurrencyService.formatAmount(payload[0].value, displayCurrency)}
-            </p>
-            <p className="text-asky-orange">
-              <span className="font-medium">Total HT:</span> {CurrencyService.formatAmount(payload[1]?.value || 0, displayCurrency)}
-            </p>
-            <p className="text-gray-600">
-              <span className="font-medium">Transactions:</span> {payload[0].payload.count}
-            </p>
+    return Object.entries(stationMap)
+      .map(([name, total]) => ({ name, Ventes: parseFloat(total.toFixed(2)) }))
+      .sort((a, b) => b.Ventes - a.Ventes)
+      .slice(0, 8); // Top 8
+  }, [activeReports, currencyToAnalyze]);
+
+  // 2. DATA FOR PERIOD TREND LINE-CHART
+  // Sum sales in selected currency by date code
+  const trendChartData = useMemo(() => {
+    const trendMap: Record<string, number> = {};
+    activeReports.forEach(rep => {
+      rep.currencyBlocks.forEach(block => {
+        if (block.currency === currencyToAnalyze) {
+          trendMap[rep.dateStr] = (trendMap[rep.dateStr] || 0) + block.amountTotal;
+        }
+      });
+    });
+
+    const datesOrdered = ["01JUN", "02JUN", "03JUN", "04JUN", "05JUN", "06JUN", "07JUN", "08JUN"];
+    return datesOrdered
+      .map(date => ({
+        name: date,
+        Ventes: parseFloat((trendMap[date] || 0).toFixed(2))
+      }))
+      .filter(d => d.Ventes > 0);
+  }, [activeReports, currencyToAnalyze]);
+
+  const EXCHANGE_RATES_TO_XOF: Record<string, number> = {
+    XOF: 1,
+    XAF: 1,
+    USD: 600,
+    EUR: 655.957,
+    NGN: 0.4,
+    GHS: 40,
+    KES: 4.5,
+    CVE: 5.95,
+  };
+
+  // 3. DATA FOR PAYMENT METHODS PIE-CHART
+  const paymentChartData = useMemo(() => {
+    const methodMap: Record<string, number> = {};
+    const FRIENDLY_METHODS: Record<string, string> = {
+      CA: "Cash",
+      ET: "E-Ticket / CC",
+      CK: "Cheque",
+      IN: "Invoicing",
+      MO: "Mobile Money",
+      MM: "Mobile Money",
+      OM: "Mobile Money",
+      XX: "Other / Rectif"
+    };
+
+    activeReports.forEach(rep => {
+      rep.currencyBlocks.forEach(block => {
+        const rate = EXCHANGE_RATES_TO_XOF[block.currency] || 1;
+        block.sales.forEach(row => {
+          const key = FRIENDLY_METHODS[row.method] || `Other (${row.method})`;
+          methodMap[key] = (methodMap[key] || 0) + (row.totalAmount * rate);
+        });
+      });
+    });
+
+    return Object.entries(methodMap)
+      .map(([name, value]) => ({ name, value: Math.round(value) }))
+      .sort((a, b) => b.value - a.value)
+      .filter(d => d.value > 0);
+  }, [activeReports]);
+
+  // 4. DATA FOR TAX BREAKDOWN
+  const taxBreakdownData = useMemo(() => {
+    const taxMap: Record<string, number> = {};
+    activeReports.forEach(rep => {
+      rep.currencyBlocks.forEach(block => {
+        if (block.currency === currencyToAnalyze) {
+          block.taxes.forEach(t => {
+            taxMap[t.code] = (taxMap[t.code] || 0) + t.amount;
+          });
+        }
+      });
+    });
+
+    return Object.entries(taxMap)
+      .map(([tax, total]) => ({ tax, total: parseFloat(total.toFixed(2)) }))
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 10);
+  }, [activeReports, currencyToAnalyze]);
+
+  if (loading) {
+    return (
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+        {[1, 2, 3, 4].map((i) => (
+          <div key={i} className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm h-[320px] flex flex-col">
+            <div className="flex items-center justify-between mb-6">
+              <div className="flex items-center gap-2">
+                <Skeleton className="h-5 w-5 rounded-md" />
+                <Skeleton className="h-4 w-32" />
+              </div>
+              <Skeleton className="h-3 w-20" />
+            </div>
+            <div className="flex-1 w-full bg-slate-50/50 rounded-xl relative overflow-hidden">
+               <Skeleton className="absolute inset-x-4 bottom-4 top-12 rounded-lg" variant="shimmer" />
+            </div>
           </div>
+        ))}
+      </div>
+    );
+  }
+
+  const CustomBarTooltip = ({ active, payload, label }: any) => {
+    if (active && payload && payload.length) {
+      const totalSales = stationChartData.reduce((sum, item) => sum + item.Ventes, 0);
+      return (
+        <div className="bg-slate-900 text-white p-3 rounded-xl shadow-xl border border-slate-800 text-xs">
+          <p className="font-bold mb-1 text-indigo-400">{label}</p>
+          <p className="flex justify-between gap-4 font-mono">
+            <span>Sales:</span>
+            <span>{payload[0].value.toLocaleString()} {currencyToAnalyze}</span>
+          </p>
+          <p className="flex justify-between gap-4 font-mono text-slate-400 border-t border-slate-800 mt-1 pt-1">
+            <span>Contribution:</span>
+            <span>{((payload[0].value / totalSales) * 100).toFixed(1)}%</span>
+          </p>
         </div>
       );
     }
     return null;
   };
 
-  if (data.length === 0) {
-    return (
-      <div className="bg-white rounded-xl shadow-lg p-8 text-center">
-        <TrendingUp className="w-12 h-12 text-gray-400 mx-auto mb-4" />
-        <h3 className="text-lg font-medium text-gray-900 mb-2">Aucune donnée pour le graphique</h3>
-        <p className="text-gray-500">Importez des données pour voir l'évolution des ventes.</p>
-      </div>
-    );
-  }
+  const formatYAxis = (value: number) => {
+    if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+    if (value >= 1_000) return `${(value / 1_000).toFixed(0)}k`;
+    return value.toString();
+  };
 
   return (
-    <div className="bg-white rounded-xl shadow-lg overflow-hidden">
-      {/* Header */}
-      <div className="bg-gradient-to-r from-asky-blue to-blue-700 text-white p-6">
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+      <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
         <div className="flex items-center justify-between mb-4">
-          <div className="flex items-center gap-3">
-            <TrendingUp className="w-6 h-6" />
-            <h2 className="text-xl font-semibold">Évolution des Ventes</h2>
-          </div>
           <div className="flex items-center gap-2">
-            <span className="text-sm text-blue-100">Devise d'affichage: {displayCurrency}</span>
+            <LayoutGrid className="w-5 h-5 text-indigo-600" />
+            <h4 className="font-semibold text-slate-800 text-sm">Top Stations ({currencyToAnalyze})</h4>
           </div>
+          <p className="text-slate-400 text-xs font-mono">Sales Volume</p>
         </div>
-
-        {/* Controls */}
-        <div className="flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
-            <Calendar className="w-4 h-4" />
-            <span className="text-sm">Période:</span>
-            <div className="flex bg-white/10 rounded-lg p-1">
-              {[
-                { key: 'day', label: 'Jour', icon: Calendar },
-                { key: 'week', label: 'Semaine', icon: Calendar },
-                { key: 'month', label: 'Mois', icon: Calendar }
-              ].map(({ key, label, icon: Icon }) => (
-                <button
-                  key={key}
-                  onClick={() => setPeriod(key as ChartPeriod)}
-                  className={`px-3 py-1 rounded text-sm transition-colors ${
-                    period === key
-                      ? 'bg-white text-asky-blue font-medium'
-                      : 'text-white hover:bg-white/20'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4" />
-            <span className="text-sm">Type:</span>
-            <div className="flex bg-white/10 rounded-lg p-1">
-              {[
-                { key: 'bar', label: 'Barres', icon: BarChart3 },
-                { key: 'line', label: 'Courbe', icon: TrendingUp }
-              ].map(({ key, label, icon: Icon }) => (
-                <button
-                  key={key}
-                  onClick={() => setChartType(key as ChartType)}
-                  className={`px-3 py-1 rounded text-sm transition-colors flex items-center gap-1 ${
-                    chartType === key
-                      ? 'bg-white text-asky-blue font-medium'
-                      : 'text-white hover:bg-white/20'
-                  }`}
-                >
-                  <Icon className="w-3 h-3" />
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Chart */}
-      <div className="p-6">
-        <div className="h-96">
-          <ResponsiveContainer width="100%" height="100%">
-            {chartType === 'bar' ? (
-              <BarChart data={chartData} margin={{ top: 20, right: 30, left: 20, bottom: 5 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-                <XAxis 
-                  dataKey="date" 
-                  stroke="#666"
-                  fontSize={12}
-                  angle={-45}
-                  textAnchor="end"
-                  height={80}
-                />
-                <YAxis stroke="#666" fontSize={12} />
-                <Tooltip content={<CustomTooltip />} />
-                <Bar dataKey="total" fill="#1e40af" name="Total TTC" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="totalHT" fill="#ea580c" name="Total HT" radius={[4, 4, 0, 0]} />
+        <div className="h-64">
+          {stationChartData.length > 0 ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={stationChartData} margin={{ left: -10, right: 10, top: 10, bottom: 5 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9" vertical={false} />
+                <XAxis dataKey="name" tick={{ fontSize: 10, fill: "#64748B" }} tickLine={false} axisLine={false} />
+                <YAxis tickFormatter={formatYAxis} tick={{ fontSize: 10, fill: "#64748B" }} tickLine={false} axisLine={false} />
+                <Tooltip content={<CustomBarTooltip />} />
+                <Bar dataKey="Ventes" fill="#4F46E5" radius={[6, 6, 0, 0]} maxBarSize={45}>
+                  {stationChartData.map((entry, index) => (
+                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                  ))}
+                </Bar>
               </BarChart>
-            ) : (
-              <LineChart data={chartData} margin={{ top: 20, right: 30, left: 20, bottom: 5 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#f0f0f0" />
-                <XAxis 
-                  dataKey="date" 
-                  stroke="#666"
-                  fontSize={12}
-                  angle={-45}
-                  textAnchor="end"
-                  height={80}
-                />
-                <YAxis stroke="#666" fontSize={12} />
-                <Tooltip content={<CustomTooltip />} />
-                <Line 
-                  type="monotone" 
-                  dataKey="total" 
-                  stroke="#1e40af" 
-                  strokeWidth={3}
-                  dot={{ fill: '#1e40af', strokeWidth: 2, r: 4 }}
-                  name="Total TTC"
-                />
-                <Line 
-                  type="monotone" 
-                  dataKey="totalHT" 
-                  stroke="#ea580c" 
-                  strokeWidth={3}
-                  dot={{ fill: '#ea580c', strokeWidth: 2, r: 4 }}
-                  name="Total HT"
-                />
-              </LineChart>
-            )}
-          </ResponsiveContainer>
+            </ResponsiveContainer>
+          ) : (
+            <div className="h-full flex items-center justify-center text-slate-400 text-xs">
+              No data to display for this currency.
+            </div>
+          )}
         </div>
       </div>
+
+      <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <Activity className="w-5 h-5 text-cyan-600" />
+            <h4 className="font-semibold text-slate-800 text-sm">Sales Evolution ({currencyToAnalyze})</h4>
+          </div>
+          <p className="text-slate-400 text-xs font-mono">June 2026 Time Audit</p>
+        </div>
+        <div className="h-64">
+          {trendChartData.length > 0 ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={trendChartData} margin={{ left: -10, right: 10, top: 10, bottom: 5 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9" vertical={false} />
+                <XAxis dataKey="name" tick={{ fontSize: 10, fill: "#64748B" }} tickLine={false} axisLine={false} />
+                <YAxis tickFormatter={formatYAxis} tick={{ fontSize: 10, fill: "#64748B" }} tickLine={false} axisLine={false} />
+                <Tooltip
+                  formatter={(val: any) => [`${val.toLocaleString()} ${currencyToAnalyze}`, "Sales"]}
+                  contentStyle={{ backgroundColor: "#1E293B", borderRadius: "12px", border: "none", color: "#FFF" }}
+                />
+                <Line type="monotone" dataKey="Ventes" stroke="#06B6D4" strokeWidth={3} dot={{ r: 4, stroke: "#FFF", strokeWidth: 2, fill: "#06B6D4" }} activeDot={{ r: 6 }} />
+              </LineChart>
+            </ResponsiveContainer>
+          ) : (
+            <div className="h-full flex items-center justify-center text-slate-400 text-xs">
+              No history for this currency.
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-white dark:bg-[#1F1209] p-5 rounded-2xl border border-slate-100 dark:border-[#4C2812] shadow-sm">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <MonitorCheck className="w-5 h-5 text-amber-600" />
+            <h4 className="font-semibold text-slate-800 dark:text-[#FAF7F2] text-sm">Payment Modes (Consolidated XOF)</h4>
+          </div>
+          <p className="text-slate-400 dark:text-[#DECAB1] text-xs font-mono">Global Revenue Distribution</p>
+        </div>
+        <Donut3DChart
+          data={paymentChartData.map((item, idx) => ({
+            name: item.name,
+            value: item.value,
+            color: COLORS[idx % COLORS.length],
+          }))}
+          valueFormatter={(v) => `${v.toLocaleString()} FCFA`}
+          centerLabel="Total XOF"
+          centerValue={formatYAxis(
+            paymentChartData.reduce((sum, item) => sum + item.value, 0)
+          )}
+          emptyText="No recorded sales."
+          heightClass="h-64"
+          legendLayout="right"
+        />
+      </div>
+
+      <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-sm">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <Landmark className="w-5 h-5 text-emerald-600" />
+            <h4 className="font-semibold text-slate-800 text-sm">Top Tax Breakdown ({currencyToAnalyze})</h4>
+          </div>
+          <p className="text-slate-400 text-xs font-mono">Air Travel Fiscal Declaration</p>
+        </div>
+        <div className="h-64 flex flex-col justify-between">
+          {taxBreakdownData.length > 0 ? (
+            <div className="space-y-2.5 overflow-y-auto max-h-full pr-1.5">
+              {taxBreakdownData.map((item, index) => {
+                const maxVal = taxBreakdownData[0]?.total || 1;
+                const percent = Math.max(2, (item.total / maxVal) * 100);
+                return (
+                  <div 
+                    key={item.tax} 
+                    onClick={() => setSelectedTaxItem({ code: item.tax, amount: item.total, currency: currencyToAnalyze })}
+                    className="group cursor-pointer hover:bg-indigo-50/40 p-2.5 rounded-xl border border-transparent hover:border-indigo-150 transition-all duration-150 select-none active:scale-97"
+                  >
+                    <div className="flex justify-between items-center mb-1.5 text-slate-700">
+                      <span className="font-bold bg-slate-100 group-hover:bg-indigo-100 group-hover:text-indigo-750 text-[10px] px-1.5 py-0.5 rounded-md font-mono transition-colors">
+                        Tax {item.tax}
+                      </span>
+                      <span className="font-mono text-slate-600 font-bold group-hover:text-indigo-950 transition-colors">
+                        {item.total.toLocaleString("en-US")} {currencyToAnalyze}
+                      </span>
+                    </div>
+                    <div className="w-full bg-slate-50 group-hover:bg-indigo-50/50 h-2 rounded-full overflow-hidden transition-colors">
+                      <div
+                        className="bg-emerald-500 group-hover:bg-indigo-600 h-full rounded-full transition-all duration-500"
+                        style={{ width: `${percent}%` }}
+                      ></div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="h-full flex items-center justify-center text-slate-400 text-xs">
+              No tax components for this currency.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {selectedTaxItem && (
+        <SingleTaxExplanationModal
+          isOpen={true}
+          onClose={() => setSelectedTaxItem(null)}
+          taxCode={selectedTaxItem.code}
+          amount={selectedTaxItem.amount}
+          currency={selectedTaxItem.currency}
+        />
+      )}
     </div>
   );
 };
