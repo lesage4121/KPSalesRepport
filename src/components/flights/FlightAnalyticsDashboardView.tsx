@@ -256,7 +256,29 @@ export const FlightAnalyticsDashboardView: React.FC<
     return aggregateManifestFlights(bucket).flights;
   }, [savedRecords, activeManifest]);
 
-  // Filter options derived from baseFlights + Tab 1 flightStatusDetails
+  const effectiveScheduleSegments = useMemo(() => {
+    const activeSegs = scheduleData?.segments || [];
+    if (storedScheduleSegments.length === 0) return activeSegs;
+    const seen = new Set<string>();
+    const combined: FlightSegment[] = [];
+    const pushSeg = (s: FlightSegment) => {
+      const k = `${normalizeDcsFlightDate(s.date)}|${normalizeStatusFlightNumber(
+        s.flightNumber
+      )}|${(s.origin || "").trim().toUpperCase()}|${(
+        s.destination || ""
+      )
+        .trim()
+        .toUpperCase()}|${s.carrierType}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      combined.push(s);
+    };
+    for (const s of activeSegs) pushSeg(s);
+    for (const s of storedScheduleSegments) pushSeg(s);
+    return combined;
+  }, [scheduleData, storedScheduleSegments]);
+
+  // Filter options derived from baseFlights + schedule + Tab 1 flightStatusDetails
   const filterMeta = useMemo(() => {
     const dateMap = new Map<string, number>();
     const fnSet = new Set<string>();
@@ -282,6 +304,32 @@ export const FlightAnalyticsDashboardView: React.FC<
       }
     }
 
+    const hasKpSched = effectiveScheduleSegments.some(
+      (s) => s.carrierType !== "CODESHARE"
+    );
+    for (const s of effectiveScheduleSegments) {
+      if (hasKpSched && s.carrierType === "CODESHARE") continue;
+      const dk = normalizeDcsFlightDate(s.date);
+      if (dk) dateMap.set(dk, getDcsFlightDateSortOrder(dk));
+      const fn = normalizeStatusFlightNumber(s.flightNumber);
+      if (fn) fnSet.add(fn);
+      const orig = (s.origin || "").trim().toUpperCase();
+      if (orig) originSet.add(orig);
+    }
+
+    for (const d of flightStatusDetails) {
+      const dk = normalizeDcsFlightDate(d.date);
+      if (dk) dateMap.set(dk, getDcsFlightDateSortOrder(dk));
+      const fn = normalizeStatusFlightNumber(d.flightNumber);
+      if (fn) fnSet.add(fn);
+      const orig = (d.origin || "").trim().toUpperCase();
+      if (orig) originSet.add(orig);
+      if (d.registration) {
+        const eq = d.aircraftType || "ACFT";
+        regOrEqSet.set(`REG:${d.registration}`, `${d.registration} (${eq})`);
+      }
+    }
+
     const datesAsc = Array.from(dateMap.entries())
       .sort((a, b) => a[1] - b[1])
       .map(([d, sortOrder]) => ({ date: d, sortOrder }));
@@ -295,7 +343,7 @@ export const FlightAnalyticsDashboardView: React.FC<
       .sort((a, b) => a.label.localeCompare(b.label));
 
     return { datesAsc, datesDesc, flightNumbers, origins, aircraftOptions };
-  }, [baseFlights, flightStatusDetails]);
+  }, [baseFlights, effectiveScheduleSegments, flightStatusDetails]);
 
   const availableIsoDates = useMemo(() => {
     const out = new Set<string>();
@@ -303,8 +351,16 @@ export const FlightAnalyticsDashboardView: React.FC<
       const iso = dcsDateToIso(f.date, f.extractedYear);
       if (iso) out.add(iso);
     }
+    for (const s of effectiveScheduleSegments) {
+      const iso = dcsDateToIso(s.date);
+      if (iso) out.add(iso);
+    }
+    for (const d of flightStatusDetails) {
+      const iso = dcsDateToIso(d.date);
+      if (iso) out.add(iso);
+    }
     return Array.from(out).sort();
-  }, [baseFlights]);
+  }, [baseFlights, effectiveScheduleSegments, flightStatusDetails]);
 
   // Default Analytics Du / Au date fields to the latest available day
   useEffect(() => {
@@ -392,37 +448,102 @@ export const FlightAnalyticsDashboardView: React.FC<
     flightStatusDetails,
   ]);
 
-  const effectiveScheduleSegments = useMemo(() => {
-    const activeSegs = scheduleData?.segments || [];
-    if (storedScheduleSegments.length === 0) return activeSegs;
-    const seen = new Set<string>();
-    const combined: FlightSegment[] = [];
-    const pushSeg = (s: FlightSegment) => {
-      const k = `${normalizeDcsFlightDate(s.date)}|${normalizeStatusFlightNumber(
-        s.flightNumber
-      )}|${(s.origin || "").trim().toUpperCase()}|${(
-        s.destination || ""
-      )
-        .trim()
-        .toUpperCase()}|${s.carrierType}`;
-      if (seen.has(k)) return;
-      seen.add(k);
-      combined.push(s);
-    };
-    for (const s of activeSegs) pushSeg(s);
-    for (const s of storedScheduleSegments) pushSeg(s);
-    return combined;
-  }, [scheduleData, storedScheduleSegments]);
+  const scopedScheduleSegments = useMemo(() => {
+    return effectiveScheduleSegments.filter((s) => {
+      const dk = normalizeDcsFlightDate(s.date);
+      const sortOrder = getDcsFlightDateSortOrder(dk);
+      if (effectiveDateRange.active) {
+        if (
+          sortOrder < effectiveDateRange.minOrder ||
+          sortOrder > effectiveDateRange.maxOrder
+        ) {
+          return false;
+        }
+      }
+      const fn = normalizeStatusFlightNumber(s.flightNumber);
+      if (flightFilter !== "ALL" && fn !== flightFilter) return false;
+      const orig = (s.origin || "").trim().toUpperCase();
+      if (originFilter !== "ALL" && orig !== originFilter) return false;
+      if (aircraftFilter.startsWith("REG:")) {
+        const targetReg = aircraftFilter.slice(4);
+        const matchDetail =
+          flightStatusDetails.find(
+            (d) =>
+              normalizeStatusFlightNumber(d.flightNumber) === fn &&
+              normalizeDcsFlightDate(d.date) === dk &&
+              (d.origin || "").trim().toUpperCase() === orig
+          ) ||
+          flightStatusDetails.find(
+            (d) =>
+              normalizeStatusFlightNumber(d.flightNumber) === fn &&
+              normalizeDcsFlightDate(d.date) === dk &&
+              Boolean(d.registration)
+          );
+        if (matchDetail?.registration !== targetReg) return false;
+      }
+      return true;
+    });
+  }, [
+    effectiveScheduleSegments,
+    effectiveDateRange,
+    flightFilter,
+    originFilter,
+    aircraftFilter,
+    flightStatusDetails,
+  ]);
+
+  const scopedStatusDetails = useMemo(() => {
+    return flightStatusDetails.filter((d) => {
+      const dk = normalizeDcsFlightDate(d.date);
+      const sortOrder = getDcsFlightDateSortOrder(dk);
+      if (effectiveDateRange.active) {
+        if (
+          sortOrder < effectiveDateRange.minOrder ||
+          sortOrder > effectiveDateRange.maxOrder
+        ) {
+          return false;
+        }
+      }
+      const fn = normalizeStatusFlightNumber(d.flightNumber);
+      if (flightFilter !== "ALL" && fn !== flightFilter) return false;
+      const orig = (d.origin || "").trim().toUpperCase();
+      if (
+        originFilter !== "ALL" &&
+        orig !== originFilter &&
+        !(d.legs || []).some((l) => l.station === originFilter)
+      ) {
+        return false;
+      }
+      if (aircraftFilter.startsWith("REG:")) {
+        const targetReg = aircraftFilter.slice(4);
+        if (d.registration !== targetReg) return false;
+      }
+      return true;
+    });
+  }, [
+    flightStatusDetails,
+    effectiveDateRange,
+    flightFilter,
+    originFilter,
+    aircraftFilter,
+  ]);
 
   const analytics = useMemo(
     () =>
       computeFullAviationAnalytics(
         scopedFlights,
-        flightStatusDetails,
-        effectiveScheduleSegments,
+        scopedFlights.length > 0 ? flightStatusDetails : scopedStatusDetails,
+        scopedFlights.length > 0 ? effectiveScheduleSegments : scopedScheduleSegments,
         baseFlights
       ),
-    [scopedFlights, flightStatusDetails, effectiveScheduleSegments, baseFlights]
+    [
+      scopedFlights,
+      flightStatusDetails,
+      scopedStatusDetails,
+      effectiveScheduleSegments,
+      scopedScheduleSegments,
+      baseFlights,
+    ]
   );
 
   const emdScopeContext: EmdAnalyticsScopeContext = useMemo(
@@ -895,7 +1016,14 @@ export const FlightAnalyticsDashboardView: React.FC<
     }
   };
 
-  if (baseFlights.length === 0) {
+  const hasScheduleOrStatus =
+    effectiveScheduleSegments.length > 0 || flightStatusDetails.length > 0;
+  const hasUtilizationData =
+    analytics.aircraftTimeUtilization.length > 0 ||
+    analytics.flightTimeUtilization.length > 0;
+  const isScheduleOnlyView = scopedFlights.length === 0 && hasUtilizationData;
+
+  if (baseFlights.length === 0 && !hasScheduleOrStatus) {
     return (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center space-y-4">
         <div className="inline-flex items-center justify-center w-12 h-12 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800">
@@ -903,23 +1031,35 @@ export const FlightAnalyticsDashboardView: React.FC<
         </div>
         <div className="space-y-1.5 max-w-lg mx-auto">
           <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-            {pick("Aucune donnée disponible", "No manifest data available")}
+            {pick("Aucune donnée disponible", "No flight data available")}
           </h3>
           <p className="text-xs text-slate-600 dark:text-slate-400">
             {pick(
-              "Importez un manifeste dans l'onglet Manifestes.",
-              "Import a manifest file in the Manifests tab."
+              "Importez un programme des vols ou un manifeste pour afficher les graphiques.",
+              "Import a flight schedule or manifest file to view analytics."
             )}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onGoToManifestUpload}
-          className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition"
-        >
-          <Layers className="w-4 h-4" />
-          {pick("Aller aux Manifestes", "Go to Manifests")}
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          {onGoToSchedule && (
+            <button
+              type="button"
+              onClick={onGoToSchedule}
+              className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition"
+            >
+              <Plane className="w-4 h-4" />
+              {pick("Programme des Vols", "Flight Schedule")}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onGoToManifestUpload}
+            className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition"
+          >
+            <Layers className="w-4 h-4" />
+            {pick("Aller aux Manifestes", "Go to Manifests")}
+          </button>
+        </div>
       </div>
     );
   }
@@ -938,15 +1078,24 @@ export const FlightAnalyticsDashboardView: React.FC<
                 {pick("Statistiques & Prévisions", "Analytics & Forecast")}
               </h3>
               <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
-                <span>
-                  {kpis.totalDays} {pick("j", "d")} · {kpis.totalSegments}{" "}
-                  {pick("vol(s)", "flight(s)")} ·{" "}
-                  <strong className="text-slate-900 dark:text-slate-200">
-                    {kpis.traveledTotal.toLocaleString(locale)}
-                  </strong>{" "}
-                  pax
-                </span>
-                {kpis.assignedSegments === 0 && onGoToSchedule && (
+                {isScheduleOnlyView ? (
+                  <span>
+                    {analytics.flightTimeUtilization.length}{" "}
+                    {pick("vol(s) programmé(s)", "scheduled flight(s)")} ·{" "}
+                    {analytics.aircraftTimeUtilization.length}{" "}
+                    {pick("appareil(s)", "aircraft")}
+                  </span>
+                ) : (
+                  <span>
+                    {kpis.totalDays} {pick("j", "d")} · {kpis.totalSegments}{" "}
+                    {pick("vol(s)", "flight(s)")} ·{" "}
+                    <strong className="text-slate-900 dark:text-slate-200">
+                      {kpis.traveledTotal.toLocaleString(locale)}
+                    </strong>{" "}
+                    pax
+                  </span>
+                )}
+                {!isScheduleOnlyView && kpis.assignedSegments === 0 && onGoToSchedule && (
                   <button
                     type="button"
                     onClick={onGoToSchedule}
@@ -1192,26 +1341,66 @@ export const FlightAnalyticsDashboardView: React.FC<
         </div>
       </div>
 
-      {scopedFlights.length === 0 && biLens !== "EMD" ? (
+      {scopedFlights.length === 0 &&
+      biLens !== "EMD" &&
+      !(isScheduleOnlyView && (biLens === "ALL" || biLens === "FLEET")) ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center space-y-3">
           <p className="text-sm font-medium text-slate-600 dark:text-slate-400">
-            {pick(
-              "Aucun vol ne correspond aux filtres sélectionnés.",
-              "No flights match the selected filters."
-            )}
+            {isScheduleOnlyView
+              ? pick(
+                  "Cet onglet nécessite l'importation d'un manifeste. Les graphiques d'utilisation flotte/vols sont disponibles dans « Vue Globale » et « Flotte & Vols ».",
+                  "This tab requires imported manifests. Aircraft & flight utilization charts are available in Global View and Fleet & Flights."
+                )
+              : pick(
+                  "Aucun vol ne correspond aux filtres sélectionnés.",
+                  "No flights match the selected filters."
+                )}
           </p>
-          <button
-            type="button"
-            onClick={resetFilters}
-            className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
-          >
-            {pick("Réinitialiser les filtres", "Reset filters")}
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {isScheduleOnlyView ? (
+              <button
+                type="button"
+                onClick={() => setBiLens("FLEET")}
+                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                {pick("Voir Flotte & Vols", "View Fleet & Flights")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                {pick("Réinitialiser les filtres", "Reset filters")}
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="space-y-5">
+          {isScheduleOnlyView && biLens !== "EMD" && (
+            <div className="bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs text-sky-900 dark:text-sky-200">
+                <Clock className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
+                <span>
+                  {pick(
+                    "Mode Programme des Vols (sans manifeste) — Les temps de vol et d'escale en GMT sont calculés depuis le programme importé (ESTIME / PTRG*).",
+                    "Flight Schedule Mode (no manifest) — Flight & turnaround times in GMT are computed from the imported schedule (ESTIME / PTRG*)."
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onGoToManifestUpload}
+                className="px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold cursor-pointer transition shrink-0"
+              >
+                {pick("Importer un manifeste", "Import manifest")}
+              </button>
+            </div>
+          )}
+
           {/* Main Executive KPI Strip (Global View Only) */}
-          {biLens === "ALL" && (
+          {biLens === "ALL" && !isScheduleOnlyView && (
           <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-1">
               <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -2991,6 +3180,15 @@ export const FlightAnalyticsDashboardView: React.FC<
               </ExpandableChartCard>
             );
 
+            if (isScheduleOnlyView && (biLens === "ALL" || biLens === "FLEET")) {
+              return (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
+                  {aircraftTimeCard}
+                  {flightTimeCard}
+                </div>
+              );
+            }
+
             if (biLens === "ALL") {
               return (
                 <div className="space-y-4">
@@ -3044,7 +3242,7 @@ export const FlightAnalyticsDashboardView: React.FC<
           })()}
 
           {/* Dedicated Network Map Module (ONLY Map & Route Flows) */}
-          {(biLens === "ALL" || biLens === "MAP") && (
+          {!isScheduleOnlyView && (biLens === "ALL" || biLens === "MAP") && (
             <Suspense fallback={<PageLoader variant="compact" />}>
               <FlightRouteMapModule
                 flightRouteFlows={analytics.flightRouteFlows}
@@ -3062,7 +3260,7 @@ export const FlightAnalyticsDashboardView: React.FC<
           )}
 
           {/* Traffic & O&D Network Module */}
-          {(biLens === "ALL" || biLens === "TRAFFIC") && (
+          {!isScheduleOnlyView && (biLens === "ALL" || biLens === "TRAFFIC") && (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               <ExpandableChartCard
                 variant="slate"
@@ -3406,7 +3604,7 @@ export const FlightAnalyticsDashboardView: React.FC<
           )}
 
           {/* Dedicated Cabins & Seat Occupancy Module */}
-          {(biLens === "ALL" || biLens === "CABIN_SEATS") && (
+          {!isScheduleOnlyView && (biLens === "ALL" || biLens === "CABIN_SEATS") && (
             <>
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <ExpandableChartCard
@@ -3725,7 +3923,7 @@ export const FlightAnalyticsDashboardView: React.FC<
           )}
 
           {/* Dedicated Web Check-in (WB) Analytics Module */}
-          {(biLens === "ALL" || biLens === "WEB_CHECKIN") && (
+          {!isScheduleOnlyView && (biLens === "ALL" || biLens === "WEB_CHECKIN") && (
             <div className="space-y-4">
               {/* Module Header & KPI Summary (when in WEB_CHECKIN detail lens) */}
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
@@ -4713,7 +4911,7 @@ export const FlightAnalyticsDashboardView: React.FC<
           )}
 
           {/* Dedicated Baggage & Compliance Module */}
-          {(biLens === "ALL" || biLens === "BAGGAGE") && (
+          {!isScheduleOnlyView && (biLens === "ALL" || biLens === "BAGGAGE") && (
             <>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <ExpandableChartCard
@@ -5135,7 +5333,7 @@ export const FlightAnalyticsDashboardView: React.FC<
           )}
 
           {/* Dedicated No-Show & Integrity Module */}
-          {(biLens === "ALL" || biLens === "NOSHOW") && (
+          {!isScheduleOnlyView && (biLens === "ALL" || biLens === "NOSHOW") && (
             <>
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <ExpandableChartCard
@@ -5697,7 +5895,7 @@ export const FlightAnalyticsDashboardView: React.FC<
             </>
           )}
 
-          {(biLens === "FLEET" || biLens === "TRAFFIC") && (
+          {!isScheduleOnlyView && (biLens === "FLEET" || biLens === "TRAFFIC") && (
             <FlightBiMatrices
               flightNumberGroups={analytics.flightNumberGroups}
               tailUtilization={analytics.tailUtilization}
@@ -5717,7 +5915,7 @@ export const FlightAnalyticsDashboardView: React.FC<
             />
           )}
 
-          {biLens === "ALL" && Object.keys(emdDetailsMap).length > 0 && (
+          {!isScheduleOnlyView && biLens === "ALL" && Object.keys(emdDetailsMap).length > 0 && (
             <Suspense fallback={<PageLoader variant="compact" />}>
               <EmdAnalyticsModule
                 flights={scopedFlights}
