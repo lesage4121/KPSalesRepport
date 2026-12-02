@@ -5,7 +5,7 @@
 
 import React, { useEffect, useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
-import { SalesCharts } from "../components/SalesChart";
+import { SalesCharts } from "../components/SalesCharts";
 import { DashboardStats } from "../components/DashboardStats";
 import { InteractiveFilters } from "../components/InteractiveFilters";
 import { ComparisonMetrics } from "../components/ComparisonMetrics";
