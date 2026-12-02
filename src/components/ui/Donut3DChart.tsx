@@ -10,6 +10,7 @@ export interface Donut3DSlice {
   name: string;
   value: number;
   color: string;
+  detail?: string;
 }
 
 interface Donut3DChartProps {
@@ -21,6 +22,7 @@ interface Donut3DChartProps {
   emptyText?: string;
   heightClass?: string;
   legendLayout?: "bottom" | "right";
+  isExpanded?: boolean;
 }
 
 function clampByte(n: number): number {
@@ -86,11 +88,13 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
   emptyText,
   heightClass = "h-60",
   legendLayout = "bottom",
+  isExpanded = false,
 }) => {
   const uid = useId().replace(/:/g, "");
   const { locale, pick } = useLanguage();
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const isPie = variant === "pie";
+  const effectiveLayout = isExpanded ? "right" : legendLayout;
 
   const activeData = useMemo(
     () => data.filter((d) => Number.isFinite(d.value) && d.value > 0),
@@ -289,7 +293,9 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
   return (
     <div
       className={`w-full ${
-        legendLayout === "right"
+        isExpanded
+          ? "grid grid-cols-1 lg:grid-cols-12 items-center gap-6 h-full"
+          : effectiveLayout === "right"
           ? "grid grid-cols-1 md:grid-cols-12 items-center gap-3"
           : "flex flex-col justify-between gap-2"
       }`}
@@ -297,7 +303,11 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
       {/* 3D Isometric SVG Stage */}
       <div
         className={`relative ${
-          legendLayout === "right" ? "md:col-span-7 h-56 sm:h-60" : "h-48 sm:h-52"
+          isExpanded
+            ? "lg:col-span-6 h-[280px] sm:h-[340px] lg:h-[380px]"
+            : effectiveLayout === "right"
+            ? "md:col-span-7 h-52 sm:h-56"
+            : "h-44 sm:h-48"
         } w-full flex items-center justify-center`}
       >
         <svg
@@ -437,14 +447,29 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
                   stroke="rgba(255,255,255,0.48)"
                   strokeWidth={isHovered ? 1.5 : 0.9}
                 />
-                {isPie && sl.sweep >= 0.32 && (
+                {(isPie ? sl.sweep >= 0.32 : isExpanded && sl.sweep >= 0.24) && (
                   <text
-                    x={sl.isFullRing ? cx : lx}
-                    y={(sl.isFullRing ? cy + liftY : ly) + 3}
+                    x={
+                      sl.isFullRing
+                        ? cx
+                        : isPie
+                        ? lx
+                        : cx + ((rx + irx) / 2) * Math.cos(sl.midAngle)
+                    }
+                    y={
+                      (sl.isFullRing
+                        ? cy + liftY
+                        : isPie
+                        ? ly
+                        : cy + liftY + ((ry + iry) / 2) * Math.sin(sl.midAngle)) + 3
+                    }
                     textAnchor="middle"
                     pointerEvents="none"
-                    className="fill-white font-mono font-black drop-shadow-[0_1px_2px_rgba(15,23,42,0.7)]"
-                    style={{ fontSize: "10.5px", fontVariantNumeric: "tabular-nums" }}
+                    className="fill-white font-mono font-black drop-shadow-[0_1px_2px_rgba(15,23,42,0.75)]"
+                    style={{
+                      fontSize: isExpanded ? "10px" : "10.5px",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
                   >
                     {sl.pct}%
                   </text>
@@ -461,7 +486,10 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
                 y={cy - 2}
                 textAnchor="middle"
                 className="fill-slate-900 dark:fill-slate-100 font-mono font-black"
-                style={{ fontSize: "15px", fontVariantNumeric: "tabular-nums" }}
+                style={{
+                  fontSize: isExpanded ? "16px" : "15px",
+                  fontVariantNumeric: "tabular-nums",
+                }}
               >
                 {activeSlice ? `${activeSlice.pct}%` : centerValue || fmtVal(total)}
               </text>
@@ -470,7 +498,7 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
                 y={cy + 13}
                 textAnchor="middle"
                 className="fill-slate-500 dark:fill-slate-400 font-sans font-semibold"
-                style={{ fontSize: "9.5px" }}
+                style={{ fontSize: isExpanded ? "10px" : "9.5px" }}
               >
                 {activeSlice
                   ? activeSlice.name.length > 16
@@ -495,54 +523,136 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
             <div className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
               <strong>{fmtVal(activeSlice.value)}</strong> · {activeSlice.pct}%
             </div>
+            {activeSlice.detail && (
+              <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                {activeSlice.detail}
+              </div>
+            )}
           </div>
         )}
       </div>
 
-      {/* Interactive Legend */}
-      <div
-        className={
-          legendLayout === "right"
-            ? "md:col-span-5 space-y-2 max-h-56 overflow-y-auto pr-1"
-            : "flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 pt-1"
-        }
-      >
-        {slices.map((sl) => {
-          const isHovered = hoveredIdx === sl.idx;
-          return (
-            <button
-              key={`leg-${sl.idx}`}
-              type="button"
-              onMouseEnter={() => setHoveredIdx(sl.idx)}
-              onMouseLeave={() => setHoveredIdx(null)}
-              onClick={() =>
-                setHoveredIdx((prev) => (prev === sl.idx ? null : sl.idx))
-              }
-              className={`flex items-center gap-2 rounded-lg px-2 py-1 text-left transition cursor-pointer ${
-                isHovered
-                  ? "bg-slate-100 dark:bg-slate-800"
-                  : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
-              }`}
-            >
-              <span
-                className="w-2.5 h-2.5 rounded-sm shrink-0 shadow-xs"
-                style={{
-                  background: `linear-gradient(135deg, ${adjustColor(
-                    sl.color,
-                    0.2
-                  )}, ${adjustColor(sl.color, -0.25)})`,
-                }}
-              />
-              <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate max-w-[140px]">
-                {sl.name}
-              </span>
-              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {fmtVal(sl.value)} ({sl.pct}%)
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {/* Interactive Legend / Detailed Expanded Breakdown */}
+      {isExpanded ? (
+        <div className="lg:col-span-6 flex flex-col gap-2 max-h-[380px] overflow-y-auto pr-1">
+          <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-100/80 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs">
+            <span className="font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider text-[10px]">
+              {pick("Répartition détaillée", "Detailed Breakdown")} ({slices.length})
+            </span>
+            <span className="font-mono font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
+              {pick("Total", "Total")}: {fmtVal(total)}
+            </span>
+          </div>
+
+          {slices.map((sl) => {
+            const isHovered = hoveredIdx === sl.idx;
+            return (
+              <button
+                key={`leg-exp-${sl.idx}`}
+                type="button"
+                onMouseEnter={() => setHoveredIdx(sl.idx)}
+                onMouseLeave={() => setHoveredIdx(null)}
+                onClick={() =>
+                  setHoveredIdx((prev) => (prev === sl.idx ? null : sl.idx))
+                }
+                className={`w-full rounded-xl border px-3.5 py-2.5 text-left transition cursor-pointer ${
+                  isHovered
+                    ? "bg-indigo-50/70 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700 shadow-xs"
+                    : "bg-slate-50/70 dark:bg-slate-800/40 border-slate-200/80 dark:border-slate-700/70 hover:bg-slate-100/80 dark:hover:bg-slate-800"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className="w-3.5 h-3.5 rounded-md shrink-0 shadow-xs"
+                      style={{
+                        background: `linear-gradient(135deg, ${adjustColor(
+                          sl.color,
+                          0.2
+                        )}, ${adjustColor(sl.color, -0.25)})`,
+                      }}
+                    />
+                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {sl.name}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 font-mono tabular-nums">
+                    <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100">
+                      {fmtVal(sl.value)}
+                    </span>
+                    <span
+                      className="px-2 py-0.5 rounded-md text-[11px] font-bold text-white"
+                      style={{ backgroundColor: sl.color }}
+                    >
+                      {sl.pct}%
+                    </span>
+                  </div>
+                </div>
+                {sl.detail && (
+                  <div className="mt-1 pl-6 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    {sl.detail}
+                  </div>
+                )}
+                <div className="mt-1.5 pl-6">
+                  <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-700/80 overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.max(2, Math.min(100, sl.pct))}%`,
+                        backgroundColor: sl.color,
+                      }}
+                    />
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div
+          className={
+            effectiveLayout === "right"
+              ? "md:col-span-5 space-y-2 max-h-52 overflow-y-auto pr-1"
+              : "flex flex-wrap items-center justify-center gap-x-3 gap-y-1 pt-1"
+          }
+        >
+          {slices.map((sl) => {
+            const isHovered = hoveredIdx === sl.idx;
+            return (
+              <button
+                key={`leg-${sl.idx}`}
+                type="button"
+                onMouseEnter={() => setHoveredIdx(sl.idx)}
+                onMouseLeave={() => setHoveredIdx(null)}
+                onClick={() =>
+                  setHoveredIdx((prev) => (prev === sl.idx ? null : sl.idx))
+                }
+                className={`flex items-center gap-2 rounded-lg px-2 py-1 text-left transition cursor-pointer ${
+                  isHovered
+                    ? "bg-slate-100 dark:bg-slate-800"
+                    : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                }`}
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-sm shrink-0 shadow-xs"
+                  style={{
+                    background: `linear-gradient(135deg, ${adjustColor(
+                      sl.color,
+                      0.2
+                    )}, ${adjustColor(sl.color, -0.25)})`,
+                  }}
+                />
+                <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate max-w-[140px]">
+                  {sl.name}
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {fmtVal(sl.value)} ({sl.pct}%)
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

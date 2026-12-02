@@ -1,7 +1,3 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
 
 import React from "react";
 import {
@@ -12,7 +8,6 @@ import {
   ShieldCheck,
   MapPin,
   Users,
-  Terminal,
   AlertCircle,
   AlertTriangle,
   Pencil,
@@ -81,8 +76,7 @@ export const FlightStatusDetailModal: React.FC<FlightStatusDetailModalProps> = (
                 )}
               </div>
               <p className="text-xs text-[#6E472B] dark:text-[#DECAB1] font-mono mt-0.5 truncate">
-                {pick("Programme", "Schedule")}: {segment.date} ·{" "}
-                {segment.ptrgWincmd || `WINCMD("PTRG*/KP${segment.flightNumber}/${segment.date}${segment.origin}/D")`}
+                {pick("Programme", "Schedule")}: {segment.date}
               </p>
             </div>
           </div>
@@ -308,17 +302,11 @@ export const FlightStatusDetailModal: React.FC<FlightStatusDetailModalProps> = (
 
               {/* Raw DCS Block */}
               <div className="rounded-2xl border border-[#E6D7C3] dark:border-[#4C2812] overflow-hidden">
-                <div className="px-4 py-2 bg-[#231206] text-[#F7BA42] text-[11px] font-mono font-bold flex items-center justify-between">
-                  <span className="flex items-center gap-1.5">
-                    <Terminal className="w-3.5 h-3.5" />
-                    {statusDetail.queryCommand}
-                  </span>
-                  {statusDetail.footerTimestamp && (
-                    <span className="text-[#DECAB1] font-normal">
-                      {statusDetail.footerTimestamp}
-                    </span>
-                  )}
-                </div>
+                {statusDetail.footerTimestamp && (
+                  <div className="px-4 py-2 bg-[#231206] text-[#DECAB1] text-[11px] font-mono flex items-center justify-end">
+                    <span>{statusDetail.footerTimestamp}</span>
+                  </div>
+                )}
                 <pre className="p-4 bg-[#190D04] text-[#FAF7F2] font-mono text-[11px] leading-relaxed overflow-x-auto select-all">
                   {statusDetail.rawBlock}
                 </pre>

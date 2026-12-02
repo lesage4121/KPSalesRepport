@@ -16,6 +16,7 @@ import { Scale, CalendarRange, ArrowLeftRight, Activity } from "lucide-react";
 import { ExportButton } from "../components/ExportButton";
 
 import { PageWrapper } from "../components/layout/PageWrapper";
+import { PageLoader } from "../components/ui/PageLoader";
 
 export const Analytics: React.FC = () => {
   const { 
@@ -50,7 +51,9 @@ export const Analytics: React.FC = () => {
     }
   }, [rawText, navigate, isProcessing]);
 
-  if (!rawText.trim() && !isProcessing) return null;
+  if (!rawText.trim()) {
+    return <PageLoader variant="contained" />;
+  }
 
   return (
     <PageWrapper className="space-y-8">

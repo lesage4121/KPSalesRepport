@@ -1,9 +1,14 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Award,
   Building2,
   CreditCard,
-  FileDown,
+  FileSpreadsheet,
   FileText,
   Luggage,
   RotateCcw,
@@ -30,6 +35,7 @@ import { useLanguage } from "../../context/LanguageContext";
 import { useTheme } from "../../context/ThemeContext";
 import {
   EmdAnalyticsFilterState,
+  EmdAnalyticsScopeContext,
   EmdAnalyticsScopeMode,
   computeEmdAnalytics,
 } from "../../utils/emdAnalytics";
@@ -39,7 +45,7 @@ import {
   formatCurrencyAmount,
   formatCurrencyTotals,
   formatEmdMonetaryValue,
-  formatEmdRoute,
+  formatEmdRouteCouponLabel,
   formatFopMethodLabel,
   formatIssuingPointLabel,
   formatTotalsWithTarget,
@@ -49,12 +55,21 @@ import {
   parseWemdOutputFile,
 } from "../../utils/emdAudit";
 import {
-  exportEmdAuditListToCSV,
+  exportEmdAgentStatsToExcel,
+  exportEmdAgentStatsToPDF,
+  exportEmdAuditListToExcel,
   exportEmdAuditListToPDF,
+  exportEmdFlightStationToExcel,
+  exportEmdFlightStationToPDF,
+  exportEmdStationsRankingToExcel,
+  exportEmdStationsRankingToPDF,
 } from "../../utils/emdPdfExport";
+import { Bar3DProps, IsometricBar3DShape } from "../ui/Bar3DShapes";
 import { Donut3DChart } from "../ui/Donut3DChart";
+import { ExpandableChartCard } from "../ui/ExpandableChartCard";
 import { FilterCombobox } from "../ui/FilterCombobox";
 import { XofRatesPopover } from "./XofRatesPopover";
+import { useAgentDirectory } from "../../utils/agentDirectory";
 
 interface EmdAnalyticsModuleProps {
   flights: ManifestFlight[];
@@ -63,6 +78,7 @@ interface EmdAnalyticsModuleProps {
   onClearEmdDetails: () => void;
   scopeLabel: string;
   chartsOnly?: boolean;
+  scopeContext?: EmdAnalyticsScopeContext;
 }
 
 type AnalyticsSubTab = "BY_FLIGHT_STATION" | "BY_AGENT" | "EMD_LIST";
@@ -110,9 +126,11 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
   onClearEmdDetails,
   scopeLabel,
   chartsOnly = false,
+  scopeContext,
 }) => {
   const { language, locale, pick } = useLanguage();
   const { isDark } = useTheme();
+  const { index: agentIndex, resolveAgentName } = useAgentDirectory();
   const [filters, setFilters] = useState<EmdAnalyticsFilterState>(DEFAULT_FILTERS);
   const [subTab, setSubTab] = useState<AnalyticsSubTab>("BY_FLIGHT_STATION");
   const [pieDimension, setPieDimension] = useState<PieDimension>("CHANNELS");
@@ -153,9 +171,10 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
         emdDetailsMap,
         filters,
         xofRates,
-        displayCurrency
+        displayCurrency,
+        scopeContext
       ),
-    [flights, emdDetailsMap, filters, xofRates, displayCurrency]
+    [flights, emdDetailsMap, filters, xofRates, displayCurrency, scopeContext, agentIndex]
   );
 
   const hasActiveFilter =
@@ -241,6 +260,7 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
             : `${pt.pointCode} (${formatIssuingPointLabel(pt.pointCode, language)})`,
         value: pt.totalTarget,
         color: PIE_PALETTE[idx % PIE_PALETTE.length],
+        detail: `${pt.emdCount} EMD · ${pt.pieces32kg + pt.pieces23kg} pcs`,
       })),
     [data.pointBreakdown, language]
   );
@@ -251,6 +271,7 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
         name: language === "en" ? p.labelEn : p.labelFr,
         value: p.totalTarget,
         color: PIE_PALETTE[idx % PIE_PALETTE.length],
+        detail: `${p.emdCount} EMD · ${p.piecesCount} pcs`,
       })),
     [data.productBreakdown, language]
   );
@@ -267,29 +288,16 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
   const chartsGrid = (
     <div className="space-y-4">
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* 1. Station Revenue (All Stations + Clickable Full Ranking Modal) */}
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
-          <div className="flex items-center justify-between gap-2 mb-3">
-            <button
-              type="button"
-              onClick={() => setIsStationRankOpen(true)}
-              className="text-left group inline-flex items-center gap-2 cursor-pointer"
-              title={pick(
-                "Voir le classement complet de toutes les stations",
-                "View full all-station ranking"
-              )}
-            >
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition">
-                {pick(
-                  `Recettes EMD (${displayCurrency}) par Station`,
-                  `EMD Revenue (${displayCurrency}) by Station`
-                )}
-              </h4>
-              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60 font-mono text-[10px] font-bold">
-                {data.byStation.length} {pick("stations", "stations")}
-              </span>
-            </button>
-
+        {/* 1. Station Revenue (Preview + Expandable Modal + Full Ranking Modal) */}
+        <ExpandableChartCard
+          variant="slate"
+          title={pick(
+            "Recettes EMD par Station",
+            "EMD Revenue by Station"
+          )}
+          expandLabel={pick("Agrandir", "Expand")}
+          closeLabel={pick("Fermer", "Close")}
+          headerRight={
             <button
               type="button"
               onClick={() => setIsStationRankOpen(true)}
@@ -298,93 +306,109 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
               <Award className="w-3.5 h-3.5" />
               <span>{pick("Classement complet", "Full ranking")}</span>
             </button>
-          </div>
-
-          <div
-            className="h-60 cursor-pointer"
-            onClick={() => setIsStationRankOpen(true)}
-          >
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={stationChartData}
-                margin={{
-                  top: 8,
-                  right: 12,
-                  left: 2,
-                  bottom: stationChartData.length > 10 ? 18 : 0,
-                }}
-              >
-                <CartesianGrid
-                  strokeDasharray="3 3"
-                  stroke={gridStroke}
-                  vertical={false}
-                />
-                <XAxis
-                  dataKey="station"
-                  interval={stationChartData.length <= 16 ? 0 : "preserveStartEnd"}
-                  angle={stationChartData.length > 10 ? -35 : 0}
-                  textAnchor={stationChartData.length > 10 ? "end" : "middle"}
-                  tick={{
-                    fill: axisTickColor,
-                    fontSize: stationChartData.length > 12 ? 9.5 : 11,
-                    fontFamily: "monospace",
-                  }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  tickFormatter={formatCompactCurrencyAxis}
-                  tick={{
-                    fill: axisTickColor,
-                    fontSize: 11,
-                    fontFamily: "monospace",
-                  }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <Tooltip
-                  contentStyle={tooltipStyle}
-                  formatter={(value) => {
-                    const num = parseTooltipNum(value);
-                    return [
-                      formatCurrencyAmount(
-                        Number.isFinite(num) ? num : null,
-                        displayCurrency,
-                        locale
-                      ),
-                      displayCurrency,
-                    ];
-                  }}
-                  labelFormatter={(label, payload) => {
-                    const row = payload?.[0]?.payload as
-                      | (typeof stationChartData)[number]
-                      | undefined;
-                    if (!row) return String(label ?? "");
-                    return `${label} · ${row.emds} EMD (32kg:${row.pieces32kg} / 23kg:${row.pieces23kg})`;
-                  }}
-                />
-                <Bar
-                  dataKey="totalTarget"
-                  name={displayCurrency}
-                  fill="#10B981"
-                  radius={[6, 6, 0, 0]}
-                  maxBarSize={34}
-                  onClick={() => setIsStationRankOpen(true)}
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
+          }
+        >
+          {(isExpanded) => {
+            const stData = isExpanded ? stationChartData : stationChartData.slice(0, 12);
+            return (
+              <div className={isExpanded ? "h-full w-full" : "h-60 w-full"}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={stData}
+                    margin={{
+                      top: 14,
+                      right: 16,
+                      left: 2,
+                      bottom: stData.length > 10 ? 22 : 0,
+                    }}
+                  >
+                    <defs>
+                      <linearGradient id="grad3dEmdStation" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#34D399" />
+                        <stop offset="100%" stopColor="#059669" />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      stroke={gridStroke}
+                      vertical={false}
+                    />
+                    <XAxis
+                      dataKey="station"
+                      interval={isExpanded || stData.length <= 16 ? 0 : "preserveStartEnd"}
+                      angle={stData.length > 10 ? -35 : 0}
+                      textAnchor={stData.length > 10 ? "end" : "middle"}
+                      tick={{
+                        fill: axisTickColor,
+                        fontSize: isExpanded ? 11 : stData.length > 12 ? 9.5 : 11,
+                        fontFamily: "monospace",
+                      }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <YAxis
+                      tickFormatter={formatCompactCurrencyAxis}
+                      tick={{
+                        fill: axisTickColor,
+                        fontSize: 11,
+                        fontFamily: "monospace",
+                      }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip
+                      contentStyle={tooltipStyle}
+                      formatter={(value) => {
+                        const num = parseTooltipNum(value);
+                        return [
+                          formatCurrencyAmount(
+                            Number.isFinite(num) ? num : null,
+                            displayCurrency,
+                            locale
+                          ),
+                          displayCurrency,
+                        ];
+                      }}
+                      labelFormatter={(label, payload) => {
+                        const row = payload?.[0]?.payload as
+                          | (typeof stationChartData)[number]
+                          | undefined;
+                        if (!row) return String(label ?? "");
+                        return `${label} · ${row.emds} EMD (32kg:${row.pieces32kg} / 23kg:${row.pieces23kg})`;
+                      }}
+                    />
+                    <Bar
+                      dataKey="totalTarget"
+                      name={displayCurrency}
+                      fill="#10B981"
+                      maxBarSize={isExpanded ? 40 : 32}
+                      shape={(props: unknown) => (
+                        <IsometricBar3DShape
+                          {...(props as Bar3DProps)}
+                          gradId="grad3dEmdStation"
+                          sideColor="#065F46"
+                          topColor="#6EE7B7"
+                          showShadow
+                        />
+                      )}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            );
+          }}
+        </ExpandableChartCard>
 
         {/* 2. Channels & Products Circular Pie */}
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-              {pick(
-                `Canaux (AP/CT/IB/EM) & Produits (${displayCurrency})`,
-                `Channels (AP/CT/IB/EM) & Products (${displayCurrency})`
-              )}
-            </h4>
+        <ExpandableChartCard
+          variant="slate"
+          title={pick(
+            "Canaux & Produits",
+            "Channels & Products"
+          )}
+          expandLabel={pick("Agrandir", "Expand")}
+          closeLabel={pick("Fermer", "Close")}
+          headerRight={
             <div className="inline-flex bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-0.5 rounded-lg text-[11px] font-semibold">
               <button
                 type="button"
@@ -409,138 +433,140 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
                 {pick("Produits", "Products")}
               </button>
             </div>
-          </div>
-
-          <Donut3DChart
-            data={pieDimension === "CHANNELS" ? channelPieSlices : productPieSlices}
-            variant="pie"
-            heightClass="h-44"
-            legendLayout="right"
-            valueFormatter={(v) => formatCurrencyAmount(v, displayCurrency, locale)}
-          />
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] font-mono tabular-nums">
-            {data.productBreakdown.map((p) => (
-              <div key={p.code} className="truncate">
-                <div className="font-sans text-[10px] font-semibold text-slate-500 dark:text-slate-400 truncate">
-                  {language === "en" ? p.labelEn : p.labelFr}
-                </div>
-                <div className="font-bold text-slate-900 dark:text-slate-100">
-                  {p.piecesCount} pcs ·{" "}
-                  {formatCurrencyAmount(p.totalTarget, displayCurrency, locale)}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+          }
+        >
+          {(isExpanded) => (
+            <Donut3DChart
+              data={pieDimension === "CHANNELS" ? channelPieSlices : productPieSlices}
+              variant="pie"
+              heightClass={isExpanded ? "h-full" : "h-52"}
+              legendLayout="right"
+              isExpanded={isExpanded}
+              valueFormatter={(v) => formatCurrencyAmount(v, displayCurrency, locale)}
+            />
+          )}
+        </ExpandableChartCard>
       </div>
 
-      {/* 3. Daily EMD Revenue Evolution */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <div className="flex items-center gap-2">
-            <TrendingUp className="w-4 h-4 text-indigo-500" />
-            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-              {pick(
-                `Évolution des Recettes EMD par Jour (${displayCurrency})`,
-                `Daily EMD Revenue Evolution (${displayCurrency})`
-              )}
-            </h4>
-          </div>
-          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-            {dailyChartData.length} {pick("jour(s)", "day(s)")}
-          </span>
-        </div>
-
-        <div className="h-56">
-          <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart
-              data={dailyChartData}
-              margin={{ top: 8, right: 14, left: 2, bottom: 0 }}
-            >
-              <CartesianGrid
-                strokeDasharray="3 3"
-                stroke={gridStroke}
-                vertical={false}
-              />
-              <XAxis
-                dataKey="dateKey"
-                tick={{
-                  fill: axisTickColor,
-                  fontSize: 11,
-                  fontFamily: "monospace",
-                }}
-                axisLine={false}
-                tickLine={false}
-              />
-              <YAxis
-                yAxisId="rev"
-                tickFormatter={formatCompactCurrencyAxis}
-                tick={{
-                  fill: axisTickColor,
-                  fontSize: 11,
-                  fontFamily: "monospace",
-                }}
-                axisLine={false}
-                tickLine={false}
-              />
-              <YAxis
-                yAxisId="cnt"
-                orientation="right"
-                allowDecimals={false}
-                tick={{
-                  fill: "#F59E0B",
-                  fontSize: 11,
-                  fontFamily: "monospace",
-                }}
-                axisLine={false}
-                tickLine={false}
-              />
-              <Tooltip
-                contentStyle={tooltipStyle}
-                formatter={(value, name) => {
-                  const num = parseTooltipNum(value);
-                  if (name === "emdCount") {
-                    return [`${Number.isFinite(num) ? num : 0} EMD`, "EMDs"];
-                  }
-                  return [
-                    formatCurrencyAmount(
-                      Number.isFinite(num) ? num : null,
+      {/* 3. Daily EMD Revenue Evolution (3D Isometric Bars + Trend Line) */}
+      <ExpandableChartCard
+        variant="slate"
+        icon={<TrendingUp className="w-4 h-4 text-indigo-500" />}
+        title={pick(
+          "Évolution des Recettes EMD par Date d'Utilisation",
+          "Daily EMD Revenue Evolution by Usage Date"
+        )}
+        expandLabel={pick("Agrandir", "Expand")}
+        closeLabel={pick("Fermer", "Close")}
+      >
+        {(isExpanded) => (
+          <div className={isExpanded ? "h-full w-full" : "h-56 w-full"}>
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart
+                data={dailyChartData}
+                margin={{ top: 14, right: 16, left: 2, bottom: isExpanded ? 24 : 0 }}
+              >
+                <defs>
+                  <linearGradient id="grad3dEmdDaily" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#818CF8" />
+                    <stop offset="100%" stopColor="#3730A3" />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke={gridStroke}
+                  vertical={false}
+                />
+                <XAxis
+                  dataKey="dateKey"
+                  interval={isExpanded ? 0 : "preserveStartEnd"}
+                  angle={isExpanded && dailyChartData.length > 8 ? -25 : 0}
+                  textAnchor={isExpanded && dailyChartData.length > 8 ? "end" : "middle"}
+                  tick={{
+                    fill: axisTickColor,
+                    fontSize: 11,
+                    fontFamily: "monospace",
+                  }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  yAxisId="rev"
+                  tickFormatter={formatCompactCurrencyAxis}
+                  tick={{
+                    fill: axisTickColor,
+                    fontSize: 11,
+                    fontFamily: "monospace",
+                  }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <YAxis
+                  yAxisId="cnt"
+                  orientation="right"
+                  allowDecimals={false}
+                  tick={{
+                    fill: "#F59E0B",
+                    fontSize: 11,
+                    fontFamily: "monospace",
+                  }}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip
+                  contentStyle={tooltipStyle}
+                  formatter={(value, name) => {
+                    const num = parseTooltipNum(value);
+                    if (name === "emdCount") {
+                      return [`${Number.isFinite(num) ? num : 0} EMD`, "EMDs"];
+                    }
+                    return [
+                      formatCurrencyAmount(
+                        Number.isFinite(num) ? num : null,
+                        displayCurrency,
+                        locale
+                      ),
                       displayCurrency,
-                      locale
-                    ),
-                    displayCurrency,
-                  ];
-                }}
-                labelFormatter={(label, payload) => {
-                  const row = payload?.[0]?.payload as
-                    | (typeof dailyChartData)[number]
-                    | undefined;
-                  if (!row) return String(label ?? "");
-                  return `${label} · ${row.emdCount} EMD · ${row.pieces} pcs`;
-                }}
-              />
-              <Bar
-                yAxisId="rev"
-                dataKey="totalTarget"
-                name={displayCurrency}
-                fill="#4F46E5"
-                radius={[6, 6, 0, 0]}
-                maxBarSize={36}
-              />
-              <Line
-                yAxisId="cnt"
-                type="monotone"
-                dataKey="emdCount"
-                name="emdCount"
-                stroke="#F59E0B"
-                strokeWidth={2.5}
-                dot={{ r: 3.5, fill: "#F59E0B" }}
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
+                    ];
+                  }}
+                  labelFormatter={(label, payload) => {
+                    const row = payload?.[0]?.payload as
+                      | (typeof dailyChartData)[number]
+                      | undefined;
+                    if (!row) return String(label ?? "");
+                    return `${label} · ${row.emdCount} EMD · ${row.pieces} pcs`;
+                  }}
+                />
+                <Bar
+                  yAxisId="rev"
+                  dataKey="totalTarget"
+                  name={displayCurrency}
+                  fill="#4F46E5"
+                  maxBarSize={isExpanded ? 42 : 34}
+                  shape={(props: unknown) => (
+                    <IsometricBar3DShape
+                      {...(props as Bar3DProps)}
+                      gradId="grad3dEmdDaily"
+                      sideColor="#312E81"
+                      topColor="#A5B4FC"
+                      showShadow
+                    />
+                  )}
+                />
+                <Line
+                  yAxisId="cnt"
+                  type="monotone"
+                  dataKey="emdCount"
+                  name="emdCount"
+                  stroke="#F59E0B"
+                  strokeWidth={2.5}
+                  dot={{ r: 3.5, fill: "#F59E0B" }}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        )}
+      </ExpandableChartCard>
     </div>
   );
 
@@ -563,10 +589,39 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
               )}
             </h3>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums mr-1">
               {formatCurrencyAmount(totalTargetAllStations, displayCurrency, locale)}
             </span>
+            <button
+              type="button"
+              onClick={() =>
+                exportEmdStationsRankingToPDF({
+                  stations: data.byStation,
+                  scopeLabel,
+                  targetCurrency: displayCurrency,
+                  language,
+                })
+              }
+              className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+              <span>PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                exportEmdStationsRankingToExcel({
+                  stations: data.byStation,
+                  targetCurrency: displayCurrency,
+                  language,
+                })
+              }
+              className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>Excel</span>
+            </button>
             <button
               type="button"
               onClick={() => setIsStationRankOpen(false)}
@@ -759,7 +814,7 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
                 <button
                   type="button"
                   onClick={() =>
-                    exportEmdAuditListToCSV({
+                    exportEmdAuditListToExcel({
                       details: data.filteredDetails,
                       xofRates,
                       targetCurrency: displayCurrency,
@@ -768,8 +823,8 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
                   }
                   className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <FileDown className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>CSV</span>
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Excel</span>
                 </button>
               </>
             )}
@@ -838,14 +893,18 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
             <FilterCombobox
               value={filters.agent}
               onChange={(v) => setFilters((p) => ({ ...p, agent: v }))}
-              options={data.filterOptions.agents.map((a) => ({
-                value: a,
-                label: a,
-              }))}
+              options={data.filterOptions.agents.map((a) => {
+                const name = resolveAgentName({ compositeCode: a });
+                return {
+                  value: a,
+                  label: name !== a ? `${name} (${a})` : a,
+                  searchText: `${a} ${name}`,
+                };
+              })}
               placeholder={`Agent (${data.filterOptions.agents.length})`}
               allLabel={pick("Tous agents", "All agents")}
               theme="slate"
-              widthClass="w-36"
+              widthClass="w-40"
             />
 
             <FilterCombobox
@@ -932,7 +991,10 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center space-y-3">
           <CreditCard className="w-8 h-8 text-slate-400 mx-auto" />
           <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
-            {pick("Aucune donnée WEMD* importée", "No WEMD* data imported")}
+            {pick(
+              "Aucun EMD importé ou audité pour ce périmètre",
+              "No EMD imported or audited for this scope"
+            )}
           </div>
           <label className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer">
             <Upload className="w-3.5 h-3.5" />
@@ -1077,13 +1139,76 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
                 </button>
               </div>
 
-              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                {`${data.filteredDetails.length} EMD · ${formatTotalsWithTarget(
-                  data.filteredDetails,
-                  displayCurrency,
-                  xofRates,
-                  locale
-                )}`}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums mr-1">
+                  {`${data.filteredDetails.length} EMD · ${formatTotalsWithTarget(
+                    data.filteredDetails,
+                    displayCurrency,
+                    xofRates,
+                    locale
+                  )}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (subTab === "BY_FLIGHT_STATION") {
+                      exportEmdFlightStationToPDF({
+                        rows: data.byFlightStationRevenue,
+                        scopeLabel,
+                        targetCurrency: displayCurrency,
+                        language,
+                      });
+                    } else if (subTab === "BY_AGENT") {
+                      exportEmdAgentStatsToPDF({
+                        rows: data.byAgentStation,
+                        scopeLabel,
+                        targetCurrency: displayCurrency,
+                        language,
+                      });
+                    } else {
+                      exportEmdAuditListToPDF({
+                        details: data.filteredDetails,
+                        scopeLabel,
+                        xofRates,
+                        targetCurrency: displayCurrency,
+                        language,
+                      });
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                  <span>PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (subTab === "BY_FLIGHT_STATION") {
+                      exportEmdFlightStationToExcel({
+                        rows: data.byFlightStationRevenue,
+                        targetCurrency: displayCurrency,
+                        language,
+                      });
+                    } else if (subTab === "BY_AGENT") {
+                      exportEmdAgentStatsToExcel({
+                        rows: data.byAgentStation,
+                        targetCurrency: displayCurrency,
+                        language,
+                      });
+                    } else {
+                      exportEmdAuditListToExcel({
+                        details: data.filteredDetails,
+                        xofRates,
+                        targetCurrency: displayCurrency,
+                        language,
+                      });
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Excel</span>
+                </button>
               </div>
             </div>
 
@@ -1166,7 +1291,16 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
                             ? ` (${formatIssuingPointLabel(row.pointCode, language)})`
                             : ""}
                         </td>
-                        <td className="py-2 px-3 font-bold text-indigo-700 dark:text-indigo-400">{row.agent}</td>
+                        <td
+                          className="py-2 px-3 font-sans font-bold text-indigo-700 dark:text-indigo-400"
+                          title={row.agent}
+                        >
+                          {row.agentName ||
+                            resolveAgentName({
+                              compositeCode: row.agent,
+                              station: row.station !== "N/D" ? row.station : undefined,
+                            })}
+                        </td>
                         <td className="py-2 px-3 text-slate-600 dark:text-slate-400">{row.stationNumber}</td>
                         <td className="py-2 px-3 text-right font-bold">{row.emdCount}</td>
                         <td className="py-2 px-3 text-right">{row.pieces32kg}</td>
@@ -1231,7 +1365,18 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
                               {iss.issuingStation || "—"}
                               {iss.issuingPointCode ? `(${iss.issuingPointCode})` : ""}
                             </span>
-                            {iss.issuingAgent ? ` · ${iss.issuingAgent}` : ""}
+                            {iss.issuingAgent ? (
+                              <span
+                                className="font-sans font-semibold text-slate-800 dark:text-slate-100"
+                                title={iss.issuingAgent}
+                              >
+                                {` · ${resolveAgentName({
+                                  compositeCode: iss.issuingAgent,
+                                  station: iss.issuingStation,
+                                  signIn: iss.issuingAgentSignIn,
+                                })}`}
+                              </span>
+                            ) : null}
                             {iss.issuingStationNumber ? (
                               <div className="text-[10px] text-slate-500">STA-{iss.issuingStationNumber}</div>
                             ) : null}
@@ -1243,7 +1388,9 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
                             {d.pnr && <div className="text-[10px] text-slate-500">{d.pnr}</div>}
                           </td>
                           <td className="py-2 px-3 text-slate-700 dark:text-slate-300">
-                            {d.coupons.map((c) => formatEmdRoute(c.route)).join(" · ") || "—"}
+                            {d.coupons
+                              .map((c) => formatEmdRouteCouponLabel(c.route, c.couponNumber))
+                              .join(" · ") || "—"}
                           </td>
                           <td className="py-2 px-3">
                             <div>{d.reasonForIssuance || "—"}</div>

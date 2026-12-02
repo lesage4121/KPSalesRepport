@@ -16,6 +16,7 @@ import {
 import { FlightEvolutionPoint, FlightKeySummary } from "./manifestDb";
 import {
   computeTransportedPassengerReport,
+  evaluateClassDiscrepancy,
   getDcsFlightDateSortOrder,
   getFlightWebCheckinCount,
   getPassengerDepartureType,
@@ -71,6 +72,7 @@ export interface DailyOperationsStatRow {
   dateKey: string;
   flightsCount: number;
   totalPassengers: number;
+  localPassengers?: number;
   rawPassengersCount: number;
   deduplicatedCount: number;
   economy: number;
@@ -194,6 +196,7 @@ export function exportDailyOperationsStatsToCSV(
     (acc, d) => {
       acc.flights += d.flightsCount;
       acc.transported += d.totalPassengers;
+      acc.localTransported += d.localPassengers ?? d.totalPassengers;
       acc.raw += d.rawPassengersCount;
       acc.dedup += d.deduplicatedCount;
       acc.eco += d.economy;
@@ -212,6 +215,7 @@ export function exportDailyOperationsStatsToCSV(
     {
       flights: 0,
       transported: 0,
+      localTransported: 0,
       raw: 0,
       dedup: 0,
       eco: 0,
@@ -232,8 +236,8 @@ export function exportDailyOperationsStatsToCSV(
   const totalEcoShare = totalCab > 0 ? ((totals.eco / totalCab) * 100).toFixed(1) : "0.0";
   const totalBizShare = totalCab > 0 ? ((totals.biz / totalCab) * 100).toFixed(1) : "0.0";
   const totalWbShare =
-    totals.transported > 0
-      ? ((totals.webCheckin / totals.transported) * 100).toFixed(1)
+    totals.localTransported > 0
+      ? ((totals.webCheckin / totals.localTransported) * 100).toFixed(1)
       : "0.0";
 
   const rows: (string | number)[][] = [
@@ -289,8 +293,9 @@ export function exportDailyOperationsStatsToCSV(
         ],
     ...days.map((d) => {
       const wb = d.webCheckin ?? 0;
+      const localDenom = d.localPassengers ?? d.totalPassengers;
       const wbPct =
-        d.totalPassengers > 0 ? ((wb / d.totalPassengers) * 100).toFixed(1) : "0.0";
+        localDenom > 0 ? ((wb / localDenom) * 100).toFixed(1) : "0.0";
       return [
         d.dateKey,
         d.flightsCount,
@@ -362,6 +367,7 @@ export function exportDailyOperationsStatsToPDF(
     (acc, d) => {
       acc.flights += d.flightsCount;
       acc.transported += d.totalPassengers;
+      acc.localTransported += d.localPassengers ?? d.totalPassengers;
       acc.raw += d.rawPassengersCount;
       acc.dedup += d.deduplicatedCount;
       acc.eco += d.economy;
@@ -379,6 +385,7 @@ export function exportDailyOperationsStatsToPDF(
     {
       flights: 0,
       transported: 0,
+      localTransported: 0,
       raw: 0,
       dedup: 0,
       eco: 0,
@@ -398,8 +405,8 @@ export function exportDailyOperationsStatsToPDF(
   const ecoPct = totalCab > 0 ? ((totals.eco / totalCab) * 100).toFixed(1) : "0.0";
   const bizPct = totalCab > 0 ? ((totals.biz / totalCab) * 100).toFixed(1) : "0.0";
   const wbPct =
-    totals.transported > 0
-      ? ((totals.webCheckin / totals.transported) * 100).toFixed(1)
+    totals.localTransported > 0
+      ? ((totals.webCheckin / totals.localTransported) * 100).toFixed(1)
       : "0.0";
 
   // KPI Summary table
@@ -498,8 +505,9 @@ export function exportDailyOperationsStatsToPDF(
     body: [
       ...days.map((d) => {
         const dWb = d.webCheckin ?? 0;
+        const dLocalDenom = d.localPassengers ?? d.totalPassengers;
         const dWbPct =
-          d.totalPassengers > 0 ? ((dWb / d.totalPassengers) * 100).toFixed(1) : "0.0";
+          dLocalDenom > 0 ? ((dWb / dLocalDenom) * 100).toFixed(1) : "0.0";
         return [
           d.dateKey,
           d.flightsCount,
@@ -572,7 +580,8 @@ export function exportDailyOperationsStatsToPDF(
 export function exportManifestOverviewReportToCSV(
   dateGroups: ManifestOverviewDateGroupExport[],
   flights: ManifestFlight[],
-  language: "fr" | "en" = "fr"
+  language: "fr" | "en" = "fr",
+  priorLegPaxKeysMap?: Map<string, Set<string>>
 ) {
   const isEn = language === "en";
   const locale = isEn ? "en-US" : "fr-FR";
@@ -629,8 +638,8 @@ export function exportManifestOverviewReportToCSV(
         ],
     ...dateGroups.map((g) => {
       const wbPct =
-        g.transported.totalPassengers > 0
-          ? ((g.transported.webCheckin / g.transported.totalPassengers) * 100).toFixed(1)
+        g.transported.localPassengers > 0
+          ? ((g.transported.webCheckin / g.transported.localPassengers) * 100).toFixed(1)
           : "0.0";
       return [
         g.date,
@@ -711,7 +720,7 @@ export function exportManifestOverviewReportToCSV(
       f.aircraftType,
       f.configRaw || "-",
       f.grandTotals.passengersCount,
-      getFlightWebCheckinCount(f),
+      getFlightWebCheckinCount(f, priorLegPaxKeysMap?.get(f.id)),
       f.businessTotals.passengersCount,
       f.economyTotals.passengersCount,
       f.grandTotals.male,
@@ -736,7 +745,8 @@ export function exportManifestOverviewReportToCSV(
 export function exportManifestOverviewReportToPDF(
   dateGroups: ManifestOverviewDateGroupExport[],
   flights: ManifestFlight[],
-  language: "fr" | "en" = "fr"
+  language: "fr" | "en" = "fr",
+  priorLegPaxKeysMap?: Map<string, Set<string>>
 ) {
   const isEn = language === "en";
   const locale = isEn ? "en-US" : "fr-FR";
@@ -801,8 +811,8 @@ export function exportManifestOverviewReportToPDF(
     ],
     body: dateGroups.map((g) => {
       const wbPct =
-        g.transported.totalPassengers > 0
-          ? ((g.transported.webCheckin / g.transported.totalPassengers) * 100).toFixed(1)
+        g.transported.localPassengers > 0
+          ? ((g.transported.webCheckin / g.transported.localPassengers) * 100).toFixed(1)
           : "0.0";
       return [
         g.date,
@@ -881,7 +891,7 @@ export function exportManifestOverviewReportToPDF(
       `${f.departureTimeFormatted} | ${f.aircraftType}`,
       f.configRaw || "-",
       `${f.grandTotals.passengersCount} (${f.businessTotals.passengersCount}C/${f.economyTotals.passengersCount}Y)`,
-      getFlightWebCheckinCount(f),
+      getFlightWebCheckinCount(f, priorLegPaxKeysMap?.get(f.id)),
       `${f.grandTotals.male}/${f.grandTotals.female}/${f.grandTotals.child}/${f.grandTotals.infant}`,
       `${f.grandTotals.bagsCount} pcs | ${f.grandTotals.totalWeight.toLocaleString(locale)} kg`,
       f.baggageUncoveredDeviationsCount > 0
@@ -2239,17 +2249,18 @@ export function exportScheduledFlightsToExcel(
 export function exportManifestOverviewReportToExcel(
   dateGroups: ManifestOverviewDateGroupExport[],
   flights: ManifestFlight[],
-  language: "fr" | "en" = "fr"
+  language: "fr" | "en" = "fr",
+  priorLegPaxKeysMap?: Map<string, Set<string>>
 ): void {
   const isEn = language === "en";
   const wb = XLSX.utils.book_new();
 
   const summaryRows = dateGroups.map((g) => {
     const wbPct =
-      g.transported.totalPassengers > 0
+      g.transported.localPassengers > 0
         ? Number(
             (
-              (g.transported.webCheckin / g.transported.totalPassengers) *
+              (g.transported.webCheckin / g.transported.localPassengers) *
               100
             ).toFixed(1)
           )
@@ -2299,7 +2310,7 @@ export function exportManifestOverviewReportToExcel(
   const flightRows = flights.map((f) => {
     const noShowCount = f.passengers.filter(isPassengerNoShow).length;
     const noTicketCount = f.passengers.filter(isPassengerNoTicket).length;
-    const wbCount = getFlightWebCheckinCount(f);
+    const wbCount = getFlightWebCheckinCount(f, priorLegPaxKeysMap?.get(f.id));
     return isEn
       ? {
           Date: normalizeDcsFlightDate(f.date),
@@ -2423,8 +2434,14 @@ export function exportFlightDetailReportToPDF(params: {
   const noShowCount = passengers.filter(isPassengerNoShow).length;
   const noTicketCount = passengers.filter(isPassengerNoTicket).length;
   const paperTktCount = passengers.filter(isPassengerPaperTicket).length;
-  const wbCount = seated.filter(isPassengerWebCheckin).length;
-  const wbPct = seated.length > 0 ? ((wbCount / seated.length) * 100).toFixed(1) : "0.0";
+  const localSeated = seated.filter(
+    (p) => getPassengerDepartureType(p, flight, priorLegPaxKeys) === "LOCAL"
+  );
+  const wbCount = localSeated.filter(isPassengerWebCheckin).length;
+  const wbPct =
+    localSeated.length > 0
+      ? ((wbCount / localSeated.length) * 100).toFixed(1)
+      : "0.0";
 
   doc.setFont("helvetica", "bold");
   doc.setFontSize(9.5);
@@ -2512,6 +2529,7 @@ export function exportFlightDetailReportToPDF(params: {
         ? [
             "#",
             "Passenger",
+            "PNR",
             "Cab/Cls",
             "Seat",
             "Type",
@@ -2526,6 +2544,7 @@ export function exportFlightDetailReportToPDF(params: {
         : [
             "#",
             "Passager",
+            "PNR",
             "Cab/Cls",
             "Siège",
             "Provenance",
@@ -2569,10 +2588,17 @@ export function exportFlightDetailReportToPDF(params: {
       ]
         .filter(Boolean)
         .join(" | ");
+      const clsAudit =
+        p.classDiscrepancy ??
+        evaluateClassDiscrepancy(p.bookingClass, p.ticket?.bookingClass);
+      const cabClsText = clsAudit
+        ? `${p.cabinClass}/${p.bookingClass} (${clsAudit})`
+        : `${p.cabinClass}/${p.bookingClass}`;
       return [
         String(p.classSeq || idx + 1).padStart(3, "0"),
         p.fullNameDisplay,
-        `${p.cabinClass}/${p.bookingClass}`,
+        p.pnr || "-",
+        cabClsText,
         p.seat || (isPassengerNoShow(p) ? "NOSHOW" : "-"),
         depLabel,
         p.destination,
@@ -2591,14 +2617,22 @@ export function exportFlightDetailReportToPDF(params: {
       fontStyle: "bold",
       fontSize: 7,
     },
-    styles: { fontSize: 6.8, cellPadding: 1.5 },
+    styles: { fontSize: 6.6, cellPadding: 1.4 },
     didParseCell: (data) => {
       if (
         data.section === "body" &&
-        data.column.index === 9 &&
+        data.column.index === 10 &&
         (data.cell.text[0] === "Sans EMD" || data.cell.text[0] === "No EMD")
       ) {
         data.cell.styles.textColor = [190, 18, 60];
+        data.cell.styles.fontStyle = "bold";
+      }
+      if (
+        data.section === "body" &&
+        data.column.index === 12 &&
+        /^TKT\b/i.test(data.cell.text[0] || "")
+      ) {
+        data.cell.styles.textColor = [220, 38, 38];
         data.cell.styles.fontStyle = "bold";
       }
     },
@@ -2647,8 +2681,14 @@ export function exportFlightDetailReportToExcel(params: {
   const noShowCount = passengers.filter(isPassengerNoShow).length;
   const noTicketCount = passengers.filter(isPassengerNoTicket).length;
   const paperTktCount = passengers.filter(isPassengerPaperTicket).length;
-  const wbCount = seated.filter(isPassengerWebCheckin).length;
-  const wbPct = seated.length > 0 ? ((wbCount / seated.length) * 100).toFixed(1) : "0.0";
+  const localSeated = seated.filter(
+    (p) => getPassengerDepartureType(p, flight, priorLegPaxKeys) === "LOCAL"
+  );
+  const wbCount = localSeated.filter(isPassengerWebCheckin).length;
+  const wbPct =
+    localSeated.length > 0
+      ? ((wbCount / localSeated.length) * 100).toFixed(1)
+      : "0.0";
 
   const summaryRow = isEn
     ? {
@@ -2707,13 +2747,19 @@ export function exportFlightDetailReportToExcel(params: {
           ? "Transfer"
           : "Correspondance"
         : "Local";
+    const clsAudit =
+      p.classDiscrepancy ??
+      evaluateClassDiscrepancy(p.bookingClass, p.ticket?.bookingClass);
     return isEn
       ? {
           Seq: String(p.classSeq || idx + 1).padStart(3, "0"),
           "Last Name": p.lastName,
           "First Name": p.firstName,
+          PNR: p.pnr || "-",
           Cabin: p.cabinClass,
           Class: p.bookingClass,
+          "Ticket Class": p.ticket?.bookingClass || "",
+          "Class Audit": clsAudit || "",
           Seat: p.seat || "NOSHOW",
           "Origin Type": depLabel,
           Dest: p.destination,
@@ -2733,13 +2779,17 @@ export function exportFlightDetailReportToExcel(params: {
             ? "TKT (Paper)"
             : "ET",
           "Edit Codes": p.editCodes.join(" "),
+          "CM Comments": (p.cmRemarks || []).join(" | "),
         }
       : {
           Ordre: String(p.classSeq || idx + 1).padStart(3, "0"),
           Nom: p.lastName,
           Prénom: p.firstName,
+          PNR: p.pnr || "-",
           Cabine: p.cabinClass,
           Classe: p.bookingClass,
+          "Classe Billet": p.ticket?.bookingClass || "",
+          "Audit Classe": clsAudit || "",
           Siège: p.seat || "NOSHOW",
           Provenance: depLabel,
           Dest: p.destination,
@@ -2759,6 +2809,7 @@ export function exportFlightDetailReportToExcel(params: {
             ? "TKT (Papier)"
             : "ET",
           "Edit Codes": p.editCodes.join(" "),
+          "Commentaires CM": (p.cmRemarks || []).join(" | "),
         };
   });
 
@@ -2826,19 +2877,27 @@ export function exportFilteredPassengersReportToPDF(params: {
   let bags = 0;
   let weight = 0;
   let wb = 0;
+  let localSeated = 0;
   let noEt = 0;
   let tkt = 0;
   let noShow = 0;
   const emdSet = new Set<string>();
 
-  for (const { passenger: p } of entries) {
+  for (const entry of entries) {
+    const { flight, passenger: p } = entry;
     if (p.cabinClass === "C") business++;
     else economy++;
     if (!p.isChild && p.gender === "M") male++;
     else if (!p.isChild && p.gender === "F") female++;
     else if (p.isChild) child++;
     if (p.hasInfant) infant++;
-    if (isPassengerWebCheckin(p)) wb++;
+    const depType =
+      entry.depType ??
+      getPassengerDepartureType(p, flight, priorLegPaxKeysMap.get(flight.id));
+    if (isPassengerWithSeat(p) && depType === "LOCAL") {
+      localSeated++;
+      if (isPassengerWebCheckin(p)) wb++;
+    }
     if (isPassengerNoTicket(p)) noEt++;
     if (isPassengerPaperTicket(p)) tkt++;
     if (isPassengerNoShow(p)) noShow++;
@@ -2846,7 +2905,7 @@ export function exportFilteredPassengersReportToPDF(params: {
     bags += getPaxEffectiveBags(p);
     weight += p.totalBagWeight || 0;
   }
-  const wbPct = entries.length > 0 ? ((wb / entries.length) * 100).toFixed(1) : "0.0";
+  const wbPct = localSeated > 0 ? ((wb / localSeated) * 100).toFixed(1) : "0.0";
 
   doc.setFont("helvetica", "bold");
   doc.setFontSize(9.5);
@@ -2936,6 +2995,7 @@ export function exportFilteredPassengersReportToPDF(params: {
             "Type",
             "Cab",
             "Passenger",
+            "PNR",
             "Seat",
             "WB",
             "Bags/Wt",
@@ -2950,6 +3010,7 @@ export function exportFilteredPassengersReportToPDF(params: {
             "Prov.",
             "Cab",
             "Passager",
+            "PNR",
             "Siège",
             "WB",
             "Bag/Poids",
@@ -2999,13 +3060,20 @@ export function exportFilteredPassengersReportToPDF(params: {
       ]
         .filter(Boolean)
         .join(" | ");
+      const clsAudit =
+        p.classDiscrepancy ??
+        evaluateClassDiscrepancy(p.bookingClass, p.ticket?.bookingClass);
+      const cabClsText = clsAudit
+        ? `${p.cabinClass}/${p.bookingClass} (${clsAudit})`
+        : `${p.cabinClass}/${p.bookingClass}`;
       return [
         normDate,
         `${flight.airline}${flight.flightNumber}`,
         sectorLabel || `${flight.origin}->${p.destination}`,
         depLabel,
-        `${p.cabinClass}/${p.bookingClass}`,
+        cabClsText,
         p.fullNameDisplay,
+        p.pnr || "-",
         p.seat || (isPassengerNoShow(p) ? "NOSHOW" : "-"),
         isPassengerWebCheckin(p) ? "WB" : "-",
         `${getPaxEffectiveBags(p)}/${p.totalBagWeight}kg`,
@@ -3021,14 +3089,22 @@ export function exportFilteredPassengersReportToPDF(params: {
       fontStyle: "bold",
       fontSize: 7,
     },
-    styles: { fontSize: 6.7, cellPadding: 1.4 },
+    styles: { fontSize: 6.5, cellPadding: 1.35 },
     didParseCell: (data) => {
       if (
         data.section === "body" &&
-        data.column.index === 9 &&
+        data.column.index === 10 &&
         (data.cell.text[0] === "Sans EMD" || data.cell.text[0] === "No EMD")
       ) {
         data.cell.styles.textColor = [190, 18, 60];
+        data.cell.styles.fontStyle = "bold";
+      }
+      if (
+        data.section === "body" &&
+        data.column.index === 12 &&
+        /^TKT\b/i.test(data.cell.text[0] || "")
+      ) {
+        data.cell.styles.textColor = [220, 38, 38];
         data.cell.styles.fontStyle = "bold";
       }
     },
@@ -3117,7 +3193,10 @@ export function exportGlobalStationDailyReportToPDF(params: {
     let totWb = 0;
 
     for (const [station, stFlights] of stationEntries) {
-      const transported = computeTransportedPassengerReport(stFlights);
+      const transported = computeTransportedPassengerReport(
+        stFlights,
+        priorLegPaxKeysMap
+      );
       const stationEmds = new Set<string>();
       let noEmdExcess = 0;
       let noEt = 0;
@@ -3145,17 +3224,18 @@ export function exportGlobalStationDailyReportToPDF(params: {
           });
           if (p.baggageCompliance === "ECART_NON_COUVERT") noEmdExcess++;
           if (p.kpFrequentFlyer || p.partnerFrequentFlyer) ft++;
-          if (isPassengerWebCheckin(p)) wb++;
 
           const depType = getPassengerDepartureType(p, f, priorKeys);
-          if (depType === "LOCAL") local++;
-          else if (depType === "TRANSIT") transit++;
+          if (depType === "LOCAL") {
+            local++;
+            if (isPassengerWebCheckin(p)) wb++;
+          } else if (depType === "TRANSIT") transit++;
           else transfer++;
         }
       }
 
       const paxCount = transported.totalPassengers;
-      const wbPct = paxCount > 0 ? ((wb / paxCount) * 100).toFixed(1) : "0.0";
+      const wbPct = local > 0 ? ((wb / local) * 100).toFixed(1) : "0.0";
 
       rows.push([
         station,
@@ -3186,10 +3266,13 @@ export function exportGlobalStationDailyReportToPDF(params: {
       totWb += wb;
     }
 
-    const dayTransported = computeTransportedPassengerReport(targetFlights);
+    const dayTransported = computeTransportedPassengerReport(
+      targetFlights,
+      priorLegPaxKeysMap
+    );
     const dedupPax = dayTransported.totalPassengers;
     const totWbPct =
-      totPax > 0 ? ((totWb / totPax) * 100).toFixed(1) : "0.0";
+      totLocal > 0 ? ((totWb / totLocal) * 100).toFixed(1) : "0.0";
 
     const footRow: (string | number)[] = [
       "TOTAL",
@@ -3318,6 +3401,792 @@ export function exportGlobalStationDailyReportToPDF(params: {
     `${isEn ? "ASKY_Global_Station_Report" : "ASKY_Rapport_Global_Stations"}_${todayIso()}.pdf`
   );
 }
+
+/* -------------------------------------------------------------------------- */
+/* 6. Analytics Tables Exports (Global Excel, BI Matrices, Web Check-in, Bag) */
+/* -------------------------------------------------------------------------- */
+
+export function exportFlightAnalyticsReportToExcel(
+  summary: AnalyticsKpiExportSummary,
+  flightRows: AnalyticsFlightExportRow[],
+  language: "fr" | "en" = "fr"
+) {
+  const isEn = language === "en";
+  const wb = XLSX.utils.book_new();
+
+  const summaryRows = [
+    isEn
+      ? {
+          Scope: summary.scopeLabel,
+          "Tracked Days": summary.totalDays,
+          Segments: summary.totalSegments,
+          "Traveled Pax": summary.traveledTotal,
+          "Eco (Y)": summary.traveledEco,
+          "Business (C)": summary.traveledBiz,
+          "Web Check-in (WB)": summary.webCheckinTotal ?? 0,
+          "WB Rate (%)": summary.webCheckinRatePct ?? 0,
+          "Offered Seats": summary.offeredTotalCapacity,
+          "Global LF (%)": summary.globalLoadFactorPct ?? "-",
+          "No-Show": summary.noShowTotal,
+          "No-Show Rate (%)": summary.noShowRatePct,
+          "Total Bags": summary.totalBags,
+          "Total Weight (kg)": summary.totalWeight,
+          "Avg kg/Pax": summary.avgWeightPerPax,
+          "Uncovered Dev.": summary.uncoveredDeviations,
+          EMD: summary.emdCount,
+        }
+      : {
+          Périmètre: summary.scopeLabel,
+          "Jours Analysés": summary.totalDays,
+          Tronçons: summary.totalSegments,
+          "Pax Transportés": summary.traveledTotal,
+          "Éco (Y)": summary.traveledEco,
+          "Business (C)": summary.traveledBiz,
+          "Check-in Web (WB)": summary.webCheckinTotal ?? 0,
+          "Taux WB (%)": summary.webCheckinRatePct ?? 0,
+          "Sièges Offerts": summary.offeredTotalCapacity,
+          "LF Global (%)": summary.globalLoadFactorPct ?? "-",
+          "No-Show": summary.noShowTotal,
+          "Taux No-Show (%)": summary.noShowRatePct,
+          "Bagages (pcs)": summary.totalBags,
+          "Poids Total (kg)": summary.totalWeight,
+          "Moy. kg/Pax": summary.avgWeightPerPax,
+          "Écarts Sans EMD": summary.uncoveredDeviations,
+          EMD: summary.emdCount,
+        },
+  ];
+
+  const flightSheet = flightRows.map((r) =>
+    isEn
+      ? {
+          Flight: r.flightLabel,
+          Origins: r.origins,
+          Destinations: r.destinations,
+          "Tail Nbr": r.tailNbr || "-",
+          "Aircraft Type": r.equipmentType || "-",
+          "Seat Capacity": r.seatCapacity ?? "-",
+          Segments: r.segmentsCount,
+          "Traveled Pax": r.traveledTotal,
+          "Web Check-in (WB)": r.webCheckinCount ?? 0,
+          "WB (%)": r.webCheckinRatePct ?? 0,
+          "Eco (Y)": r.traveledEco,
+          "Biz (C)": r.traveledBiz,
+          "Avg Pax": r.avgTraveled,
+          "Global LF (%)": r.loadFactorPct ?? "-",
+          "Eco LF (%)": r.ecoLfPct ?? "-",
+          "Biz LF (%)": r.bizLfPct ?? "-",
+          "No-Show": r.noShowTotal,
+          "No-Show (%)": r.noShowRatePct,
+          "Weight (kg)": r.totalWeight,
+          "Avg kg/Pax": r.avgWeightPerPax,
+          "Uncovered Dev.": r.uncoveredDeviations,
+          EMD: r.emdCount,
+        }
+      : {
+          Vol: r.flightLabel,
+          Origines: r.origins,
+          Destinations: r.destinations,
+          Immatriculation: r.tailNbr || "-",
+          "Type Appareil": r.equipmentType || "-",
+          Capacité: r.seatCapacity ?? "-",
+          Vols: r.segmentsCount,
+          "Pax Transportés": r.traveledTotal,
+          "Check-in Web (WB)": r.webCheckinCount ?? 0,
+          "Taux WB (%)": r.webCheckinRatePct ?? 0,
+          "Éco (Y)": r.traveledEco,
+          "Biz (C)": r.traveledBiz,
+          "Moy. Pax": r.avgTraveled,
+          "LF Global (%)": r.loadFactorPct ?? "-",
+          "LF Éco (%)": r.ecoLfPct ?? "-",
+          "LF Biz (%)": r.bizLfPct ?? "-",
+          "No-Show": r.noShowTotal,
+          "Taux No-Show (%)": r.noShowRatePct,
+          "Poids (kg)": r.totalWeight,
+          "Moy. kg/Pax": r.avgWeightPerPax,
+          "Écarts Sans EMD": r.uncoveredDeviations,
+          EMD: r.emdCount,
+        }
+  );
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(summaryRows),
+    isEn ? "KPI Summary" : "Résumé KPIs"
+  );
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(flightSheet.length > 0 ? flightSheet : [{ Info: "-" }]),
+    isEn ? "By Flight" : "Par Vol"
+  );
+  XLSX.writeFile(
+    wb,
+    `${isEn ? "ASKY_Aviation_Analytics_Report" : "ASKY_Rapport_Statistique_Analyse"}_${todayIso()}.xlsx`
+  );
+}
+
+export interface BiMatrixFlightExportRow {
+  flightNumber: string;
+  origins: string[];
+  destinations: string[];
+  segmentsCount: number;
+  avgCapacity: number | null;
+  avgTraveled: number;
+  traveledTotal: number;
+  loadFactorPct: number | null;
+  ecoLfPct: number | null;
+  bizLfPct: number | null;
+  noShowTotal: number;
+  noShowRatePct: number;
+  avgWeightPerPax: number;
+  emdCount: number;
+}
+
+export interface BiMatrixFleetExportRow {
+  tailNbr: string;
+  equipmentType: string;
+  aircraftConfig: string;
+  segmentsCount: number;
+  offeredSeats: number;
+  traveledTotal: number;
+  emptySeats: number;
+  loadFactorPct: number;
+  flightTimeLabel: string;
+  groundTimeLabel: string;
+  utilizationRatePct: number;
+}
+
+export interface BiMatrixSectorExportRow {
+  sector: string;
+  segmentsCount: number;
+  traveledTotal: number;
+  avgTraveled: number;
+  offeredSeats: number;
+  loadFactorPct: number | null;
+  noShowTotal: number;
+  noShowRatePct: number;
+  totalWeight: number;
+}
+
+export function exportBiMatrixToPDF(params: {
+  mode: "FLIGHTS" | "FLEET" | "SECTORS";
+  flightsRows?: BiMatrixFlightExportRow[];
+  fleetRows?: BiMatrixFleetExportRow[];
+  sectorRows?: BiMatrixSectorExportRow[];
+  language?: "fr" | "en";
+}) {
+  const { mode, flightsRows = [], fleetRows = [], sectorRows = [], language = "fr" } = params;
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+
+  const title =
+    mode === "FLIGHTS"
+      ? isEn ? "BI Matrix — Flight Numbers Performance" : "Matrice BI — Performance par N° de Vol"
+      : mode === "FLEET"
+      ? isEn ? "BI Matrix — Fleet & Aircraft Utilization" : "Matrice BI — Utilisation Flotte & Appareils"
+      : isEn ? "BI Matrix — Physical Sectors Performance" : "Matrice BI — Performance par Tronçon";
+
+  drawAskyPdfHeader(
+    doc,
+    title,
+    `${
+      mode === "FLIGHTS" ? flightsRows.length : mode === "FLEET" ? fleetRows.length : sectorRows.length
+    } ${isEn ? "row(s)" : "ligne(s)"}`,
+    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+  );
+
+  if (mode === "FLIGHTS") {
+    pdfAutoTable(doc, {
+      startY: 40,
+      head: [[
+        isEn ? "Flight" : "N° Vol",
+        isEn ? "Origins / Dest." : "Axes",
+        isEn ? "Legs" : "Vols",
+        isEn ? "Avg Cap." : "Cap. Moy.",
+        isEn ? "Avg Pax" : "Moy. Pax",
+        "Total Pax",
+        "Load Factor",
+        isEn ? "Eco LF" : "Éco LF",
+        "Biz LF",
+        "No-Show",
+        "kg/pax",
+        "EMD",
+      ]],
+      body: flightsRows.map((fg) => [
+        `KP${fg.flightNumber}`,
+        `${fg.origins.join("/")} -> ${fg.destinations.slice(0, 3).join("/")}`,
+        fg.segmentsCount,
+        fg.avgCapacity ?? "-",
+        fg.avgTraveled,
+        fg.traveledTotal.toLocaleString(locale),
+        fg.loadFactorPct !== null ? `${fg.loadFactorPct}%` : "-",
+        fg.ecoLfPct !== null ? `${fg.ecoLfPct}%` : "-",
+        fg.bizLfPct !== null ? `${fg.bizLfPct}%` : "-",
+        `${fg.noShowRatePct}% (${fg.noShowTotal})`,
+        fg.avgWeightPerPax,
+        fg.emdCount,
+      ]),
+      theme: "striped",
+      headStyles: { fillColor: [50, 27, 10], textColor: [247, 186, 66], fontStyle: "bold", fontSize: 8 },
+      styles: { fontSize: 8, cellPadding: 2 },
+    });
+  } else if (mode === "FLEET") {
+    pdfAutoTable(doc, {
+      startY: 40,
+      head: [[
+        isEn ? "Tail No." : "Immat.",
+        isEn ? "Type / Config" : "Type / Config",
+        isEn ? "Legs" : "Vols",
+        isEn ? "Offered" : "Offerts",
+        isEn ? "Occupied" : "Occupés",
+        isEn ? "Empty" : "Vides",
+        "Load Factor",
+        isEn ? "Flight Time" : "Temps Vol",
+        isEn ? "Ground" : "Escales",
+        "Util. /12h",
+      ]],
+      body: fleetRows.map((t) => [
+        t.tailNbr,
+        `${t.equipmentType} (${t.aircraftConfig})`,
+        t.segmentsCount,
+        t.offeredSeats.toLocaleString(locale),
+        t.traveledTotal.toLocaleString(locale),
+        t.emptySeats.toLocaleString(locale),
+        `${t.loadFactorPct}%`,
+        t.flightTimeLabel,
+        t.groundTimeLabel,
+        t.utilizationRatePct > 0 ? `${t.utilizationRatePct}%` : "-",
+      ]),
+      theme: "striped",
+      headStyles: { fillColor: [50, 27, 10], textColor: [247, 186, 66], fontStyle: "bold", fontSize: 8 },
+      styles: { fontSize: 8, cellPadding: 2 },
+    });
+  } else {
+    pdfAutoTable(doc, {
+      startY: 40,
+      head: [[
+        isEn ? "Physical Sector" : "Tronçon Physique",
+        isEn ? "Flights" : "Vols",
+        "Total Pax",
+        isEn ? "Avg Pax" : "Moy. Pax",
+        isEn ? "Offered Seats" : "Sièges Offerts",
+        "Load Factor",
+        "No-Show",
+        isEn ? "Bags (kg)" : "Bagages (kg)",
+      ]],
+      body: sectorRows.map((s) => [
+        s.sector,
+        s.segmentsCount,
+        s.traveledTotal.toLocaleString(locale),
+        s.avgTraveled,
+        s.offeredSeats > 0 ? s.offeredSeats.toLocaleString(locale) : "-",
+        s.loadFactorPct !== null ? `${s.loadFactorPct}%` : "-",
+        `${s.noShowRatePct}% (${s.noShowTotal})`,
+        `${s.totalWeight.toLocaleString(locale)} kg`,
+      ]),
+      theme: "striped",
+      headStyles: { fillColor: [50, 27, 10], textColor: [247, 186, 66], fontStyle: "bold", fontSize: 8 },
+      styles: { fontSize: 8, cellPadding: 2 },
+    });
+  }
+
+  addPdfPageFooters(doc, `ASKY Analytics · ${title}`);
+  doc.save(`ASKY_BI_${mode}_${todayIso()}.pdf`);
+}
+
+export function exportBiMatrixToExcel(params: {
+  mode: "FLIGHTS" | "FLEET" | "SECTORS";
+  flightsRows?: BiMatrixFlightExportRow[];
+  fleetRows?: BiMatrixFleetExportRow[];
+  sectorRows?: BiMatrixSectorExportRow[];
+  language?: "fr" | "en";
+}) {
+  const { mode, flightsRows = [], fleetRows = [], sectorRows = [], language = "fr" } = params;
+  const isEn = language === "en";
+  const wb = XLSX.utils.book_new();
+
+  let sheetRows: Record<string, string | number>[] = [];
+  if (mode === "FLIGHTS") {
+    sheetRows = flightsRows.map((fg): Record<string, string | number> =>
+      isEn
+        ? {
+            Flight: `KP${fg.flightNumber}`,
+            "Origins / Dest.": `${fg.origins.join("/")} -> ${fg.destinations.slice(0, 3).join("/")}`,
+            Legs: fg.segmentsCount,
+            "Avg Cap.": fg.avgCapacity ?? "-",
+            "Avg Pax": fg.avgTraveled,
+            "Total Pax": fg.traveledTotal,
+            "Load Factor (%)": fg.loadFactorPct ?? "-",
+            "Eco LF (%)": fg.ecoLfPct ?? "-",
+            "Biz LF (%)": fg.bizLfPct ?? "-",
+            "No-Show": fg.noShowTotal,
+            "No-Show (%)": fg.noShowRatePct,
+            "kg/pax": fg.avgWeightPerPax,
+            EMD: fg.emdCount,
+          }
+        : {
+            "N° Vol": `KP${fg.flightNumber}`,
+            Axes: `${fg.origins.join("/")} -> ${fg.destinations.slice(0, 3).join("/")}`,
+            Vols: fg.segmentsCount,
+            "Cap. Moy.": fg.avgCapacity ?? "-",
+            "Moy. Pax": fg.avgTraveled,
+            "Total Pax": fg.traveledTotal,
+            "Load Factor (%)": fg.loadFactorPct ?? "-",
+            "Éco LF (%)": fg.ecoLfPct ?? "-",
+            "Biz LF (%)": fg.bizLfPct ?? "-",
+            "No-Show": fg.noShowTotal,
+            "No-Show (%)": fg.noShowRatePct,
+            "kg/pax": fg.avgWeightPerPax,
+            EMD: fg.emdCount,
+          }
+    );
+  } else if (mode === "FLEET") {
+    sheetRows = fleetRows.map((t): Record<string, string | number> =>
+      isEn
+        ? {
+            "Tail No.": t.tailNbr,
+            "Type / Config": `${t.equipmentType} (${t.aircraftConfig})`,
+            Legs: t.segmentsCount,
+            Offered: t.offeredSeats,
+            Occupied: t.traveledTotal,
+            Empty: t.emptySeats,
+            "Load Factor (%)": t.loadFactorPct,
+            "Flight Time": t.flightTimeLabel,
+            Ground: t.groundTimeLabel,
+            "Util. /12h (%)": t.utilizationRatePct,
+          }
+        : {
+            Immatriculation: t.tailNbr,
+            "Type / Config": `${t.equipmentType} (${t.aircraftConfig})`,
+            Vols: t.segmentsCount,
+            Offerts: t.offeredSeats,
+            Occupés: t.traveledTotal,
+            Vides: t.emptySeats,
+            "Load Factor (%)": t.loadFactorPct,
+            "Temps Vol": t.flightTimeLabel,
+            Escales: t.groundTimeLabel,
+            "Util. /12h (%)": t.utilizationRatePct,
+          }
+    );
+  } else {
+    sheetRows = sectorRows.map((s): Record<string, string | number> =>
+      isEn
+        ? {
+            "Physical Sector": s.sector,
+            Flights: s.segmentsCount,
+            "Total Pax": s.traveledTotal,
+            "Avg Pax": s.avgTraveled,
+            "Offered Seats": s.offeredSeats,
+            "Load Factor (%)": s.loadFactorPct ?? "-",
+            "No-Show": s.noShowTotal,
+            "No-Show (%)": s.noShowRatePct,
+            "Bags (kg)": s.totalWeight,
+          }
+        : {
+            "Tronçon Physique": s.sector,
+            Vols: s.segmentsCount,
+            "Total Pax": s.traveledTotal,
+            "Moy. Pax": s.avgTraveled,
+            "Sièges Offerts": s.offeredSeats,
+            "Load Factor (%)": s.loadFactorPct ?? "-",
+            "No-Show": s.noShowTotal,
+            "No-Show (%)": s.noShowRatePct,
+            "Bagages (kg)": s.totalWeight,
+          }
+    );
+  }
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(sheetRows.length > 0 ? sheetRows : [{ Info: "-" }]),
+    mode
+  );
+  XLSX.writeFile(wb, `ASKY_BI_${mode}_${todayIso()}.xlsx`);
+}
+
+export interface WebCheckinStationExportRow {
+  origin: string;
+  segmentsCount: number;
+  traveledTotal: number;
+  localTotal: number;
+  webCheckinCount: number;
+  airportCount: number;
+  webCheckinRatePct: number;
+  ecoWb: number;
+  ecoRatePct: number;
+  bizWb: number;
+  bizRatePct: number;
+  withBagsCount: number;
+}
+
+export interface WebCheckinFlightExportRow {
+  flightLabel: string;
+  origins: string;
+  segmentsCount: number;
+  traveledTotal: number;
+  localTraveledTotal: number;
+  webCheckinCount: number;
+  airportCheckinCount: number;
+  webCheckinRatePct: number;
+}
+
+export interface WebCheckinSegmentExportRow {
+  dateKey: string;
+  flightLabel: string;
+  sector: string;
+  traveledTotal: number;
+  localSeatedTotal: number;
+  webCheckinCount: number;
+  airportCheckinCount: number;
+  webCheckinRatePct: number;
+  ecoWb: number;
+  bizWb: number;
+  withBagsCount: number;
+}
+
+export function exportWebCheckinTableToPDF(params: {
+  mode: "BY_ORIGIN" | "BY_FLIGHT" | "BY_SEGMENT";
+  scopeLabel: string;
+  stations?: WebCheckinStationExportRow[];
+  flights?: WebCheckinFlightExportRow[];
+  segments?: WebCheckinSegmentExportRow[];
+  language?: "fr" | "en";
+}) {
+  const { mode, scopeLabel, stations = [], flights = [], segments = [], language = "fr" } = params;
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+
+  const subTitle =
+    mode === "BY_ORIGIN"
+      ? isEn ? "Web Check-in Breakdown by Station" : "Détail Check-in Web (WB) par Escale"
+      : mode === "BY_FLIGHT"
+      ? isEn ? "Web Check-in Breakdown by Flight" : "Détail Check-in Web (WB) par N° Vol"
+      : isEn ? "Web Check-in Breakdown by Segment" : "Détail Check-in Web (WB) par Tronçon";
+
+  drawAskyPdfHeader(
+    doc,
+    subTitle,
+    scopeLabel,
+    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+  );
+
+  if (mode === "BY_ORIGIN") {
+    pdfAutoTable(doc, {
+      startY: 40,
+      head: [[
+        isEn ? "Station" : "Escale",
+        isEn ? "Flights" : "Vols",
+        isEn ? "Traveled Pax" : "Pax Transp.",
+        isEn ? "Local" : "Locaux",
+        "WB",
+        isEn ? "Counter" : "Comptoir",
+        isEn ? "WB Rate (%)" : "Taux WB (%)",
+        isEn ? "Eco Y WB" : "Éco Y WB",
+        "Biz C WB",
+        isEn ? "w/ Bags" : "Avec Bag.",
+      ]],
+      body: stations.map((s) => [
+        s.origin,
+        s.segmentsCount,
+        s.traveledTotal.toLocaleString(locale),
+        s.localTotal.toLocaleString(locale),
+        s.webCheckinCount,
+        s.airportCount,
+        `${s.webCheckinRatePct}%`,
+        `${s.ecoWb} (${s.ecoRatePct}%)`,
+        `${s.bizWb} (${s.bizRatePct}%)`,
+        s.withBagsCount,
+      ]),
+      theme: "striped",
+      headStyles: { fillColor: [37, 99, 235], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 8 },
+      styles: { fontSize: 8, cellPadding: 2 },
+    });
+  } else if (mode === "BY_FLIGHT") {
+    pdfAutoTable(doc, {
+      startY: 40,
+      head: [[
+        isEn ? "Flight" : "Vol",
+        isEn ? "Origins" : "Origines",
+        isEn ? "Segs" : "Vols",
+        isEn ? "Traveled Pax" : "Pax Transp.",
+        isEn ? "Local" : "Locaux",
+        "WB",
+        isEn ? "Counter" : "Comptoir",
+        isEn ? "WB Rate (%)" : "Taux WB (%)",
+      ]],
+      body: flights.map((f) => [
+        f.flightLabel,
+        f.origins,
+        f.segmentsCount,
+        f.traveledTotal.toLocaleString(locale),
+        f.localTraveledTotal.toLocaleString(locale),
+        f.webCheckinCount,
+        f.airportCheckinCount,
+        `${f.webCheckinRatePct}%`,
+      ]),
+      theme: "striped",
+      headStyles: { fillColor: [37, 99, 235], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 8 },
+      styles: { fontSize: 8, cellPadding: 2 },
+    });
+  } else {
+    pdfAutoTable(doc, {
+      startY: 40,
+      head: [[
+        "Date",
+        isEn ? "Flight" : "Vol",
+        isEn ? "Sector" : "Tronçon",
+        "Pax",
+        isEn ? "Local" : "Locaux",
+        "WB",
+        isEn ? "Counter" : "Comptoir",
+        isEn ? "WB Rate (%)" : "Taux WB (%)",
+        "Y / C WB",
+        isEn ? "WB Bags" : "Bag. WB",
+      ]],
+      body: segments.map((s) => [
+        s.dateKey,
+        s.flightLabel,
+        s.sector,
+        s.traveledTotal,
+        s.localSeatedTotal,
+        s.webCheckinCount,
+        s.airportCheckinCount,
+        `${s.webCheckinRatePct}%`,
+        `${s.ecoWb}Y / ${s.bizWb}C`,
+        s.withBagsCount,
+      ]),
+      theme: "striped",
+      headStyles: { fillColor: [37, 99, 235], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 8 },
+      styles: { fontSize: 8, cellPadding: 2 },
+    });
+  }
+
+  addPdfPageFooters(doc, `ASKY Analytics · ${subTitle}`);
+  doc.save(`ASKY_WebCheckin_${mode}_${todayIso()}.pdf`);
+}
+
+export function exportWebCheckinTableToExcel(params: {
+  mode: "BY_ORIGIN" | "BY_FLIGHT" | "BY_SEGMENT";
+  stations?: WebCheckinStationExportRow[];
+  flights?: WebCheckinFlightExportRow[];
+  segments?: WebCheckinSegmentExportRow[];
+  language?: "fr" | "en";
+}) {
+  const { mode, stations = [], flights = [], segments = [], language = "fr" } = params;
+  const isEn = language === "en";
+  const wb = XLSX.utils.book_new();
+
+  let sheetRows: Record<string, string | number>[] = [];
+  if (mode === "BY_ORIGIN") {
+    sheetRows = stations.map((s): Record<string, string | number> =>
+      isEn
+        ? {
+            Station: s.origin,
+            Flights: s.segmentsCount,
+            "Traveled Pax": s.traveledTotal,
+            Local: s.localTotal,
+            WB: s.webCheckinCount,
+            Counter: s.airportCount,
+            "WB Rate (%)": s.webCheckinRatePct,
+            "Eco Y WB": s.ecoWb,
+            "Eco Rate (%)": s.ecoRatePct,
+            "Biz C WB": s.bizWb,
+            "Biz Rate (%)": s.bizRatePct,
+            "w/ Bags": s.withBagsCount,
+          }
+        : {
+            Escale: s.origin,
+            Vols: s.segmentsCount,
+            "Pax Transportés": s.traveledTotal,
+            Locaux: s.localTotal,
+            WB: s.webCheckinCount,
+            Comptoir: s.airportCount,
+            "Taux WB (%)": s.webCheckinRatePct,
+            "Éco Y WB": s.ecoWb,
+            "Taux Y (%)": s.ecoRatePct,
+            "Biz C WB": s.bizWb,
+            "Taux C (%)": s.bizRatePct,
+            "Avec Bag.": s.withBagsCount,
+          }
+    );
+  } else if (mode === "BY_FLIGHT") {
+    sheetRows = flights.map((f): Record<string, string | number> =>
+      isEn
+        ? {
+            Flight: f.flightLabel,
+            Origins: f.origins,
+            Segs: f.segmentsCount,
+            "Traveled Pax": f.traveledTotal,
+            Local: f.localTraveledTotal,
+            WB: f.webCheckinCount,
+            Counter: f.airportCheckinCount,
+            "WB Rate (%)": f.webCheckinRatePct,
+          }
+        : {
+            Vol: f.flightLabel,
+            Origines: f.origins,
+            Vols: f.segmentsCount,
+            "Pax Transportés": f.traveledTotal,
+            Locaux: f.localTraveledTotal,
+            WB: f.webCheckinCount,
+            Comptoir: f.airportCheckinCount,
+            "Taux WB (%)": f.webCheckinRatePct,
+          }
+    );
+  } else {
+    sheetRows = segments.map((s): Record<string, string | number> =>
+      isEn
+        ? {
+            Date: s.dateKey,
+            Flight: s.flightLabel,
+            Sector: s.sector,
+            Pax: s.traveledTotal,
+            Local: s.localSeatedTotal,
+            WB: s.webCheckinCount,
+            Counter: s.airportCheckinCount,
+            "WB Rate (%)": s.webCheckinRatePct,
+            "Eco Y WB": s.ecoWb,
+            "Biz C WB": s.bizWb,
+            "WB Bags": s.withBagsCount,
+          }
+        : {
+            Date: s.dateKey,
+            Vol: s.flightLabel,
+            Tronçon: s.sector,
+            Pax: s.traveledTotal,
+            Locaux: s.localSeatedTotal,
+            WB: s.webCheckinCount,
+            Comptoir: s.airportCheckinCount,
+            "Taux WB (%)": s.webCheckinRatePct,
+            "Éco Y WB": s.ecoWb,
+            "Biz C WB": s.bizWb,
+            "Bag. WB": s.withBagsCount,
+          }
+    );
+  }
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(sheetRows.length > 0 ? sheetRows : [{ Info: "-" }]),
+    mode
+  );
+  XLSX.writeFile(wb, `ASKY_WebCheckin_${mode}_${todayIso()}.xlsx`);
+}
+
+export interface BaggageAuditExportRow {
+  dateKey: string;
+  flightLabel: string;
+  sector: string;
+  traveledTotal: number;
+  bagsCount: number;
+  totalWeight: number;
+  avgKgPerPax: number;
+  emdCount: number;
+  uncoveredDeviations: number;
+  missingWeightCount: number;
+}
+
+export function exportBaggageAuditToPDF(params: {
+  rows: BaggageAuditExportRow[];
+  scopeLabel: string;
+  language?: "fr" | "en";
+}) {
+  const { rows, scopeLabel, language = "fr" } = params;
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+
+  drawAskyPdfHeader(
+    doc,
+    isEn ? "Baggage Audit by Flight" : "Audit Bagages par Vol",
+    `${scopeLabel} · ${rows.length} ${isEn ? "flight(s)" : "vol(s)"}`,
+    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+  );
+
+  pdfAutoTable(doc, {
+    startY: 40,
+    head: [[
+      "Date",
+      isEn ? "Flight" : "Vol",
+      isEn ? "Sector" : "Tronçon",
+      "Pax",
+      isEn ? "Bags" : "Bagages",
+      isEn ? "Weight (kg)" : "Poids (kg)",
+      isEn ? "Avg kg/pax" : "Moy. kg/pax",
+      "EMD",
+      isEn ? "Uncov. Dev." : "Écarts Non Couv.",
+      isEn ? "Missing Wt" : "Poids Manq.",
+    ]],
+    body: rows.map((r) => [
+      r.dateKey,
+      r.flightLabel,
+      r.sector,
+      r.traveledTotal,
+      r.bagsCount,
+      Math.round(r.totalWeight).toLocaleString(locale),
+      r.avgKgPerPax,
+      r.emdCount,
+      r.uncoveredDeviations,
+      r.missingWeightCount,
+    ]),
+    theme: "striped",
+    headStyles: { fillColor: [217, 119, 6], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 8 },
+    styles: { fontSize: 8, cellPadding: 2 },
+  });
+
+  addPdfPageFooters(
+    doc,
+    isEn ? "ASKY Airlines · Baggage Audit" : "ASKY Airlines · Audit Bagages"
+  );
+  doc.save(`ASKY_Audit_Bagages_${todayIso()}.pdf`);
+}
+
+export function exportBaggageAuditToExcel(params: {
+  rows: BaggageAuditExportRow[];
+  language?: "fr" | "en";
+}) {
+  const { rows, language = "fr" } = params;
+  const isEn = language === "en";
+  const wb = XLSX.utils.book_new();
+
+  const sheetRows: Record<string, string | number>[] = rows.map(
+    (r): Record<string, string | number> =>
+    isEn
+      ? {
+          Date: r.dateKey,
+          Flight: r.flightLabel,
+          Sector: r.sector,
+          Pax: r.traveledTotal,
+          Bags: r.bagsCount,
+          "Weight (kg)": Math.round(r.totalWeight),
+          "Avg kg/pax": r.avgKgPerPax,
+          EMD: r.emdCount,
+          "Uncov. Dev.": r.uncoveredDeviations,
+          "Missing Wt": r.missingWeightCount,
+        }
+      : {
+          Date: r.dateKey,
+          Vol: r.flightLabel,
+          Tronçon: r.sector,
+          Pax: r.traveledTotal,
+          Bagages: r.bagsCount,
+          "Poids (kg)": Math.round(r.totalWeight),
+          "Moy. kg/pax": r.avgKgPerPax,
+          EMD: r.emdCount,
+          "Écarts Non Couv.": r.uncoveredDeviations,
+          "Poids Manq.": r.missingWeightCount,
+        }
+  );
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(sheetRows.length > 0 ? sheetRows : [{ Info: "-" }]),
+    isEn ? "Baggage Audit" : "Audit Bagages"
+  );
+  XLSX.writeFile(wb, `ASKY_Audit_Bagages_${todayIso()}.xlsx`);
+}
+
 
 
 

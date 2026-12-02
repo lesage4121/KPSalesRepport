@@ -5,6 +5,7 @@
 
 import * as XLSX from "xlsx";
 import { FlightSegment, FlightScheduleParseResult } from "../types";
+import { compareChronologicalPointsUtc } from "./airportTimezones";
 
 /**
  * Format raw 4-digit military time (e.g. 1415) into HH:MM (14:15)
@@ -172,8 +173,8 @@ export function parseFlightSchedule(rawText: string): FlightScheduleParseResult 
     }
 
     // Exact WINCMD string:
-    // WINCMD("PTRG*L10/10NOVLFW‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF")
-    const wincmd = `WINCMD("PTRG*L${currentFlightNumber}/${detectedDate}${origin}‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF")`;
+    // WINCMD("PTRG*L10/10NOVLFW‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF/CM/PNRL")
+    const wincmd = `WINCMD("PTRG*L${currentFlightNumber}/${detectedDate}${origin}‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF/CM/PNRL")`;
     const ptrgWincmd = `WINCMD("PTRG*/KP${currentFlightNumber}/${detectedDate}${origin}/D")`;
 
     segments.push({
@@ -459,7 +460,18 @@ export function parseGdFlightSchedule(rawText: string): FlightScheduleParseResul
       if (b.downlineStations.length !== a.downlineStations.length) {
         return b.downlineStations.length - a.downlineStations.length;
       }
-      return a.schedDep.localeCompare(b.schedDep);
+      return compareChronologicalPointsUtc(
+        {
+          date: a.date || detectedDate,
+          time: a.schedDep,
+          airportCode: a.origin,
+        },
+        {
+          date: b.date || detectedDate,
+          time: b.schedDep,
+          airportCode: b.origin,
+        }
+      );
     });
 
     legs.forEach((leg, idx) => {
@@ -492,7 +504,7 @@ export function parseGdFlightSchedule(rawText: string): FlightScheduleParseResul
       }
 
       const segDate = leg.date || detectedDate || "21NOV";
-      const wincmd = `WINCMD("PTRG*L${leg.flightNumber}/${segDate}${leg.origin}‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF")`;
+      const wincmd = `WINCMD("PTRG*L${leg.flightNumber}/${segDate}${leg.origin}‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF/CM/PNRL")`;
       const ptrgWincmd = `WINCMD("PTRG*/KP${leg.flightNumber}/${segDate}${leg.origin}/D")`;
 
       segments.push({
@@ -838,7 +850,9 @@ export function loadStoredScheduleData(): FlightScheduleParseResult | null {
     const raw = localStorage.getItem(SCHEDULE_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as FlightScheduleParseResult;
-    if (!parsed || !Array.isArray(parsed.segments)) return null;
+    if (!parsed || !Array.isArray(parsed.segments) || parsed.segments.length === 0) {
+      return null;
+    }
     return parsed;
   } catch {
     return null;
@@ -853,7 +867,7 @@ export function loadStoredScheduleSegments(): FlightSegment[] {
       if (record && typeof record === "object") {
         const all: FlightSegment[] = [];
         for (const segs of Object.values(record)) {
-          if (Array.isArray(segs)) all.push(...segs);
+          if (Array.isArray(segs) && segs.length > 0) all.push(...segs);
         }
         if (all.length > 0) return all;
       }
@@ -873,6 +887,9 @@ export function saveStoredScheduleData(
       localStorage.removeItem(SCHEDULE_STORAGE_KEY);
       return loadStoredScheduleSegments();
     }
+    if (!Array.isArray(data.segments) || data.segments.length === 0) {
+      return loadStoredScheduleSegments();
+    }
     localStorage.setItem(SCHEDULE_STORAGE_KEY, JSON.stringify(data));
     const dateKey = normScheduleDateKey(data.date);
     let history: Record<string, FlightSegment[]> = {};
@@ -885,13 +902,13 @@ export function saveStoredScheduleData(
     } catch {
       history = {};
     }
-    if (dateKey && Array.isArray(data.segments)) {
+    if (dateKey && Array.isArray(data.segments) && data.segments.length > 0) {
       history[dateKey] = data.segments;
       localStorage.setItem(SCHEDULE_HISTORY_STORAGE_KEY, JSON.stringify(history));
     }
     const all: FlightSegment[] = [];
     for (const segs of Object.values(history)) {
-      if (Array.isArray(segs)) all.push(...segs);
+      if (Array.isArray(segs) && segs.length > 0) all.push(...segs);
     }
     return all;
   } catch {

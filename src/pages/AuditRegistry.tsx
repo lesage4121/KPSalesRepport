@@ -13,6 +13,7 @@ import { motion } from "motion/react";
 import { ExportButton } from "../components/ExportButton";
 
 import { PageWrapper } from "../components/layout/PageWrapper";
+import { PageLoader } from "../components/ui/PageLoader";
 
 export const AuditRegistry: React.FC = () => {
   const { 
@@ -37,7 +38,9 @@ export const AuditRegistry: React.FC = () => {
     }
   }, [rawText, navigate, isProcessing]);
 
-  if (!rawText.trim() && !isProcessing) return null;
+  if (!rawText.trim()) {
+    return <PageLoader variant="contained" />;
+  }
 
   return (
     <PageWrapper className="space-y-8">

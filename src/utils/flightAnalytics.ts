@@ -7,16 +7,25 @@ import { FlightSegment, FlightStatusDetail, ManifestFlight } from "../types";
 import {
   FlightStatusMatchLevel,
   normalizeStatusFlightNumber,
+  resolveArrivalTimeFromStatusDetail,
   resolveFlightStatusDetail,
 } from "./flightStatusParser";
 import {
+  buildPriorFlightPaxKeysMap,
   computeTransportedPassengerReport,
   getDcsFlightDateSortOrder,
+  getPassengerDepartureType,
   isPassengerNoShow,
   isPassengerWebCheckin,
   isPassengerWithSeat,
   normalizeDcsFlightDate,
 } from "./manifestParser";
+import {
+  compareChronologicalPointsUtc,
+  computeUtcElapsedMinutes,
+  localDateTimeToUtcEpochMinutes,
+  localMinutesToUtcDayMinutes,
+} from "./airportTimezones";
 
 export interface FlightSegmentAnalytics {
   flight: ManifestFlight;
@@ -54,6 +63,9 @@ export interface FlightSegmentAnalytics {
   ecoLoadFactorPct: number | null;
   bizLoadFactorPct: number | null;
   emptySeats: number | null; // positive = empty seats, negative = over-capacity
+  localSeatedTotal: number;
+  localSeatedEco: number;
+  localSeatedBiz: number;
   webCheckinCount: number;
   airportCheckinCount: number;
   webCheckinRatePct: number;
@@ -116,7 +128,10 @@ export interface GlobalAviationKpis {
   femaleCount: number;
   childCount: number;
   infantCount: number;
-  // Web Check-in (Edit code WB)
+  // Web Check-in (Edit code WB — attributed strictly to local departure origin)
+  localTraveledTotal: number;
+  localTraveledEco: number;
+  localTraveledBiz: number;
   webCheckinTotal: number;
   airportCheckinTotal: number;
   webCheckinRatePct: number;
@@ -154,6 +169,7 @@ export interface DailyAnalyticsPoint {
   uncoveredDeviations: number;
   missingBagWeightCount: number;
   emdCount: number;
+  localTraveledTotal: number;
   webCheckinCount: number;
   airportCheckinCount: number;
   webCheckinRatePct: number;
@@ -176,6 +192,7 @@ export interface FlightNumberGroupAnalytics {
   traveledTotal: number;
   traveledEco: number;
   traveledBiz: number;
+  localTraveledTotal: number;
   avgTraveled: number;
   maxTraveled: number;
   maxTraveledEco: number;
@@ -199,6 +216,7 @@ export interface WebCheckinStationRow {
   origin: string;
   segmentsCount: number;
   traveledTotal: number;
+  localTotal: number;
   webCheckinCount: number;
   airportCount: number;
   webCheckinRatePct: number;
@@ -489,6 +507,29 @@ export interface AircraftTimeUtilizationRow {
   timelineSegments: AircraftTimelineSegment[];
 }
 
+export interface FlightTimeUtilizationRow {
+  flightLabel: string;
+  flightNumber: string;
+  airline: string;
+  registrations: string[];
+  equipmentTypes: string[];
+  activeDaysCount: number;
+  legsCount: number;
+  turnaroundsCount: number;
+  totalFlightMinutes: number;
+  totalTurnaroundMinutes: number;
+  totalBlockMinutes: number;
+  totalFlightHours: number;
+  totalTurnaroundHours: number;
+  totalBlockHours: number;
+  avgDailyFlightHours: number;
+  avgDailyTurnaroundHours: number;
+  avgLegMinutes: number;
+  avgTurnaroundMinutes: number;
+  routes: string[];
+  timelineSegments: AircraftTimelineSegment[];
+}
+
 export interface NoShowReportData {
   summary: NoShowReportSummary;
   byFlight: NoShowFlightRow[];
@@ -645,10 +686,13 @@ export function computeFullAviationAnalytics(
         flightStatusDetails
       );
       const sd = resolved.detail;
-      const depMin =
+      const rawDepMin =
         parseHHMMToMinutes(cf.departureTime) ??
-        parseHHMMToMinutes(sd?.etdHeader) ??
-        9999;
+        parseHHMMToMinutes(sd?.etdHeader);
+      const depMin =
+        rawDepMin !== null
+          ? localMinutesToUtcDayMinutes(rawDepMin, orig, dateKey, cf.extractedYear)
+          : 9999;
 
       // Priority 1: Programme des Vols (Schedule VDS segment: exact flightNumber + date + origin -> destination)
       let schedNext = "";
@@ -885,7 +929,10 @@ export function computeFullAviationAnalytics(
     }
   }
 
+  const priorLegPaxKeysMap = buildPriorFlightPaxKeysMap(flights);
+
   const segmentMetrics: FlightSegmentAnalytics[] = flights.map((flight) => {
+    const priorKeys = priorLegPaxKeysMap.get(flight.id);
     const dateKey = normalizeDcsFlightDate(flight.date);
     const sortOrder = getDcsFlightDateSortOrder(dateKey, flight.extractedYear);
     const cleanFlightNumber = normalizeStatusFlightNumber(flight.flightNumber);
@@ -940,16 +987,26 @@ export function computeFullAviationAnalytics(
       capacityTotal !== null ? capacityTotal - traveledTotal : null;
 
     const seatedPaxList = flight.passengers.filter(isPassengerWithSeat);
-    const wbSeatedList = seatedPaxList.filter(isPassengerWebCheckin);
+    const localSeatedPaxList = seatedPaxList.filter(
+      (p) => getPassengerDepartureType(p, flight, priorKeys) === "LOCAL"
+    );
+    const localSeatedTotal = localSeatedPaxList.length;
+    const localSeatedBiz = localSeatedPaxList.filter((p) => p.cabinClass === "C").length;
+    const localSeatedEco = localSeatedTotal - localSeatedBiz;
+    const wbSeatedList = localSeatedPaxList.filter(isPassengerWebCheckin);
     const webCheckinCount = wbSeatedList.length;
-    const airportCheckinCount = Math.max(0, traveledTotal - webCheckinCount);
+    const airportCheckinCount = Math.max(0, localSeatedTotal - webCheckinCount);
     const webCheckinRatePct =
-      traveledTotal > 0
-        ? Number(((webCheckinCount / traveledTotal) * 100).toFixed(1))
+      localSeatedTotal > 0
+        ? Number(((webCheckinCount / localSeatedTotal) * 100).toFixed(1))
         : 0;
     const webCheckinBiz = wbSeatedList.filter((p) => p.cabinClass === "C").length;
     const webCheckinEco = webCheckinCount - webCheckinBiz;
-    const webCheckinNoShow = noShowPaxList.filter(isPassengerWebCheckin).length;
+    const webCheckinNoShow = noShowPaxList.filter(
+      (p) =>
+        isPassengerWebCheckin(p) &&
+        getPassengerDepartureType(p, flight, priorKeys) === "LOCAL"
+    ).length;
     const webCheckinWithBagsCount = wbSeatedList.filter(
       (p) => p.bags.length > 0 || p.totalBagWeight > 0 || p.bagsDeclaredCount > 0
     ).length;
@@ -990,6 +1047,9 @@ export function computeFullAviationAnalytics(
       ecoLoadFactorPct,
       bizLoadFactorPct,
       emptySeats,
+      localSeatedTotal,
+      localSeatedEco,
+      localSeatedBiz,
       webCheckinCount,
       airportCheckinCount,
       webCheckinRatePct,
@@ -1124,6 +1184,7 @@ export function computeFullAviationAnalytics(
       origin: string;
       segmentsCount: number;
       traveledTotal: number;
+      localTotal: number;
       webCheckinCount: number;
       ecoWb: number;
       ecoTotal: number;
@@ -1164,6 +1225,7 @@ export function computeFullAviationAnalytics(
       origin: stKey,
       segmentsCount: 0,
       traveledTotal: 0,
+      localTotal: 0,
       webCheckinCount: 0,
       ecoWb: 0,
       ecoTotal: 0,
@@ -1173,11 +1235,12 @@ export function computeFullAviationAnalytics(
     };
     stEntry.segmentsCount += 1;
     stEntry.traveledTotal += seg.traveledTotal;
+    stEntry.localTotal += seg.localSeatedTotal;
     stEntry.webCheckinCount += seg.webCheckinCount;
     stEntry.ecoWb += seg.webCheckinEco;
-    stEntry.ecoTotal += seg.traveledEco;
+    stEntry.ecoTotal += seg.localSeatedEco;
     stEntry.bizWb += seg.webCheckinBiz;
-    stEntry.bizTotal += seg.traveledBiz;
+    stEntry.bizTotal += seg.localSeatedBiz;
     stEntry.withBagsCount += seg.webCheckinWithBagsCount;
     wbStationMap.set(stKey, stEntry);
 
@@ -1342,15 +1405,19 @@ export function computeFullAviationAnalytics(
   const dailySeries: DailyAnalyticsPoint[] = Array.from(dayMap.values())
     .sort((a, b) => a.sortOrder - b.sortOrder)
     .map((d) => {
-      const dayTransported = computeTransportedPassengerReport(d.flights);
+      const dayTransported = computeTransportedPassengerReport(
+        d.flights,
+        priorLegPaxKeysMap
+      );
       const dayTraveledTotal = dayTransported.totalPassengers;
       const dayTraveledEco = dayTransported.economy;
       const dayTraveledBiz = dayTransported.business;
+      const dayLocalTotal = dayTransported.localPassengers;
       const dayWb = dayTransported.webCheckin;
-      const dayAirportCheckin = Math.max(0, dayTraveledTotal - dayWb);
+      const dayAirportCheckin = Math.max(0, dayLocalTotal - dayWb);
       const dayWbRate =
-        dayTraveledTotal > 0
-          ? Number(((dayWb / dayTraveledTotal) * 100).toFixed(1))
+        dayLocalTotal > 0
+          ? Number(((dayWb / dayLocalTotal) * 100).toFixed(1))
           : 0;
       return {
         dateKey: d.dateKey,
@@ -1392,6 +1459,7 @@ export function computeFullAviationAnalytics(
         uncoveredDeviations: d.uncoveredDeviations,
         missingBagWeightCount: d.missingBagWeightCount,
         emdCount: d.emdCount,
+        localTraveledTotal: dayLocalTotal,
         webCheckinCount: dayWb,
         airportCheckinCount: dayAirportCheckin,
         webCheckinRatePct: dayWbRate,
@@ -1404,6 +1472,7 @@ export function computeFullAviationAnalytics(
     .map((g) => {
       const n = g.segments.length;
       const totPax = g.segments.reduce((s, x) => s + x.traveledTotal, 0);
+      const totLocal = g.segments.reduce((s, x) => s + x.localSeatedTotal, 0);
       const totOnBoard = g.segments.reduce((s, x) => s + x.onBoardTotal, 0);
       const totEco = g.segments.reduce((s, x) => s + x.traveledEco, 0);
       const totBiz = g.segments.reduce((s, x) => s + x.traveledBiz, 0);
@@ -1416,9 +1485,9 @@ export function computeFullAviationAnalytics(
       );
       const totEmd = g.segments.reduce((s, x) => s + x.flight.emdCount, 0);
       const totWb = g.segments.reduce((s, x) => s + x.webCheckinCount, 0);
-      const airportCheckinCount = Math.max(0, totPax - totWb);
+      const airportCheckinCount = Math.max(0, totLocal - totWb);
       const webCheckinRatePct =
-        totPax > 0 ? Number(((totWb / totPax) * 100).toFixed(1)) : 0;
+        totLocal > 0 ? Number(((totWb / totLocal) * 100).toFixed(1)) : 0;
       const assignedSegs = g.segments.filter((s) => s.capacityTotal !== null);
       const capTot = assignedSegs.reduce((s, x) => s + (x.capacityTotal || 0), 0);
       const capEco = assignedSegs.reduce((s, x) => s + (x.capacityEco || 0), 0);
@@ -1462,6 +1531,7 @@ export function computeFullAviationAnalytics(
         traveledTotal: totPax,
         traveledEco: totEco,
         traveledBiz: totBiz,
+        localTraveledTotal: totLocal,
         avgTraveled: Math.round(totOnBoard / Math.max(1, n)),
         maxTraveled: Math.max(...g.segments.map((s) => s.traveledTotal)),
         maxTraveledEco: Math.max(...g.segments.map((s) => s.traveledEco)),
@@ -1560,9 +1630,21 @@ export function computeFullAviationAnalytics(
   >();
 
   for (const journeySegs of passengerJourneyMap.values()) {
-    journeySegs.sort(
-      (a, b) =>
-        a.sortOrder - b.sortOrder || a.departureTime.localeCompare(b.departureTime)
+    journeySegs.sort((a, b) =>
+      compareChronologicalPointsUtc(
+        {
+          date: a.dateKey,
+          dateSortOrder: a.sortOrder,
+          time: a.departureTime,
+          airportCode: a.origin,
+        },
+        {
+          date: b.dateKey,
+          dateSortOrder: b.sortOrder,
+          time: b.departureTime,
+          airportCode: b.origin,
+        }
+      )
     );
 
     // Split into distinct trips if legs are separated by >1 day without IB/OB connection
@@ -1956,24 +2038,30 @@ export function computeFullAviationAnalytics(
     }))
     .sort((a, b) => b.traveledTotal - a.traveledTotal);
 
-  const globalTransported = computeTransportedPassengerReport(flights);
+  const globalTransported = computeTransportedPassengerReport(
+    flights,
+    priorLegPaxKeysMap
+  );
   traveledTotal = globalTransported.totalPassengers;
   traveledEco = globalTransported.economy;
   traveledBiz = globalTransported.business;
+  const localTraveledTotal = globalTransported.localPassengers;
+  const localTraveledEco = globalTransported.localEconomy;
+  const localTraveledBiz = globalTransported.localBusiness;
   const webCheckinTotal = globalTransported.webCheckin;
-  const airportCheckinTotal = Math.max(0, traveledTotal - webCheckinTotal);
+  const airportCheckinTotal = Math.max(0, localTraveledTotal - webCheckinTotal);
   const webCheckinRatePct =
-    traveledTotal > 0
-      ? Number(((webCheckinTotal / traveledTotal) * 100).toFixed(1))
+    localTraveledTotal > 0
+      ? Number(((webCheckinTotal / localTraveledTotal) * 100).toFixed(1))
       : 0;
   const wbSegSum = webCheckinEcoTotal + webCheckinBizTotal;
   const webCheckinEcoRatePct =
-    traveledEco > 0
-      ? Number(((webCheckinEcoTotal / traveledEco) * 100).toFixed(1))
+    localTraveledEco > 0
+      ? Number(((webCheckinEcoTotal / localTraveledEco) * 100).toFixed(1))
       : 0;
   const webCheckinBizRatePct =
-    traveledBiz > 0
-      ? Number(((webCheckinBizTotal / traveledBiz) * 100).toFixed(1))
+    localTraveledBiz > 0
+      ? Number(((webCheckinBizTotal / localTraveledBiz) * 100).toFixed(1))
       : 0;
   const webCheckinBagsRatePct =
     wbSegSum > 0
@@ -1987,11 +2075,12 @@ export function computeFullAviationAnalytics(
       origin: st.origin,
       segmentsCount: st.segmentsCount,
       traveledTotal: st.traveledTotal,
+      localTotal: st.localTotal,
       webCheckinCount: st.webCheckinCount,
-      airportCount: Math.max(0, st.traveledTotal - st.webCheckinCount),
+      airportCount: Math.max(0, st.localTotal - st.webCheckinCount),
       webCheckinRatePct:
-        st.traveledTotal > 0
-          ? Number(((st.webCheckinCount / st.traveledTotal) * 100).toFixed(1))
+        st.localTotal > 0
+          ? Number(((st.webCheckinCount / st.localTotal) * 100).toFixed(1))
           : 0,
       ecoWb: st.ecoWb,
       ecoTotal: st.ecoTotal,
@@ -2106,6 +2195,9 @@ export function computeFullAviationAnalytics(
     femaleCount,
     childCount,
     infantCount,
+    localTraveledTotal,
+    localTraveledEco,
+    localTraveledBiz,
     webCheckinTotal,
     airportCheckinTotal,
     webCheckinRatePct,
@@ -2196,37 +2288,250 @@ export function computeFullAviationAnalytics(
     passengers: noShowPassengers,
   };
 
-  // 6. Aircraft Utilization Time (Flight Hours + Ground Turnaround + 24h Rotation Timeline)
-  interface CollectedTimeLeg {
-    priority: number; // 2 = exact origin leg from PTRG*, 1 = downstream leg from PTRG*, 0 = schedule fallback
+  // 6. Aircraft & Flight Utilization Time (Schedule ESTIME priority + GMT + Same-Aircraft / Same-Flight Turnaround)
+  interface CollectedFlightLeg {
+    priority: number; // 11 = Schedule KP ESTIME, 10 = Schedule CODESHARE ESTIME, 2 = PTRG* origin leg, 1 = PTRG* downstream leg
+    cleanFlightNumber: string;
+    airline: string;
+    flightLabel: string;
     registration: string;
     equipmentType: string;
     aircraftConfig: string;
     dateKey: string;
     sortOrder: number;
-    flightLabel: string;
     fromStation: string;
     toStation: string;
-    startMin: number;
-    endMin: number;
+    startMin: number; // GMT 0..1439
+    endMin: number; // GMT startMin + durationMin
     durationMin: number;
-    kind: "FLIGHT" | "GROUND";
+    depEpochMin: number;
+    arrEpochMin: number;
+    startLabel: string; // HHhMM GMT
+    endLabel: string; // HHhMM GMT
   }
 
-  const collectedLegsByKey = new Map<string, CollectedTimeLeg>();
+  interface PtrgGroundCandidate {
+    registration: string;
+    cleanFlightNumber: string;
+    flightLabel: string;
+    equipmentType: string;
+    aircraftConfig: string;
+    dateKey: string;
+    sortOrder: number;
+    station: string;
+    startMin: number; // GMT
+    endMin: number;
+    durationMin: number;
+    startLabel: string; // HHhMM GMT
+    endLabel: string; // HHhMM GMT
+  }
 
-  const registerCollectedLeg = (key: string, entry: CollectedTimeLeg) => {
-    const existing = collectedLegsByKey.get(key);
+  const toSortDateEpochFallback = (sortOrder: number, utcDayMin: number): number => {
+    if (sortOrder >= 19000101) {
+      const y = Math.floor(sortOrder / 10000);
+      const m = Math.floor((sortOrder % 10000) / 100) - 1;
+      const d = sortOrder % 100;
+      return Math.floor(Date.UTC(y, m, d) / 60000) + utcDayMin;
+    }
+    return utcDayMin;
+  };
+
+  const allowedFlightDates = new Set<string>();
+  const includedOriginKeys = new Set<string>();
+  const excludedOriginKeys = new Set<string>();
+  const segmentByKey = new Map<string, FlightSegmentAnalytics>();
+  const yearByDateFlight = new Map<string, string>();
+  const airlineByFlight = new Map<string, string>();
+  const detailByExact = new Map<string, FlightStatusDetail>();
+  const detailByDateFlight = new Map<string, FlightStatusDetail>();
+
+  for (const seg of segmentMetrics) {
+    const dfKey = `${seg.dateKey}|${seg.cleanFlightNumber}`;
+    allowedFlightDates.add(dfKey);
+    const exactKey = `${seg.dateKey}|${seg.cleanFlightNumber}|${seg.flight.origin}`;
+    includedOriginKeys.add(exactKey);
+    segmentByKey.set(exactKey, seg);
+    if (seg.flight.extractedYear && !yearByDateFlight.has(dfKey)) {
+      yearByDateFlight.set(dfKey, seg.flight.extractedYear);
+    }
+    if (seg.flight.airline && !airlineByFlight.has(seg.cleanFlightNumber)) {
+      airlineByFlight.set(seg.cleanFlightNumber, seg.flight.airline);
+    }
+    if (seg.statusDetail) {
+      detailByExact.set(exactKey, seg.statusDetail);
+      const existingDf = detailByDateFlight.get(dfKey);
+      if (!existingDf || (!existingDf.registration && seg.statusDetail.registration)) {
+        detailByDateFlight.set(dfKey, seg.statusDetail);
+      }
+    }
+  }
+
+  if (contextFlights && contextFlights.length > 0 && segmentMetrics.length > 0) {
+    for (const cf of contextFlights) {
+      const dk = normalizeDcsFlightDate(cf.date);
+      const fn = normalizeStatusFlightNumber(cf.flightNumber);
+      const exactKey = `${dk}|${fn}|${cf.origin}`;
+      if (!includedOriginKeys.has(exactKey)) {
+        excludedOriginKeys.add(exactKey);
+      }
+    }
+  }
+
+  for (const d of flightStatusDetails) {
+    const dk = normalizeDcsFlightDate(d.date);
+    const fn = normalizeStatusFlightNumber(d.flightNumber);
+    const orig = (d.origin || "").trim().toUpperCase();
+    if (!dk || !fn) continue;
+    if (orig && !detailByExact.has(`${dk}|${fn}|${orig}`)) {
+      detailByExact.set(`${dk}|${fn}|${orig}`, d);
+    }
+    const dfKey = `${dk}|${fn}`;
+    const existingDf = detailByDateFlight.get(dfKey);
+    if (!existingDf || (!existingDf.registration && d.registration)) {
+      detailByDateFlight.set(dfKey, d);
+    }
+  }
+
+  const collectedFlightLegsByKey = new Map<string, CollectedFlightLeg>();
+  const ptrgGroundCandidates: PtrgGroundCandidate[] = [];
+
+  const registerCollectedFlightLeg = (key: string, entry: CollectedFlightLeg) => {
+    const existing = collectedFlightLegsByKey.get(key);
     if (!existing || entry.priority > existing.priority) {
-      collectedLegsByKey.set(key, entry);
+      if (existing && !entry.registration && existing.registration) {
+        collectedFlightLegsByKey.set(key, {
+          ...entry,
+          registration: existing.registration,
+          equipmentType:
+            entry.equipmentType !== "—" ? entry.equipmentType : existing.equipmentType,
+          aircraftConfig:
+            entry.aircraftConfig !== "—" ? entry.aircraftConfig : existing.aircraftConfig,
+        });
+      } else {
+        collectedFlightLegsByKey.set(key, entry);
+      }
+    } else if (existing && !existing.registration && entry.registration) {
+      collectedFlightLegsByKey.set(key, {
+        ...existing,
+        registration: entry.registration,
+        equipmentType:
+          existing.equipmentType !== "—" ? existing.equipmentType : entry.equipmentType,
+        aircraftConfig:
+          existing.aircraftConfig !== "—" ? existing.aircraftConfig : entry.aircraftConfig,
+      });
     }
   };
 
+  // Priority 1: Imported Flight Schedule — "ESTIME" column (schedDep / schedArr)
+  for (const s of scheduleSegments) {
+    const cleanFn = normalizeStatusFlightNumber(s.flightNumber);
+    const dk = normalizeDcsFlightDate(s.date);
+    const orig = (s.origin || "").trim().toUpperCase();
+    const dest = (s.destination || "").trim().toUpperCase();
+    if (!cleanFn || !dk || !orig || !dest || orig === dest) continue;
+
+    const dfKey = `${dk}|${cleanFn}`;
+    const exactKey = `${dk}|${cleanFn}|${orig}`;
+    if (segmentMetrics.length > 0) {
+      if (!allowedFlightDates.has(dfKey)) continue;
+      if (excludedOriginKeys.has(exactKey)) continue;
+    }
+
+    const depStr = (s.schedDep || "").trim() || (s.actualDep || "").trim();
+    let arrStr = (s.schedArr || "").trim();
+    if (!arrStr) {
+      arrStr =
+        resolveArrivalTimeFromStatusDetail(s, flightStatusDetails)?.arrTime ||
+        (s.actualArr || "").trim();
+    }
+
+    const segMatch = segmentByKey.get(exactKey);
+    const extractedYear =
+      segMatch?.flight.extractedYear ?? yearByDateFlight.get(dfKey);
+    const depMin = parseHHMMToMinutes(depStr);
+    const rawArrMin = parseHHMMToMinutes(arrStr);
+    const durationMin = computeUtcElapsedMinutes(
+      depStr,
+      orig,
+      arrStr,
+      dest,
+      dk,
+      "",
+      extractedYear
+    );
+
+    if (
+      depMin === null ||
+      rawArrMin === null ||
+      durationMin === null ||
+      durationMin < 10 ||
+      durationMin > 960
+    ) {
+      continue;
+    }
+
+    const depUtcRaw = localMinutesToUtcDayMinutes(depMin, orig, dk, extractedYear);
+    const startMin = ((depUtcRaw % 1440) + 1440) % 1440;
+    const endMin = startMin + durationMin;
+    const sortOrder =
+      segMatch?.sortOrder ?? getDcsFlightDateSortOrder(dk, extractedYear);
+    const depEpochMin =
+      localDateTimeToUtcEpochMinutes(dk, depStr, orig, extractedYear) ??
+      toSortDateEpochFallback(sortOrder, startMin);
+    const arrEpochMin = depEpochMin + durationMin;
+
+    const d =
+      segMatch?.statusDetail ||
+      detailByExact.get(exactKey) ||
+      detailByDateFlight.get(dfKey);
+    const reg = d
+      ? (d.registration || "").trim().toUpperCase() ||
+        `${d.aircraftType || "ACFT"}-${d.seatsRaw || "STD"}`
+      : "";
+    const eqType =
+      (d?.aircraftType || s.gdAircraftType || segMatch?.aircraftType || "—")
+        .trim()
+        .toUpperCase() || "—";
+    const cfgLabel = d
+      ? d.seatsRaw || `${d.businessCapacity}/${d.economyCapacity}`
+      : "—";
+    const airline =
+      segMatch?.flight.airline ||
+      d?.airline ||
+      airlineByFlight.get(cleanFn) ||
+      "KP";
+    const flightLabel = `${airline} ${cleanFn}`;
+
+    registerCollectedFlightLeg(`${dk}|${cleanFn}|${orig}|${dest}`, {
+      priority: s.carrierType !== "CODESHARE" ? 11 : 10,
+      cleanFlightNumber: cleanFn,
+      airline,
+      flightLabel,
+      registration: reg,
+      equipmentType: eqType,
+      aircraftConfig: cfgLabel,
+      dateKey: dk,
+      sortOrder,
+      fromStation: orig,
+      toStation: dest,
+      startMin,
+      endMin,
+      durationMin,
+      depEpochMin,
+      arrEpochMin,
+      startLabel: `${formatMinutesClock(startMin)} GMT`,
+      endLabel: `${formatMinutesClock(endMin)} GMT`,
+    });
+  }
+
+  // Priority 2: PTRG* operational details fallback (when schedule ESTIME is absent)
   for (const seg of segmentMetrics) {
     if (!seg.statusDetail) continue;
     const d = seg.statusDetail;
-    const reg = d.registration || `${d.aircraftType || "ACFT"}-${d.seatsRaw || "STD"}`;
-    const eqType = d.aircraftType || seg.aircraftType || "—";
+    const reg =
+      (d.registration || "").trim().toUpperCase() ||
+      `${d.aircraftType || "ACFT"}-${d.seatsRaw || "STD"}`;
+    const eqType = (d.aircraftType || seg.aircraftType || "—").trim().toUpperCase() || "—";
     const cfgLabel = d.seatsRaw || `${d.businessCapacity}/${d.economyCapacity}`;
     const flightLabel = `${seg.flight.airline} ${seg.cleanFlightNumber}`;
     const legs = d.legs || [];
@@ -2234,204 +2539,269 @@ export function computeFullAviationAnalytics(
     const originIdxRaw = legs.findIndex((l) => l.station === seg.flight.origin);
     const startIdx = originIdxRaw >= 0 ? originIdxRaw : 0;
 
-    let addedFromPtrg = false;
-
     for (let i = startIdx; i < legs.length - 1; i++) {
       const fromLeg = legs[i];
       const toLeg = legs[i + 1];
       const depStr = fromLeg.etd || (i === startIdx ? d.etdHeader : "");
       const arrStr = toLeg.eta || toLeg.etd;
 
+      const legDate = fromLeg.date ? normalizeDcsFlightDate(fromLeg.date) : seg.dateKey;
+      const toDate = toLeg.date
+        ? normalizeDcsFlightDate(toLeg.date)
+        : fromLeg.date
+          ? ""
+          : seg.dateKey;
+
       const depMin = parseHHMMToMinutes(depStr);
       const rawArrMin = parseHHMMToMinutes(arrStr);
-      if (depMin !== null && rawArrMin !== null) {
-        let endMin = rawArrMin;
-        if (endMin < depMin) endMin += 1440;
-        const durationMin = endMin - depMin;
-        if (durationMin >= 10 && durationMin <= 960) {
-          addedFromPtrg = true;
-          const legKey = `FLT|${reg}|${seg.dateKey}|${seg.cleanFlightNumber}|${fromLeg.station}|${toLeg.station}`;
-          registerCollectedLeg(legKey, {
+      const durationMin = computeUtcElapsedMinutes(
+        depStr,
+        fromLeg.station,
+        arrStr,
+        toLeg.station,
+        legDate,
+        toDate,
+        seg.flight.extractedYear
+      );
+      if (
+        depMin !== null &&
+        rawArrMin !== null &&
+        durationMin !== null &&
+        durationMin >= 10 &&
+        durationMin <= 960
+      ) {
+        const depUtcRaw = localMinutesToUtcDayMinutes(
+          depMin,
+          fromLeg.station,
+          legDate,
+          seg.flight.extractedYear
+        );
+        const startMin = ((depUtcRaw % 1440) + 1440) % 1440;
+        const endMin = startMin + durationMin;
+        const sortOrder = getDcsFlightDateSortOrder(legDate, seg.flight.extractedYear);
+        const depEpochMin =
+          localDateTimeToUtcEpochMinutes(
+            legDate,
+            depStr,
+            fromLeg.station,
+            seg.flight.extractedYear
+          ) ?? toSortDateEpochFallback(sortOrder, startMin);
+        const arrEpochMin = depEpochMin + durationMin;
+
+        registerCollectedFlightLeg(
+          `${legDate}|${seg.cleanFlightNumber}|${fromLeg.station}|${toLeg.station}`,
+          {
             priority: i === startIdx ? 2 : 1,
+            cleanFlightNumber: seg.cleanFlightNumber,
+            airline: seg.flight.airline,
+            flightLabel,
             registration: reg,
             equipmentType: eqType,
             aircraftConfig: cfgLabel,
-            dateKey: seg.dateKey,
-            sortOrder: seg.sortOrder,
-            flightLabel,
+            dateKey: legDate,
+            sortOrder,
             fromStation: fromLeg.station,
             toStation: toLeg.station,
-            startMin: depMin,
+            startMin,
             endMin,
             durationMin,
-            kind: "FLIGHT",
+            depEpochMin,
+            arrEpochMin,
+            startLabel: `${formatMinutesClock(startMin)} GMT`,
+            endLabel: `${formatMinutesClock(endMin)} GMT`,
+          }
+        );
+      }
+
+      if (i + 1 < legs.length - 1 && toLeg.eta && toLeg.etd) {
+        const gDate = toLeg.date ? normalizeDcsFlightDate(toLeg.date) : seg.dateKey;
+        const gStart = parseHHMMToMinutes(toLeg.eta);
+        const gDur = computeUtcElapsedMinutes(
+          toLeg.eta,
+          toLeg.station,
+          toLeg.etd,
+          toLeg.station,
+          gDate,
+          gDate,
+          seg.flight.extractedYear
+        );
+        if (gStart !== null && gDur !== null && gDur >= 5 && gDur <= 360) {
+          const gStartUtcRaw = localMinutesToUtcDayMinutes(
+            gStart,
+            toLeg.station,
+            gDate,
+            seg.flight.extractedYear
+          );
+          const gStartMin = ((gStartUtcRaw % 1440) + 1440) % 1440;
+          const gEndMin = gStartMin + gDur;
+          ptrgGroundCandidates.push({
+            registration: reg,
+            cleanFlightNumber: seg.cleanFlightNumber,
+            flightLabel,
+            equipmentType: eqType,
+            aircraftConfig: cfgLabel,
+            dateKey: gDate,
+            sortOrder: getDcsFlightDateSortOrder(gDate, seg.flight.extractedYear),
+            station: toLeg.station,
+            startMin: gStartMin,
+            endMin: gEndMin,
+            durationMin: gDur,
+            startLabel: `${formatMinutesClock(gStartMin)} GMT`,
+            endLabel: `${formatMinutesClock(gEndMin)} GMT`,
           });
         }
       }
-
-      // Ground turnaround time at intermediate stop (toLeg) if both ETA and ETD exist
-      if (i + 1 < legs.length - 1 && toLeg.eta && toLeg.etd) {
-        const gStart = parseHHMMToMinutes(toLeg.eta);
-        const rawGEnd = parseHHMMToMinutes(toLeg.etd);
-        if (gStart !== null && rawGEnd !== null) {
-          let gEnd = rawGEnd;
-          if (gEnd < gStart) gEnd += 1440;
-          const gDur = gEnd - gStart;
-          if (gDur >= 5 && gDur <= 360) {
-            const gKey = `GND|${reg}|${seg.dateKey}|${seg.cleanFlightNumber}|${toLeg.station}`;
-            registerCollectedLeg(gKey, {
-              priority: i === startIdx ? 2 : 1,
-              registration: reg,
-              equipmentType: eqType,
-              aircraftConfig: cfgLabel,
-              dateKey: seg.dateKey,
-              sortOrder: seg.sortOrder,
-              flightLabel,
-              fromStation: toLeg.station,
-              toStation: toLeg.station,
-              startMin: gStart,
-              endMin: gEnd,
-              durationMin: gDur,
-              kind: "GROUND",
-            });
-          }
-        }
-      }
-    }
-
-    // Fallback to matching Schedule VDS segment if PTRG* block lacked leg arrival timing
-    if (!addedFromPtrg && scheduleSegments.length > 0) {
-      const schedMatch = scheduleSegments.find(
-        (s) =>
-          normalizeStatusFlightNumber(s.flightNumber) === seg.cleanFlightNumber &&
-          normalizeDcsFlightDate(s.date) === seg.dateKey &&
-          (s.origin || "").trim().toUpperCase() === seg.flight.origin
-      );
-      if (schedMatch) {
-        const depStr = schedMatch.actualDep || schedMatch.schedDep;
-        const arrStr = schedMatch.actualArr || schedMatch.schedArr;
-        const depMin = parseHHMMToMinutes(depStr);
-        const rawArrMin = parseHHMMToMinutes(arrStr);
-        if (depMin !== null && rawArrMin !== null) {
-          let endMin = rawArrMin;
-          if (endMin < depMin) endMin += 1440;
-          const durationMin = endMin - depMin;
-          if (durationMin >= 10 && durationMin <= 960) {
-            const legKey = `FLT|${reg}|${seg.dateKey}|${seg.cleanFlightNumber}|${schedMatch.origin}|${schedMatch.destination}`;
-            registerCollectedLeg(legKey, {
-              priority: 0,
-              registration: reg,
-              equipmentType: eqType,
-              aircraftConfig: cfgLabel,
-              dateKey: seg.dateKey,
-              sortOrder: seg.sortOrder,
-              flightLabel,
-              fromStation: schedMatch.origin,
-              toStation: schedMatch.destination,
-              startMin: depMin,
-              endMin,
-              durationMin,
-              kind: "FLIGHT",
-            });
-          }
-        }
-      }
     }
   }
 
-  const timeAccMap = new Map<
-    string,
-    {
-      tailNbr: string;
-      equipmentType: string;
-      aircraftConfig: string;
-      activeDays: Set<string>;
-      flightNumbers: Set<string>;
-      routes: Set<string>;
-      legsCount: number;
-      totalFlightMinutes: number;
-      totalTurnaroundMinutes: number;
-      timelineSegments: AircraftTimelineSegment[];
-    }
-  >();
+  const allCollectedFlightLegs = Array.from(collectedFlightLegsByKey.values());
 
-  for (const [legKey, leg] of collectedLegsByKey.entries()) {
-    const acc = timeAccMap.get(leg.registration) || {
-      tailNbr: leg.registration,
-      equipmentType: leg.equipmentType,
-      aircraftConfig: leg.aircraftConfig,
-      activeDays: new Set<string>(),
-      flightNumbers: new Set<string>(),
-      routes: new Set<string>(),
-      legsCount: 0,
-      totalFlightMinutes: 0,
-      totalTurnaroundMinutes: 0,
-      timelineSegments: [],
-    };
-
-    acc.activeDays.add(leg.dateKey);
-    acc.flightNumbers.add(leg.flightLabel);
-
-    if (leg.kind === "FLIGHT") {
-      acc.legsCount += 1;
-      acc.totalFlightMinutes += leg.durationMin;
-      acc.routes.add(`${leg.fromStation}→${leg.toStation}`);
-    } else {
-      acc.totalTurnaroundMinutes += leg.durationMin;
-    }
-
-    acc.timelineSegments.push({
-      id: legKey,
-      dateKey: leg.dateKey,
-      sortOrder: leg.sortOrder,
-      flightLabel: leg.flightLabel,
-      fromStation: leg.fromStation,
-      toStation: leg.toStation,
-      route:
-        leg.kind === "FLIGHT"
-          ? `${leg.fromStation} → ${leg.toStation}`
-          : `Escale ${leg.fromStation}`,
-      startMin: leg.startMin,
-      endMin: leg.endMin,
-      durationMin: leg.durationMin,
-      startLabel: formatMinutesClock(leg.startMin),
-      endLabel: formatMinutesClock(leg.endMin),
-      kind: leg.kind,
-    });
-
-    timeAccMap.set(leg.registration, acc);
+  // 6a. Same-Aircraft Utilization ("même appareil")
+  const aircraftGroups = new Map<string, CollectedFlightLeg[]>();
+  for (const leg of allCollectedFlightLegs) {
+    if (!leg.registration) continue;
+    const arr = aircraftGroups.get(leg.registration) || [];
+    arr.push(leg);
+    aircraftGroups.set(leg.registration, arr);
   }
 
   const aircraftTimeUtilization: AircraftTimeUtilizationRow[] = Array.from(
-    timeAccMap.values()
+    aircraftGroups.entries()
   )
-    .map((acc) => {
-      const activeDaysCount = Math.max(1, acc.activeDays.size);
-      const totalBlockMinutes = acc.totalFlightMinutes + acc.totalTurnaroundMinutes;
-      const totalFlightHours = Number((acc.totalFlightMinutes / 60).toFixed(2));
-      const totalTurnaroundHours = Number((acc.totalTurnaroundMinutes / 60).toFixed(2));
+    .map(([tailNbr, legs]) => {
+      const sortedLegs = [...legs].sort(
+        (a, b) =>
+          a.depEpochMin - b.depEpochMin ||
+          a.sortOrder - b.sortOrder ||
+          a.startMin - b.startMin
+      );
+      const activeDays = new Set<string>();
+      const flightNumbers = new Set<string>();
+      const routes = new Set<string>();
+      const timelineSegments: AircraftTimelineSegment[] = [];
+      let totalFlightMinutes = 0;
+      let totalTurnaroundMinutes = 0;
+      const coveredTurnarounds = new Set<string>();
+
+      let equipmentType = "—";
+      let aircraftConfig = "—";
+
+      for (let i = 0; i < sortedLegs.length; i++) {
+        const leg = sortedLegs[i];
+        if (equipmentType === "—" && leg.equipmentType !== "—") {
+          equipmentType = leg.equipmentType;
+        }
+        if (aircraftConfig === "—" && leg.aircraftConfig !== "—") {
+          aircraftConfig = leg.aircraftConfig;
+        }
+        activeDays.add(leg.dateKey);
+        flightNumbers.add(leg.flightLabel);
+        routes.add(`${leg.fromStation}→${leg.toStation}`);
+        totalFlightMinutes += leg.durationMin;
+
+        timelineSegments.push({
+          id: `AC-FLT|${tailNbr}|${leg.dateKey}|${leg.cleanFlightNumber}|${leg.fromStation}|${leg.toStation}`,
+          dateKey: leg.dateKey,
+          sortOrder: leg.sortOrder,
+          flightLabel: leg.flightLabel,
+          fromStation: leg.fromStation,
+          toStation: leg.toStation,
+          route: `${leg.fromStation} → ${leg.toStation}`,
+          startMin: leg.startMin,
+          endMin: leg.endMin,
+          durationMin: leg.durationMin,
+          startLabel: leg.startLabel,
+          endLabel: leg.endLabel,
+          kind: "FLIGHT",
+        });
+
+        // Turnaround at station: arrival at station -> next departure from same station (same aircraft)
+        if (i + 1 < sortedLegs.length) {
+          const next = sortedLegs[i + 1];
+          if (leg.toStation === next.fromStation) {
+            const gDur = Math.round(next.depEpochMin - leg.arrEpochMin);
+            if (gDur >= 5 && gDur <= 360) {
+              const gStartMin = ((leg.endMin % 1440) + 1440) % 1440;
+              const gEndMin = gStartMin + gDur;
+              const escaleFlightLabel =
+                leg.flightLabel === next.flightLabel
+                  ? leg.flightLabel
+                  : `${leg.flightLabel}→${next.flightLabel}`;
+              totalTurnaroundMinutes += gDur;
+              coveredTurnarounds.add(`${leg.dateKey}|${leg.toStation}`);
+              coveredTurnarounds.add(`${next.dateKey}|${next.fromStation}`);
+              timelineSegments.push({
+                id: `AC-GND|${tailNbr}|${leg.dateKey}|${leg.toStation}|${i}`,
+                dateKey: leg.dateKey,
+                sortOrder: leg.sortOrder,
+                flightLabel: escaleFlightLabel,
+                fromStation: leg.toStation,
+                toStation: leg.toStation,
+                route: `Escale ${leg.toStation} (${escaleFlightLabel})`,
+                startMin: gStartMin,
+                endMin: gEndMin,
+                durationMin: gDur,
+                startLabel: `${formatMinutesClock(gStartMin)} GMT`,
+                endLabel: `${formatMinutesClock(gEndMin)} GMT`,
+                kind: "GROUND",
+              });
+            }
+          }
+        }
+      }
+
+      // PTRG* ground stop fallback if not covered by consecutive legs
+      for (const cand of ptrgGroundCandidates) {
+        if (cand.registration !== tailNbr) continue;
+        const covKey = `${cand.dateKey}|${cand.station}`;
+        if (coveredTurnarounds.has(covKey)) continue;
+        coveredTurnarounds.add(covKey);
+        activeDays.add(cand.dateKey);
+        totalTurnaroundMinutes += cand.durationMin;
+        timelineSegments.push({
+          id: `AC-GND-PTRG|${tailNbr}|${cand.dateKey}|${cand.cleanFlightNumber}|${cand.station}`,
+          dateKey: cand.dateKey,
+          sortOrder: cand.sortOrder,
+          flightLabel: cand.flightLabel,
+          fromStation: cand.station,
+          toStation: cand.station,
+          route: `Escale ${cand.station}`,
+          startMin: cand.startMin,
+          endMin: cand.endMin,
+          durationMin: cand.durationMin,
+          startLabel: cand.startLabel,
+          endLabel: cand.endLabel,
+          kind: "GROUND",
+        });
+      }
+
+      const activeDaysCount = Math.max(1, activeDays.size);
+      const legsCount = sortedLegs.length;
+      const totalBlockMinutes = totalFlightMinutes + totalTurnaroundMinutes;
+      const totalFlightHours = Number((totalFlightMinutes / 60).toFixed(2));
+      const totalTurnaroundHours = Number((totalTurnaroundMinutes / 60).toFixed(2));
       const totalBlockHours = Number((totalBlockMinutes / 60).toFixed(2));
       const avgDailyFlightHours = Number((totalFlightHours / activeDaysCount).toFixed(2));
       const avgDailyBlockHours = Number((totalBlockHours / activeDaysCount).toFixed(2));
       const avgLegMinutes =
-        acc.legsCount > 0 ? Math.round(acc.totalFlightMinutes / acc.legsCount) : 0;
+        legsCount > 0 ? Math.round(totalFlightMinutes / legsCount) : 0;
       const utilizationRatePct = Number(
         Math.min(100, (avgDailyFlightHours / 12) * 100).toFixed(1)
       );
 
-      acc.timelineSegments.sort(
+      timelineSegments.sort(
         (a, b) => a.sortOrder - b.sortOrder || a.startMin - b.startMin
       );
 
       return {
-        tailNbr: acc.tailNbr,
-        equipmentType: acc.equipmentType,
-        aircraftConfig: acc.aircraftConfig,
+        tailNbr,
+        equipmentType,
+        aircraftConfig,
         activeDaysCount,
-        legsCount: acc.legsCount,
-        flightsCount: acc.flightNumbers.size,
-        totalFlightMinutes: acc.totalFlightMinutes,
-        totalTurnaroundMinutes: acc.totalTurnaroundMinutes,
+        legsCount,
+        flightsCount: flightNumbers.size,
+        totalFlightMinutes,
+        totalTurnaroundMinutes,
         totalBlockMinutes,
         totalFlightHours,
         totalTurnaroundHours,
@@ -2440,12 +2810,174 @@ export function computeFullAviationAnalytics(
         avgDailyBlockHours,
         avgLegMinutes,
         utilizationRatePct,
-        flightNumbers: Array.from(acc.flightNumbers).sort(),
-        routes: Array.from(acc.routes),
-        timelineSegments: acc.timelineSegments,
+        flightNumbers: Array.from(flightNumbers).sort(),
+        routes: Array.from(routes),
+        timelineSegments,
       };
     })
     .sort((a, b) => b.totalBlockMinutes - a.totalBlockMinutes);
+
+  // 6b. Same-Flight Utilization ("par numéro de vol" — works with Schedule ESTIME even without PTRG*)
+  const flightGroupsForTime = new Map<string, CollectedFlightLeg[]>();
+  for (const leg of allCollectedFlightLegs) {
+    const arr = flightGroupsForTime.get(leg.cleanFlightNumber) || [];
+    arr.push(leg);
+    flightGroupsForTime.set(leg.cleanFlightNumber, arr);
+  }
+
+  const flightTimeUtilization: FlightTimeUtilizationRow[] = Array.from(
+    flightGroupsForTime.entries()
+  )
+    .map(([cleanFn, legs]) => {
+      const sortedLegs = [...legs].sort(
+        (a, b) =>
+          a.depEpochMin - b.depEpochMin ||
+          a.sortOrder - b.sortOrder ||
+          a.startMin - b.startMin
+      );
+      const activeDays = new Set<string>();
+      const registrations = new Set<string>();
+      const equipmentTypes = new Set<string>();
+      const routes = new Set<string>();
+      const timelineSegments: AircraftTimelineSegment[] = [];
+      let totalFlightMinutes = 0;
+      let totalTurnaroundMinutes = 0;
+      let turnaroundsCount = 0;
+      const coveredTurnarounds = new Set<string>();
+      const airline = sortedLegs[0]?.airline || "KP";
+      const flightLabel = `${airline} ${cleanFn}`;
+
+      for (let i = 0; i < sortedLegs.length; i++) {
+        const leg = sortedLegs[i];
+        activeDays.add(leg.dateKey);
+        if (leg.registration) registrations.add(leg.registration);
+        if (leg.equipmentType && leg.equipmentType !== "—") {
+          equipmentTypes.add(leg.equipmentType);
+        }
+        routes.add(`${leg.fromStation}→${leg.toStation}`);
+        totalFlightMinutes += leg.durationMin;
+
+        timelineSegments.push({
+          id: `FN-FLT|${cleanFn}|${leg.dateKey}|${leg.fromStation}|${leg.toStation}`,
+          dateKey: leg.dateKey,
+          sortOrder: leg.sortOrder,
+          flightLabel: leg.flightLabel,
+          fromStation: leg.fromStation,
+          toStation: leg.toStation,
+          route: `${leg.fromStation} → ${leg.toStation}`,
+          startMin: leg.startMin,
+          endMin: leg.endMin,
+          durationMin: leg.durationMin,
+          startLabel: leg.startLabel,
+          endLabel: leg.endLabel,
+          kind: "FLIGHT",
+        });
+
+        // Turnaround at station: arrival at station -> next departure from same station (same flight)
+        if (i + 1 < sortedLegs.length) {
+          const next = sortedLegs[i + 1];
+          if (leg.toStation === next.fromStation) {
+            const gDur = Math.round(next.depEpochMin - leg.arrEpochMin);
+            if (gDur >= 5 && gDur <= 360) {
+              const gStartMin = ((leg.endMin % 1440) + 1440) % 1440;
+              const gEndMin = gStartMin + gDur;
+              totalTurnaroundMinutes += gDur;
+              turnaroundsCount += 1;
+              coveredTurnarounds.add(`${leg.dateKey}|${leg.toStation}`);
+              coveredTurnarounds.add(`${next.dateKey}|${next.fromStation}`);
+              timelineSegments.push({
+                id: `FN-GND|${cleanFn}|${leg.dateKey}|${leg.toStation}|${i}`,
+                dateKey: leg.dateKey,
+                sortOrder: leg.sortOrder,
+                flightLabel,
+                fromStation: leg.toStation,
+                toStation: leg.toStation,
+                route: `Escale ${leg.toStation}`,
+                startMin: gStartMin,
+                endMin: gEndMin,
+                durationMin: gDur,
+                startLabel: `${formatMinutesClock(gStartMin)} GMT`,
+                endLabel: `${formatMinutesClock(gEndMin)} GMT`,
+                kind: "GROUND",
+              });
+            }
+          }
+        }
+      }
+
+      // PTRG* ground stop fallback if not covered by consecutive legs
+      for (const cand of ptrgGroundCandidates) {
+        if (cand.cleanFlightNumber !== cleanFn) continue;
+        const covKey = `${cand.dateKey}|${cand.station}`;
+        if (coveredTurnarounds.has(covKey)) continue;
+        coveredTurnarounds.add(covKey);
+        activeDays.add(cand.dateKey);
+        totalTurnaroundMinutes += cand.durationMin;
+        turnaroundsCount += 1;
+        timelineSegments.push({
+          id: `FN-GND-PTRG|${cleanFn}|${cand.dateKey}|${cand.station}`,
+          dateKey: cand.dateKey,
+          sortOrder: cand.sortOrder,
+          flightLabel,
+          fromStation: cand.station,
+          toStation: cand.station,
+          route: `Escale ${cand.station}`,
+          startMin: cand.startMin,
+          endMin: cand.endMin,
+          durationMin: cand.durationMin,
+          startLabel: cand.startLabel,
+          endLabel: cand.endLabel,
+          kind: "GROUND",
+        });
+      }
+
+      const activeDaysCount = Math.max(1, activeDays.size);
+      const legsCount = sortedLegs.length;
+      const totalBlockMinutes = totalFlightMinutes + totalTurnaroundMinutes;
+      const totalFlightHours = Number((totalFlightMinutes / 60).toFixed(2));
+      const totalTurnaroundHours = Number((totalTurnaroundMinutes / 60).toFixed(2));
+      const totalBlockHours = Number((totalBlockMinutes / 60).toFixed(2));
+      const avgDailyFlightHours = Number((totalFlightHours / activeDaysCount).toFixed(2));
+      const avgDailyTurnaroundHours = Number(
+        (totalTurnaroundHours / activeDaysCount).toFixed(2)
+      );
+      const avgLegMinutes =
+        legsCount > 0 ? Math.round(totalFlightMinutes / legsCount) : 0;
+      const avgTurnaroundMinutes =
+        turnaroundsCount > 0 ? Math.round(totalTurnaroundMinutes / turnaroundsCount) : 0;
+
+      timelineSegments.sort(
+        (a, b) => a.sortOrder - b.sortOrder || a.startMin - b.startMin
+      );
+
+      return {
+        flightLabel,
+        flightNumber: cleanFn,
+        airline,
+        registrations: Array.from(registrations).sort(),
+        equipmentTypes: Array.from(equipmentTypes).sort(),
+        activeDaysCount,
+        legsCount,
+        turnaroundsCount,
+        totalFlightMinutes,
+        totalTurnaroundMinutes,
+        totalBlockMinutes,
+        totalFlightHours,
+        totalTurnaroundHours,
+        totalBlockHours,
+        avgDailyFlightHours,
+        avgDailyTurnaroundHours,
+        avgLegMinutes,
+        avgTurnaroundMinutes,
+        routes: Array.from(routes),
+        timelineSegments,
+      };
+    })
+    .sort(
+      (a, b) =>
+        (parseInt(a.flightNumber, 10) || 0) - (parseInt(b.flightNumber, 10) || 0) ||
+        a.flightNumber.localeCompare(b.flightNumber)
+    );
 
   // 7. Seat Occupancy Analytics (Row x Column Heatmap, Window/Aisle/Middle, Front/Mid/Rear Zones)
   const classifySeatPos = (col: string): SeatPositionType => {
@@ -2649,6 +3181,7 @@ export function computeFullAviationAnalytics(
     equipmentSummary,
     noShowReport,
     aircraftTimeUtilization,
+    flightTimeUtilization,
     seatOccupancy,
     webCheckinStationBreakdown,
   };

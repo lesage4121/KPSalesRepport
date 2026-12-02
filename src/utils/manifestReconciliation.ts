@@ -245,7 +245,7 @@ export function reconcileManifestWithSchedule(
       const wincmdDate = segDate !== "SANS_DATE" ? segDate : seg.date || schedule?.date || "";
       const missingWincmd =
         seg.wincmd ||
-        `WINCMD("PTRG*L${seg.flightNumber}/${wincmdDate}${seg.origin}‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF")`;
+        `WINCMD("PTRG*L${seg.flightNumber}/${wincmdDate}${seg.origin}‡BT/ET/IB/OB/ON/SS/FF/FQTV/AE/INF/CM/PNRL")`;
       const otherOrigins = (
         originsByDateAndFlightNum.get(`${segDate}|${normNum}`) || []
       ).filter((o) => o !== seg.origin.toUpperCase());

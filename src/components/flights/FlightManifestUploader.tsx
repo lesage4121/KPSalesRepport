@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Upload,
   RotateCcw,
@@ -39,6 +39,7 @@ import {
   UserX,
   TicketX,
   Smartphone,
+  Loader2,
 } from "lucide-react";
 import {
   EmdDocumentDetail,
@@ -47,6 +48,7 @@ import {
   FlightStatusDetail,
   ManifestFlight,
   ManifestParseResult,
+  PnrBagCheckinRecord,
   TransportedPassengerReport,
 } from "../../types";
 import {
@@ -56,10 +58,13 @@ import {
   upsertFlightStatusDetail,
 } from "../../utils/flightStatusParser";
 import {
+  buildPriorFlightPaxKeysMap,
   computeTransportedPassengerReport,
   downloadTextFile,
+  formatEnhancedManifestFilename,
   generateEnhancedManifestText,
   getDcsFlightDateSortOrder,
+  getFlightLocalWebCheckinStats,
   getFlightWebCheckinCount,
   isPassengerNoShow,
   isPassengerNoTicket,
@@ -67,6 +72,8 @@ import {
   normalizeDcsFlightDate,
   parseManifestFile,
 } from "../../utils/manifestParser";
+import { loadStoredBagDetails } from "../../utils/baggageAudit";
+import { formatDcsDateToIso, formatIsoDateToDcs } from "../../utils/flightParser";
 import { WebCheckinBadge } from "../ui/WebCheckinBadge";
 import { reconcileManifestWithSchedule } from "../../utils/manifestReconciliation";
 import {
@@ -84,13 +91,9 @@ import {
 } from "../../utils/flightStatsExport";
 import { EnhancedManifestModal } from "./EnhancedManifestModal";
 import { FlightEquipmentEditModal } from "./FlightEquipmentEditModal";
-import { EmdAuditWincmdModal } from "./EmdAuditWincmdModal";
 import {
-  clearStoredEmdDetails,
   extractUniqueEmdsFromFlights,
   loadStoredEmdDetails,
-  saveStoredEmdDetails,
-  upsertEmdDetails,
 } from "../../utils/emdAudit";
 import { ManifestFlightDetailView } from "./ManifestFlightDetailView";
 import { MultiFlightPassengersView } from "./MultiFlightPassengersView";
@@ -113,6 +116,33 @@ export type ManifestPageTab =
   | "ALL_PASSENGERS"
   | "AUDIT"
   | "RECONCILIATION";
+
+interface ManifestImportLoadingState {
+  isLoading: boolean;
+  fileNames: string;
+  filesCount: number;
+  totalSizeBytes: number;
+  progress: number;
+  stageIndex: 0 | 1 | 2 | 3;
+}
+
+const INITIAL_MANIFEST_LOADING_STATE: ManifestImportLoadingState = {
+  isLoading: false,
+  fileNames: "",
+  filesCount: 0,
+  totalSizeBytes: 0,
+  progress: 0,
+  stageIndex: 0,
+};
+
+const MANIFEST_LOAD_SIMULATION_MS = 3000;
+
+function formatManifestFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 interface FlightManifestUploaderProps {
   scheduleData?: FlightScheduleParseResult | null;
@@ -141,6 +171,7 @@ interface FlightManifestUploaderProps {
     flightId: string,
     options?: { replace?: boolean }
   ) => void;
+  onOpenEmdAudit?: () => void;
 }
 
 export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
@@ -161,6 +192,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
   onChangeSubPage,
   selectedFlightId: controlledSelectedFlightId,
   onChangeSelectedFlightId,
+  onOpenEmdAudit,
 }) => {
   // Local fallbacks if used standalone
   const [internalManifest, setInternalManifest] =
@@ -269,6 +301,25 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
   const [preselectedPaxFlightNumbers, setPreselectedPaxFlightNumbers] =
     useState<string[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [manifestImportState, setManifestImportState] =
+    useState<ManifestImportLoadingState>(INITIAL_MANIFEST_LOADING_STATE);
+  const manifestLoadRafRef = useRef<number | null>(null);
+  const manifestLoadTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (manifestLoadRafRef.current !== null) {
+        window.cancelAnimationFrame(manifestLoadRafRef.current);
+      }
+      if (manifestLoadTimerRef.current !== null) {
+        window.clearTimeout(manifestLoadTimerRef.current);
+      }
+    };
+  }, []);
+
   const [savedDbInfo, setSavedDbInfo] = useState<{
     kind: "saved" | "loaded" | "deleted";
     detail: string;
@@ -304,28 +355,25 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     scope: "SINGLE" | "ALL";
     flight: ManifestFlight | null;
   }>({ isOpen: false, scope: "ALL", flight: null });
-  const [emdAuditModalFlights, setEmdAuditModalFlights] = useState<
-    ManifestFlight[] | null
-  >(null);
-  const [emdAuditInitialFlightId, setEmdAuditInitialFlightId] = useState<
-    string | undefined
-  >(undefined);
-  const [emdDetailsMap, setEmdDetailsMap] = useState<
+  const [emdDetailsMap] = useState<
     Record<string, EmdDocumentDetail>
   >(() => loadStoredEmdDetails());
+  const [bagDetailsMap, setBagDetailsMap] = useState<
+    Record<string, PnrBagCheckinRecord>
+  >(() => loadStoredBagDetails());
+  const [backupDateSearch, setBackupDateSearch] = useState<string>("");
 
-  const handleImportEmdDetails = useCallback((emds: EmdDocumentDetail[]) => {
-    setEmdDetailsMap((prev) => {
-      const next = upsertEmdDetails(prev, emds);
-      saveStoredEmdDetails(next);
-      return next;
-    });
+  useEffect(() => {
+    const syncBags = () => setBagDetailsMap(loadStoredBagDetails());
+    window.addEventListener("kp-bag-details-updated", syncBags);
+    return () => window.removeEventListener("kp-bag-details-updated", syncBags);
   }, []);
 
-  const handleClearEmdDetails = useCallback(() => {
-    clearStoredEmdDetails();
-    setEmdDetailsMap({});
-  }, []);
+  const filteredQuickSavedDays = useMemo(() => {
+    const q = backupDateSearch.trim().toUpperCase();
+    if (!q) return quickSavedDays;
+    return quickSavedDays.filter((d) => d.dateKey.toUpperCase().includes(q));
+  }, [quickSavedDays, backupDateSearch]);
 
   // Multi-criteria filters & date grouping for the Overview flights table
   const [overviewDateFilter, setOverviewDateFilter] = useState<string>("ALL");
@@ -563,12 +611,77 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
   };
 
   const processManifestFiles = async (files: File[], append: boolean) => {
-    if (files.length === 0) return;
+    if (files.length === 0 || manifestImportState.isLoading) return;
+
+    if (manifestLoadRafRef.current !== null) {
+      window.cancelAnimationFrame(manifestLoadRafRef.current);
+      manifestLoadRafRef.current = null;
+    }
+    if (manifestLoadTimerRef.current !== null) {
+      window.clearTimeout(manifestLoadTimerRef.current);
+      manifestLoadTimerRef.current = null;
+    }
+
+    const totalSize = files.reduce((sum, f) => sum + f.size, 0);
+    const fileNames = files.map((f) => f.name).join(" + ");
+    const startedAt = performance.now();
+
+    setLoadError(null);
+    setManifestImportState({
+      isLoading: true,
+      fileNames,
+      filesCount: files.length,
+      totalSizeBytes: totalSize,
+      progress: 4,
+      stageIndex: 0,
+    });
+
+    const animateProgress = (now: number) => {
+      if (!isMountedRef.current) return;
+      const elapsed = now - startedAt;
+      const ratio = Math.min(1, elapsed / MANIFEST_LOAD_SIMULATION_MS);
+      const eased = 1 - Math.pow(1 - ratio, 2.2);
+      const progress = Math.min(100, Math.max(4, Math.round(eased * 100)));
+      const stageIndex: 0 | 1 | 2 | 3 =
+        progress >= 85 ? 3 : progress >= 55 ? 2 : progress >= 25 ? 1 : 0;
+
+      setManifestImportState((prev) =>
+        prev.isLoading ? { ...prev, progress, stageIndex } : prev
+      );
+
+      if (ratio < 1) {
+        manifestLoadRafRef.current = window.requestAnimationFrame(animateProgress);
+      } else {
+        manifestLoadRafRef.current = null;
+      }
+    };
+
+    manifestLoadRafRef.current = window.requestAnimationFrame(animateProgress);
+
     try {
-      const contents = await Promise.all(files.map((file) => file.text()));
+      const [contents] = await Promise.all([
+        Promise.all(files.map((file) => file.text())),
+        new Promise<void>((resolve) => {
+          manifestLoadTimerRef.current = window.setTimeout(
+            resolve,
+            MANIFEST_LOAD_SIMULATION_MS
+          );
+        }),
+      ]);
+
+      if (!isMountedRef.current) return;
+
+      if (manifestLoadRafRef.current !== null) {
+        window.cancelAnimationFrame(manifestLoadRafRef.current);
+        manifestLoadRafRef.current = null;
+      }
+      manifestLoadTimerRef.current = null;
+
       const merged = append
         ? mergeManifestResults(parsedResult, contents)
         : mergeManifestResults(null, contents);
+
+      setManifestImportState(INITIAL_MANIFEST_LOADING_STATE);
 
       if (merged.flights.length === 0) {
         setLoadError(
@@ -581,9 +694,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       }
 
       const newNames = files.map((f) => f.name).join(" + ");
-      const totalSize =
-        (append && fileMeta ? fileMeta.size : 0) +
-        files.reduce((sum, f) => sum + f.size, 0);
+      const mergedSize =
+        (append && fileMeta ? fileMeta.size : 0) + totalSize;
       const totalLines =
         (append && fileMeta ? fileMeta.linesCount : 0) +
         contents.reduce((sum, c) => sum + c.split(/\r?\n/).length, 0);
@@ -593,7 +705,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
 
       const meta: ManifestFileMeta = {
         name: mergedName,
-        size: totalSize,
+        size: mergedSize,
         uploadedAt: new Date().toLocaleTimeString(locale),
         linesCount: totalLines,
       };
@@ -608,6 +720,16 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       setLoadError(null);
       persistManifestToBrowserDb(merged, mergedName, append ? undefined : meta);
     } catch {
+      if (!isMountedRef.current) return;
+      if (manifestLoadRafRef.current !== null) {
+        window.cancelAnimationFrame(manifestLoadRafRef.current);
+        manifestLoadRafRef.current = null;
+      }
+      if (manifestLoadTimerRef.current !== null) {
+        window.clearTimeout(manifestLoadTimerRef.current);
+        manifestLoadTimerRef.current = null;
+      }
+      setManifestImportState(INITIAL_MANIFEST_LOADING_STATE);
       setLoadError(
         pick(
           "Erreur lors de la lecture des fichiers manifeste.",
@@ -870,6 +992,14 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     [filteredOverviewFlights]
   );
 
+  const fullPriorLegPaxKeysMap = useMemo(
+    () =>
+      parsedResult
+        ? buildPriorFlightPaxKeysMap(parsedResult.flights)
+        : new Map<string, Set<string>>(),
+    [parsedResult]
+  );
+
   // Split filtered flights by departure date, ordering most recent date first
   const overviewDateGroups = useMemo(() => {
     const groupsMap = new Map<
@@ -907,6 +1037,9 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
           deduplicatedCount: 0,
           economy: 0,
           business: 0,
+          localPassengers: 0,
+          localEconomy: 0,
+          localBusiness: 0,
           male: 0,
           female: 0,
           child: 0,
@@ -929,13 +1062,19 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       (a, b) => b.sortOrder - a.sortOrder
     );
     for (const grp of groups) {
-      grp.transported = computeTransportedPassengerReport(grp.flights);
+      grp.transported = computeTransportedPassengerReport(
+        grp.flights,
+        fullPriorLegPaxKeysMap
+      );
     }
     return groups;
-  }, [filteredOverviewFlights]);
+  }, [filteredOverviewFlights, fullPriorLegPaxKeysMap]);
 
   const filteredOverviewTotals = useMemo(() => {
-    const transported = computeTransportedPassengerReport(filteredOverviewFlights);
+    const transported = computeTransportedPassengerReport(
+      filteredOverviewFlights,
+      fullPriorLegPaxKeysMap
+    );
     let bags = 0;
     let weight = 0;
     let uncoveredDeviations = 0;
@@ -973,7 +1112,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       weight,
       uncoveredDeviations,
       missingBagWeight,
-      emd,
+      emd: filteredUniqueEmdsCount,
       ff,
       fqtv,
       loyaltyTotal: ff + fqtv,
@@ -981,7 +1120,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       noTicket,
       transported,
     };
-  }, [filteredOverviewFlights]);
+  }, [filteredOverviewFlights, filteredUniqueEmdsCount, fullPriorLegPaxKeysMap]);
 
   // Automatic comparison with Programme des Vols whenever both are present
   const reconciliationSummary = useMemo(() => {
@@ -1036,32 +1175,87 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
             </div>
           )}
 
-          <div
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={handleDrop}
-            className="border-2 border-dashed border-[#D8C3A5] dark:border-[#5C351B] hover:border-[#4C2812] dark:hover:border-[#E89C1D] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#FDF4E3]/70 dark:hover:bg-[#351F11] rounded-2xl p-8 transition-colors flex flex-col items-center justify-center cursor-pointer relative text-center"
-          >
-            <input
-              type="file"
-              multiple
-              accept=".txt,.pnl,.pgl,.prl,.csv,.dat,.log"
-              onChange={(e) => handleFileUpload(e, false)}
-              className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-            />
-            <Upload className="w-9 h-9 text-[#4C2812] dark:text-[#F7BA42] mb-2.5" />
-            <p className="text-[#321B0A] dark:text-[#FAF7F2] font-semibold text-sm">
-              {pick(
-                "Glissez-déposez vos fichiers manifestes (.txt) ou cliquez",
-                "Drag and drop manifest files (.txt) or click"
-              )}
-            </p>
-            <p className="text-xs text-[#6E472B] dark:text-[#DECAB1] mt-1">
-              {pick(
-                "Multi-fichiers pris en charge (.txt, .pnl, .pgl, .prl, .csv)",
-                "Multi-file supported (.txt, .pnl, .pgl, .prl, .csv)"
-              )}
-            </p>
-          </div>
+          {manifestImportState.isLoading ? (
+            <div className="border-2 border-[#E89C1D]/70 dark:border-[#E89C1D]/60 bg-[#FAF7F2] dark:bg-[#28170C] rounded-2xl p-8 flex flex-col items-center justify-center text-center space-y-4">
+              <div className="relative flex items-center justify-center w-16 h-16 rounded-2xl bg-[#4C2812] dark:bg-[#E89C1D]/15 border border-[#E89C1D]/40 shadow-sm">
+                <Loader2 className="w-9 h-9 text-[#F7BA42] dark:text-[#E89C1D] animate-spin" />
+              </div>
+
+              <div className="space-y-1 max-w-md">
+                <p className="text-sm font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                  {manifestImportState.stageIndex === 0
+                    ? pick(
+                        "Lecture du fichier manifeste en cours...",
+                        "Reading manifest file..."
+                      )
+                    : manifestImportState.stageIndex === 1
+                    ? pick(
+                        "Extraction des vols et passagers DCS...",
+                        "Extracting DCS flights and passengers..."
+                      )
+                    : manifestImportState.stageIndex === 2
+                    ? pick(
+                        "Contrôle des bagages, franchises et EMD...",
+                        "Auditing baggage, allowances and EMDs..."
+                      )
+                    : pick(
+                        "Finalisation du manifeste...",
+                        "Finalizing manifest..."
+                      )}
+                </p>
+                <p className="text-xs font-mono text-[#6E472B] dark:text-[#DECAB1] truncate">
+                  {manifestImportState.fileNames} ·{" "}
+                  {formatManifestFileSize(manifestImportState.totalSizeBytes)}
+                </p>
+              </div>
+
+              <div className="w-full max-w-md space-y-1.5">
+                <div className="w-full h-2.5 rounded-full bg-white dark:bg-[#140B05] border border-[#E6D7C3] dark:border-[#4C2812] p-0.5 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-[#4C2812] via-[#8C5214] to-[#E89C1D] dark:from-[#8C5214] dark:via-[#E89C1D] dark:to-[#F7BA42] transition-all duration-100 ease-out"
+                    style={{ width: `${manifestImportState.progress}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono font-bold text-[#8C5214] dark:text-[#F7BA42]">
+                  <span>
+                    {manifestImportState.filesCount}{" "}
+                    {pick(
+                      manifestImportState.filesCount > 1 ? "fichiers" : "fichier",
+                      manifestImportState.filesCount > 1 ? "files" : "file"
+                    )}
+                  </span>
+                  <span>{manifestImportState.progress}%</span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={handleDrop}
+              className="border-2 border-dashed border-[#D8C3A5] dark:border-[#5C351B] hover:border-[#4C2812] dark:hover:border-[#E89C1D] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#FDF4E3]/70 dark:hover:bg-[#351F11] rounded-2xl p-8 transition-colors flex flex-col items-center justify-center cursor-pointer relative text-center"
+            >
+              <input
+                type="file"
+                multiple
+                accept=".txt,.pnl,.pgl,.prl,.csv,.dat,.log"
+                onChange={(e) => handleFileUpload(e, false)}
+                className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+              />
+              <Upload className="w-9 h-9 text-[#4C2812] dark:text-[#F7BA42] mb-2.5" />
+              <p className="text-[#321B0A] dark:text-[#FAF7F2] font-semibold text-sm">
+                {pick(
+                  "Glissez-déposez vos fichiers manifestes (.txt) ou cliquez",
+                  "Drag and drop manifest files (.txt) or click"
+                )}
+              </p>
+              <p className="text-xs text-[#6E472B] dark:text-[#DECAB1] mt-1">
+                {pick(
+                  "Multi-fichiers pris en charge (.txt, .pnl, .pgl, .prl, .csv)",
+                  "Multi-file supported (.txt, .pnl, .pgl, .prl, .csv)"
+                )}
+              </p>
+            </div>
+          )}
 
           {quickSavedDays.length > 0 && (
             <div className="pt-4 border-t border-[#E6D7C3] dark:border-[#4C2812] space-y-3">
@@ -1077,15 +1271,51 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="date"
+                      value={
+                        /^\d{2}[A-Z]{3}$/.test(backupDateSearch.trim().toUpperCase())
+                          ? formatDcsDateToIso(backupDateSearch.trim().toUpperCase())
+                          : ""
+                      }
+                      onChange={(e) => {
+                        const dcs = formatIsoDateToDcs(e.target.value);
+                        if (dcs) setBackupDateSearch(dcs);
+                      }}
+                      className="px-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[11px] font-semibold text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D] tabular-nums"
+                      title={pick("Rechercher une date", "Search a date")}
+                    />
+                    <div className="relative">
+                      <Search className="w-3 h-3 text-[#8C5214] dark:text-[#F7BA42] absolute left-2 top-2" />
+                      <input
+                        type="text"
+                        value={backupDateSearch}
+                        onChange={(e) => setBackupDateSearch(e.target.value.toUpperCase())}
+                        placeholder={pick("Date (01DEC)", "Date (01DEC)")}
+                        className="w-28 pl-6 pr-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[11px] font-mono font-bold uppercase text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
+                      />
+                    </div>
+                    {backupDateSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setBackupDateSearch("")}
+                        className="text-[11px] font-bold text-rose-700 dark:text-rose-400 hover:underline px-1 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => void handleLoadBackupDates("ALL")}
-                    className="px-3 py-1.5 rounded-lg bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#F7BA42] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
+                    className="px-2.5 py-1 rounded-lg bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#F7BA42] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
                   >
                     <Layers className="w-3.5 h-3.5" />
                     {pick(
-                      `Afficher toutes les dates (${quickSavedDays.length})`,
-                      `Show all dates (${quickSavedDays.length})`
+                      `Afficher toutes (${quickSavedDays.length})`,
+                      `Show all (${quickSavedDays.length})`
                     )}
                   </button>
 
@@ -1093,7 +1323,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleLoadBackupDates(selectedBackupDates)}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
+                      className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
                     >
                       <FolderOpen className="w-3.5 h-3.5" />
                       {pick(
@@ -1107,7 +1337,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                     <button
                       type="button"
                       onClick={() => setConfirmClearAllBackups(true)}
-                      className="px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                      className="px-2 py-1 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       {pick("Tout supprimer", "Delete all")}
@@ -1117,14 +1347,14 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleClearAllSavedDays()}
-                        className="px-2.5 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                        className="px-2 py-1 rounded-lg bg-rose-700 text-white text-xs font-bold cursor-pointer"
                       >
-                        {pick("Confirmer tout supprimer", "Confirm delete all")}
+                        {pick("Confirmer", "Confirm")}
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmClearAllBackups(false)}
-                        className="px-2 py-1.5 rounded-lg bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold cursor-pointer"
+                        className="px-2 py-1 rounded-lg bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold cursor-pointer"
                       >
                         {pick("Annuler", "Cancel")}
                       </button>
@@ -1133,30 +1363,30 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {quickSavedDays.map((day) => {
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 max-h-[118px] overflow-y-auto pr-1">
+                {filteredQuickSavedDays.map((day) => {
                   const isChecked = selectedBackupDates.includes(day.dateKey);
                   const isConfirming = confirmDeleteDayKey === day.dateKey;
                   return (
                     <div
                       key={day.dateKey}
-                      className={`p-3 rounded-xl border transition ${
+                      className={`p-2 rounded-xl border transition ${
                         isChecked
                           ? "bg-[#FDF4E3] dark:bg-[#2E1A0D] border-[#E89C1D]"
                           : "border-[#E6D7C3] dark:border-[#4C2812] bg-[#FAF7F2] dark:bg-[#28170C]"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center justify-between gap-1.5">
                         <button
                           type="button"
                           onClick={() => toggleBackupDateSelection(day.dateKey)}
-                          className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[#321B0A] dark:text-[#FAF7F2] cursor-pointer"
+                          className="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-[#321B0A] dark:text-[#FAF7F2] cursor-pointer"
                           title={pick("Sélectionner pour affichage multi-dates", "Select for multi-date display")}
                         >
                           {isChecked ? (
-                            <CheckSquare className="w-4 h-4 text-[#E89C1D]" />
+                            <CheckSquare className="w-3.5 h-3.5 text-[#E89C1D]" />
                           ) : (
-                            <Square className="w-4 h-4 text-[#8C5214] dark:text-[#DECAB1]" />
+                            <Square className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#DECAB1]" />
                           )}
                           <span>{day.dateKey}</span>
                         </button>
@@ -1165,43 +1395,43 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                           <button
                             type="button"
                             onClick={() => void handleOpenSavedDay(day.dateKey)}
-                            className="px-2 py-1 rounded-md bg-[#4C2812] dark:bg-[#5C3016] hover:bg-[#321B0A] dark:hover:bg-[#6E3B1D] text-[#F7BA42] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                            className="px-1.5 py-0.5 rounded-md bg-[#4C2812] dark:bg-[#5C3016] hover:bg-[#321B0A] dark:hover:bg-[#6E3B1D] text-[#F7BA42] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
                           >
-                            <FolderOpen className="w-3 h-3" />
+                            <FolderOpen className="w-2.5 h-2.5" />
                             {pick("Ouvrir", "Open")}
                           </button>
                           {!isConfirming ? (
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteDayKey(day.dateKey)}
-                              className="p-1 rounded-md border border-[#E6D7C3] dark:border-[#5C351B] hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[#8C5214] dark:text-[#DECAB1] hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer"
+                              className="p-0.5 rounded-md border border-[#E6D7C3] dark:border-[#5C351B] hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[#8C5214] dark:text-[#DECAB1] hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer"
                               title={pick(`Supprimer la sauvegarde du ${day.dateKey}`, `Delete backup for ${day.dateKey}`)}
                             >
-                              <Trash2 className="w-3 h-3" />
+                              <Trash2 className="w-2.5 h-2.5" />
                             </button>
                           ) : (
                             <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
                                 onClick={() => void handleDeleteSavedDay(day.dateKey)}
-                                className="p-1 rounded bg-rose-700 text-white cursor-pointer"
+                                className="p-0.5 rounded bg-rose-700 text-white cursor-pointer"
                                 title={pick("Confirmer", "Confirm")}
                               >
-                                <Check className="w-3 h-3" />
+                                <Check className="w-2.5 h-2.5" />
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteDayKey(null)}
-                                className="p-1 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] cursor-pointer"
+                                className="p-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] cursor-pointer"
                                 title={pick("Annuler", "Cancel")}
                               >
-                                <X className="w-3 h-3" />
+                                <X className="w-2.5 h-2.5" />
                               </button>
                             </div>
                           )}
                         </div>
                       </div>
-                      <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] mt-1.5 tabular-nums">
+                      <div className="text-[10px] font-mono text-[#6E472B] dark:text-[#DECAB1] mt-1 tabular-nums truncate">
                         {day.totalPassengers} pax · {day.totalWeight.toLocaleString(locale)} kg
                       </div>
                     </div>
@@ -1217,6 +1447,76 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
 
   return (
     <div className="space-y-4">
+      {manifestImportState.isLoading && (
+        <div className="fixed inset-0 z-50 bg-[#1F1209]/60 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-[#1F1209] border-2 border-[#E89C1D] rounded-2xl p-7 shadow-2xl flex flex-col items-center text-center space-y-4">
+            <div className="flex items-center justify-center w-16 h-16 rounded-2xl bg-[#4C2812] dark:bg-[#E89C1D]/15 border border-[#E89C1D]/40 shadow-sm">
+              <Loader2 className="w-9 h-9 text-[#F7BA42] dark:text-[#E89C1D] animate-spin" />
+            </div>
+
+            <div className="space-y-1 w-full">
+              <p className="text-sm font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                {manifestImportState.stageIndex === 0
+                  ? pick(
+                      "Lecture du fichier manifeste en cours...",
+                      "Reading manifest file..."
+                    )
+                  : manifestImportState.stageIndex === 1
+                  ? pick(
+                      "Extraction des vols et passagers DCS...",
+                      "Extracting DCS flights and passengers..."
+                    )
+                  : manifestImportState.stageIndex === 2
+                  ? pick(
+                      "Contrôle des bagages, franchises et EMD...",
+                      "Auditing baggage, allowances and EMDs..."
+                    )
+                  : pick(
+                      "Finalisation du manifeste...",
+                      "Finalizing manifest..."
+                    )}
+              </p>
+              <p className="text-xs font-mono text-[#6E472B] dark:text-[#DECAB1] truncate">
+                {manifestImportState.fileNames} ·{" "}
+                {formatManifestFileSize(manifestImportState.totalSizeBytes)}
+              </p>
+            </div>
+
+            <div className="w-full space-y-1.5">
+              <div className="w-full h-2.5 rounded-full bg-[#FAF7F2] dark:bg-[#140B05] border border-[#E6D7C3] dark:border-[#4C2812] p-0.5 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#4C2812] via-[#8C5214] to-[#E89C1D] dark:from-[#8C5214] dark:via-[#E89C1D] dark:to-[#F7BA42] transition-all duration-100 ease-out"
+                  style={{ width: `${manifestImportState.progress}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] font-mono font-bold text-[#8C5214] dark:text-[#F7BA42]">
+                <span>
+                  {manifestImportState.filesCount}{" "}
+                  {pick(
+                    manifestImportState.filesCount > 1 ? "fichiers" : "fichier",
+                    manifestImportState.filesCount > 1 ? "files" : "file"
+                  )}
+                </span>
+                <span>{manifestImportState.progress}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {loadError && (
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-rose-800 dark:text-rose-200 text-xs font-medium flex items-center justify-between gap-2">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={() => setLoadError(null)}
+            className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Collapsible Saved Dates Selector with Enhanced Manifest, Add Files, Reset */}
       <CollapsiblePanel
         title={pick(
@@ -1227,10 +1527,15 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
           selectedBackupDates.length > 0
             ? selectedBackupDates.join(", ")
             : savedDbStatus ||
-              pick(
-                "Afficher toutes les dates, 1 date ou une sélection",
-                "Load all dates, 1 date, or a selection"
-              )
+              (parsedResult?.manifestDate
+                ? pick(
+                    `Date affichée : ${parsedResult.manifestDate}`,
+                    `Displayed date: ${parsedResult.manifestDate}`
+                  )
+                : pick(
+                    "Afficher toutes les dates, 1 date ou une sélection",
+                    "Load all dates, 1 date, or a selection"
+                  ))
         }
         icon={<Database className="w-4 h-4 text-[#4C2812] dark:text-[#F7BA42]" />}
         defaultOpen={false}
@@ -1282,18 +1587,54 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
             )}
           </p>
         ) : (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#E6D7C3]/70 dark:border-[#4C2812]/70">
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#E6D7C3]/70 dark:border-[#4C2812]/70">
               <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="date"
+                    value={
+                      /^\d{2}[A-Z]{3}$/.test(backupDateSearch.trim().toUpperCase())
+                        ? formatDcsDateToIso(backupDateSearch.trim().toUpperCase())
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const dcs = formatIsoDateToDcs(e.target.value);
+                      if (dcs) setBackupDateSearch(dcs);
+                    }}
+                    className="px-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[11px] font-semibold text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D] tabular-nums"
+                    title={pick("Sélectionner une date", "Select a date")}
+                  />
+                  <div className="relative">
+                    <Search className="w-3 h-3 text-[#8C5214] dark:text-[#F7BA42] absolute left-2 top-2" />
+                    <input
+                      type="text"
+                      value={backupDateSearch}
+                      onChange={(e) => setBackupDateSearch(e.target.value.toUpperCase())}
+                      placeholder={pick("Date (ex: 01DEC)", "Date (e.g. 01DEC)")}
+                      className="w-28 pl-6 pr-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[11px] font-mono font-bold uppercase text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
+                    />
+                  </div>
+                  {backupDateSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setBackupDateSearch("")}
+                      className="text-[11px] font-bold text-rose-700 dark:text-rose-400 hover:underline px-1 cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
                 <button
                   type="button"
                   onClick={() => void handleLoadBackupDates("ALL")}
-                  className="px-3 py-1.5 rounded-lg bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#F7BA42] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
+                  className="px-2.5 py-1 rounded-lg bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#F7BA42] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
                 >
                   <Layers className="w-3.5 h-3.5" />
                   {pick(
-                    `Toutes les dates (${quickSavedDays.length})`,
-                    `All dates (${quickSavedDays.length})`
+                    `Toutes (${quickSavedDays.length})`,
+                    `All (${quickSavedDays.length})`
                   )}
                 </button>
 
@@ -1302,20 +1643,20 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleLoadBackupDates(selectedBackupDates)}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
+                      className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition"
                     >
                       <FolderOpen className="w-3.5 h-3.5" />
                       {pick(
-                        `Afficher les ${selectedBackupDates.length} date(s) sélectionnée(s)`,
-                        `Load ${selectedBackupDates.length} selected date(s)`
+                        `Afficher (${selectedBackupDates.length})`,
+                        `Load (${selectedBackupDates.length})`
                       )}
                     </button>
                     <button
                       type="button"
                       onClick={() => setSelectedBackupDates([])}
-                      className="px-2.5 py-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A] text-xs font-semibold cursor-pointer"
+                      className="px-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A] text-xs font-semibold cursor-pointer"
                     >
-                      {pick("Tout décocher", "Uncheck all")}
+                      {pick("Tout décocher", "Uncheck")}
                     </button>
                   </>
                 ) : (
@@ -1324,7 +1665,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                     onClick={() =>
                       setSelectedBackupDates(quickSavedDays.map((d) => d.dateKey))
                     }
-                    className="px-2.5 py-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold cursor-pointer"
+                    className="px-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold cursor-pointer"
                   >
                     {pick("Tout cocher", "Select all")}
                   </button>
@@ -1335,24 +1676,24 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmClearAllBackups(true)}
-                  className="px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition"
+                  className="px-2 py-1 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  {pick("Tout nettoyer", "Clear all backups")}
+                  {pick("Tout nettoyer", "Clear all")}
                 </button>
               ) : (
                 <div className="inline-flex items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => void handleClearAllSavedDays()}
-                    className="px-2.5 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                    className="px-2 py-1 rounded-lg bg-rose-700 text-white text-xs font-bold cursor-pointer"
                   >
-                    {pick("Confirmer suppression totale", "Confirm delete all")}
+                    {pick("Confirmer", "Confirm")}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmClearAllBackups(false)}
-                    className="px-2 py-1.5 rounded-lg bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold cursor-pointer"
+                    className="px-2 py-1 rounded-lg bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold cursor-pointer"
                   >
                     {pick("Annuler", "Cancel")}
                   </button>
@@ -1360,29 +1701,29 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 max-h-72 overflow-y-auto pr-1">
-              {quickSavedDays.map((day) => {
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 max-h-[118px] overflow-y-auto pr-1">
+              {filteredQuickSavedDays.map((day) => {
                 const isChecked = selectedBackupDates.includes(day.dateKey);
                 const isConfirming = confirmDeleteDayKey === day.dateKey;
                 return (
                   <div
                     key={day.dateKey}
-                    className={`p-3 rounded-xl border transition ${
+                    className={`p-2 rounded-xl border transition ${
                       isChecked
                         ? "bg-[#FDF4E3] dark:bg-[#2E1A0D] border-[#E89C1D]"
                         : "border-[#E6D7C3] dark:border-[#4C2812] bg-[#FAF7F2] dark:bg-[#28170C]"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-1.5">
                       <button
                         type="button"
                         onClick={() => toggleBackupDateSelection(day.dateKey)}
-                        className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[#321B0A] dark:text-[#FAF7F2] cursor-pointer"
+                        className="inline-flex items-center gap-1 font-mono text-[11px] font-bold text-[#321B0A] dark:text-[#FAF7F2] cursor-pointer"
                       >
                         {isChecked ? (
-                          <CheckSquare className="w-4 h-4 text-[#E89C1D]" />
+                          <CheckSquare className="w-3.5 h-3.5 text-[#E89C1D]" />
                         ) : (
-                          <Square className="w-4 h-4 text-[#8C5214] dark:text-[#DECAB1]" />
+                          <Square className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#DECAB1]" />
                         )}
                         <span>{day.dateKey}</span>
                       </button>
@@ -1391,9 +1732,9 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleOpenSavedDay(day.dateKey)}
-                          className="px-2 py-1 rounded-md bg-[#4C2812] dark:bg-[#5C3016] hover:bg-[#321B0A] dark:hover:bg-[#6E3B1D] text-[#F7BA42] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          className="px-1.5 py-0.5 rounded-md bg-[#4C2812] dark:bg-[#5C3016] hover:bg-[#321B0A] dark:hover:bg-[#6E3B1D] text-[#F7BA42] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
                         >
-                          <FolderOpen className="w-3 h-3" />
+                          <FolderOpen className="w-2.5 h-2.5" />
                           {pick("Afficher", "Show")}
                         </button>
 
@@ -1401,38 +1742,38 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteDayKey(day.dateKey)}
-                            className="p-1 rounded-md border border-[#E6D7C3] dark:border-[#5C351B] hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[#8C5214] dark:text-[#DECAB1] hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer"
+                            className="p-0.5 rounded-md border border-[#E6D7C3] dark:border-[#5C351B] hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[#8C5214] dark:text-[#DECAB1] hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer"
                             title={pick(
                               `Supprimer la sauvegarde du ${day.dateKey}`,
                               `Delete backup for ${day.dateKey}`
                             )}
                           >
-                            <Trash2 className="w-3 h-3" />
+                            <Trash2 className="w-2.5 h-2.5" />
                           </button>
                         ) : (
                           <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
                               onClick={() => void handleDeleteSavedDay(day.dateKey)}
-                              className="p-1 rounded bg-rose-700 text-white cursor-pointer"
+                              className="p-0.5 rounded bg-rose-700 text-white cursor-pointer"
                               title={pick("Confirmer suppression", "Confirm delete")}
                             >
-                              <Check className="w-3 h-3" />
+                              <Check className="w-2.5 h-2.5" />
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteDayKey(null)}
-                              className="p-1 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] cursor-pointer"
+                              className="p-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] cursor-pointer"
                               title={pick("Annuler", "Cancel")}
                             >
-                              <X className="w-3 h-3" />
+                              <X className="w-2.5 h-2.5" />
                             </button>
                           </div>
                         )}
                       </div>
                     </div>
 
-                    <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] mt-1.5 tabular-nums">
+                    <div className="text-[10px] font-mono text-[#6E472B] dark:text-[#DECAB1] mt-1 tabular-nums truncate">
                       {day.totalPassengers} pax · {day.totalWeight.toLocaleString(locale)} kg
                     </div>
                   </div>
@@ -1833,13 +2174,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                 </div>
 
                 {/* 4. EMD */}
-                <div
-                  onClick={() => {
-                    setEmdAuditInitialFlightId(undefined);
-                    setEmdAuditModalFlights(filteredOverviewFlights);
-                  }}
-                  className="bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] hover:border-[#E89C1D] rounded-xl p-3 cursor-pointer transition-colors flex items-start justify-between gap-2"
-                >
+                <div className="bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] rounded-xl p-3 flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-[11px] font-semibold text-[#6E472B] dark:text-[#DECAB1]">
                       EMD
@@ -1911,10 +2246,10 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                       <span>{filteredOverviewTotals.transported.webCheckin}</span>
                       <span className="text-xs font-bold text-sky-600 dark:text-sky-400">
                         (
-                        {filteredOverviewTotals.transported.totalPassengers > 0
+                        {filteredOverviewTotals.transported.localPassengers > 0
                           ? (
                               (filteredOverviewTotals.transported.webCheckin /
-                                filteredOverviewTotals.transported.totalPassengers) *
+                                filteredOverviewTotals.transported.localPassengers) *
                               100
                             ).toFixed(1)
                           : "0"}
@@ -1967,7 +2302,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                           exportManifestOverviewReportToPDF(
                             overviewDateGroups,
                             filteredOverviewFlights,
-                            language
+                            language,
+                            fullPriorLegPaxKeysMap
                           )
                         }
                         className="px-2.5 py-1 rounded-lg bg-[#4C2812] dark:bg-[#5C3016] hover:bg-[#321B0A] dark:hover:bg-[#6E3B1D] text-[#F7BA42] border border-transparent dark:border-[#E89C1D]/45 text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer"
@@ -1985,7 +2321,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                           exportManifestOverviewReportToExcel(
                             overviewDateGroups,
                             filteredOverviewFlights,
-                            language
+                            language,
+                            fullPriorLegPaxKeysMap
                           )
                         }
                         className="px-2.5 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#1F1209] hover:bg-[#FAF7F2] dark:hover:bg-[#351F11] text-[#4C2812] dark:text-[#FAF7F2] text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer"
@@ -1996,24 +2333,6 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                       >
                         <FileSpreadsheet className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
                         <span>Excel</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEmdAuditInitialFlightId(undefined);
-                          setEmdAuditModalFlights(filteredOverviewFlights);
-                        }}
-                        className="px-2.5 py-1 rounded-lg border border-[#E89C1D]/60 bg-[#FDF4E3] dark:bg-[#2E1A0D] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
-                        title={pick(
-                          "Extraire les commandes WINCMD(\"PTRWEMD*...\") pour les vols affichés",
-                          "Extract WINCMD(\"PTRWEMD*...\") commands for displayed flights"
-                        )}
-                      >
-                        <CreditCard className="w-3 h-3 text-[#8C5214] dark:text-[#E89C1D]" />
-                        <span>Audit EMDs</span>
-                        <span className="font-mono tabular-nums opacity-85">
-                          ({filteredUniqueEmdsCount})
-                        </span>
                       </button>
                     </div>
                   )}
@@ -2057,8 +2376,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                       <span>
                         WB:{" "}
                         <strong>{filteredOverviewTotals.transported.webCheckin}</strong>
-                        {filteredOverviewTotals.transported.totalPassengers > 0
-                          ? ` (${((filteredOverviewTotals.transported.webCheckin / filteredOverviewTotals.transported.totalPassengers) * 100).toFixed(0)}%)`
+                        {filteredOverviewTotals.transported.localPassengers > 0
+                          ? ` (${((filteredOverviewTotals.transported.webCheckin / filteredOverviewTotals.transported.localPassengers) * 100).toFixed(0)}%)`
                           : ""}
                       </span>
                     </span>
@@ -2095,26 +2414,26 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
+                <table className="w-full text-left border-collapse text-[11px] table-auto">
                   <thead>
-                    <tr className="bg-[#4C2812] dark:bg-[#2E180A] text-[#F7BA42] border-b border-[#321B0A] dark:border-[#5C351B] text-[11px] uppercase tracking-wider font-semibold">
-                      <th className="py-3 pl-5 pr-3">{pick("Date", "Date")}</th>
-                      <th className="py-3 px-3">{pick("Vol / Origine", "Flight / Origin")}</th>
-                      <th className="py-3 px-3">{pick("Destinations", "Destinations")}</th>
-                      <th className="py-3 px-3">{pick("Heure / Avion", "Time / Aircraft")}</th>
-                      <th className="py-3 px-3">{pick("Config", "Config")}</th>
-                      <th className="py-3 px-3">
+                    <tr className="bg-[#4C2812] dark:bg-[#2E180A] text-[#F7BA42] border-b border-[#321B0A] dark:border-[#5C351B] text-[10px] uppercase tracking-wide font-semibold">
+                      <th className="py-2.5 pl-3 pr-2">{pick("Date", "Date")}</th>
+                      <th className="py-2.5 px-2">{pick("Vol / Origine", "Flight / Origin")}</th>
+                      <th className="py-2.5 px-2">{pick("Destinations", "Destinations")}</th>
+                      <th className="py-2.5 px-2">{pick("Heure / Avion", "Time / Aircraft")}</th>
+                      <th className="py-2.5 px-2">{pick("Config", "Config")}</th>
+                      <th className="py-2.5 px-2">
                         <span className="inline-flex items-center gap-1">
-                          <span>{pick("Passagers", "Passengers")}</span>
-                          <span className="text-sky-300 font-mono text-[10px]">
+                          <span>{pick("Pax", "Pax")}</span>
+                          <span className="text-sky-300 font-mono text-[9px]">
                             ({filteredOverviewTotals.transported.webCheckin} WB)
                           </span>
                         </span>
                       </th>
-                      <th className="py-3 px-3">{pick("Bagages", "Baggage")}</th>
-                      <th className="py-3 px-3">{pick("Audit", "Audit")}</th>
-                      <th className="py-3 px-3">EMD / FF</th>
-                      <th className="py-3 pr-5 pl-3 text-right">Actions</th>
+                      <th className="py-2.5 px-2">{pick("Bagages", "Bags")}</th>
+                      <th className="py-2.5 px-2">{pick("Audit", "Audit")}</th>
+                      <th className="py-2.5 px-2">EMD/FF</th>
+                      <th className="py-2.5 pr-3 pl-2 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E6D7C3]/70 dark:divide-[#4C2812]/70">
@@ -2344,25 +2663,24 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                               return (
                                 <tr
                                   key={f.id}
-                                  onClick={() => openFlightDetail(f.id)}
-                                  className={`cursor-pointer transition-colors ${zebraClass} ${accentClass}`}
+                                  className={`transition-colors ${zebraClass} ${accentClass}`}
                                 >
-                                  <td className="py-3.5 pl-5 pr-3 whitespace-nowrap">
-                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] font-mono text-[11px] font-bold">
+                                  <td className="py-2.5 pl-3 pr-2 whitespace-nowrap">
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] font-mono text-[10px] font-bold">
                                       {normalizeDcsFlightDate(f.date)}
                                     </span>
                                   </td>
-                                  <td className="py-3.5 px-3 font-mono font-bold text-[#321B0A] dark:text-[#FAF7F2] whitespace-nowrap">
-                                    {f.airline} {f.flightNumber} · {pick("Départ", "Dep.")}{" "}
+                                  <td className="py-2.5 px-2 font-mono font-bold text-[#321B0A] dark:text-[#FAF7F2] whitespace-nowrap">
+                                    {f.airline} {f.flightNumber} ·{" "}
                                     <span className="text-[#8C5214] dark:text-[#F7BA42]">{f.origin}</span>
                                   </td>
-                                  <td className="py-3.5 px-3 font-mono text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
+                                  <td className="py-2.5 px-2 font-mono text-[10px] text-[#6E472B] dark:text-[#DECAB1] max-w-[140px]">
                                     {destSummary}
                                   </td>
-                                  <td className="py-3.5 px-3 font-mono text-[#6E472B] dark:text-[#DECAB1] tabular-nums whitespace-nowrap">
-                                    <div className="flex items-start justify-between gap-2">
+                                  <td className="py-2.5 px-2 font-mono text-[#6E472B] dark:text-[#DECAB1] tabular-nums">
+                                    <div className="flex items-start justify-between gap-1.5">
                                       <div>
-                                        <div className="font-semibold text-[#321B0A] dark:text-[#FAF7F2]">
+                                        <div className="font-semibold text-[#321B0A] dark:text-[#FAF7F2] whitespace-nowrap">
                                           {f.departureTimeFormatted} · {acTypeDisplay}
                                           {regDisplay ? (
                                             <span className="text-[#8C5214] dark:text-[#F7BA42] font-bold">
@@ -2370,8 +2688,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                             </span>
                                           ) : null}
                                           {detail?.isManualOverride && (
-                                            <span className="ml-1 text-[10px] font-sans font-semibold text-indigo-600 dark:text-amber-400">
-                                              ({pick("Modifié", "Edited")})
+                                            <span className="ml-1 text-[9px] font-sans font-semibold text-indigo-600 dark:text-amber-400">
+                                              ({pick("Mod.", "Ed.")})
                                             </span>
                                           )}
                                         </div>
@@ -2379,14 +2697,14 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                           {capTotal !== null ? (
                                             <>
                                               {`${detail?.businessCapacity ?? 0}C/${detail?.economyCapacity ?? 0}Y (${capTotal})`}
-                                              {gateDisplay ? ` · ${pick("Porte", "Gate")} ${gateDisplay}` : ""}
+                                              {gateDisplay ? ` · P.${gateDisplay}` : ""}
                                             </>
                                           ) : (
                                             <>
                                               <span className="italic opacity-75">
-                                                {pick("Détails PTRG* non importés", "PTRG* details missing")}
+                                                {pick("PTRG* manq.", "PTRG* missing")}
                                               </span>
-                                              {gateDisplay ? ` · ${pick("Porte", "Gate")} ${gateDisplay}` : ""}
+                                              {gateDisplay ? ` · P.${gateDisplay}` : ""}
                                             </>
                                           )}
                                         </div>
@@ -2394,10 +2712,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
 
                                       <button
                                         type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setEditingEquipmentFlight(f);
-                                        }}
+                                        onClick={() => setEditingEquipmentFlight(f)}
                                         className="p-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] hover:border-[#E89C1D] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A] dark:hover:text-[#F7BA42] transition cursor-pointer shrink-0"
                                         title={pick(
                                           "Modifier l'équipement (type, immatriculation, capacité)",
@@ -2408,19 +2723,19 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                       </button>
                                     </div>
                                   </td>
-                                  <td className="py-3.5 px-3 font-mono text-[#4C2812] dark:text-[#FAF7F2] whitespace-nowrap">
+                                  <td className="py-2.5 px-2 font-mono font-semibold text-[#4C2812] dark:text-[#FAF7F2] whitespace-nowrap">
                                     {f.isPureEconomy
-                                      ? `${pick("Pure Éco", "Pure Eco")} · ${f.configRaw}`
+                                      ? `Y${f.economyTotals.passengersCount}`
                                       : f.configRaw || "—"}
                                   </td>
-                                  <td className="py-3.5 px-3 font-mono tabular-nums whitespace-nowrap">
-                                    <div className="flex items-baseline gap-1.5">
+                                  <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">
+                                    <div className="flex items-baseline gap-1">
                                       <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
                                         {traveledCount}
                                       </span>
                                       {capTotal !== null && lfPct !== null && (
-                                        <span className="text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
-                                          / {capTotal}{" "}
+                                        <span className="text-[10px] text-[#6E472B] dark:text-[#DECAB1]">
+                                          /{capTotal}{" "}
                                           <span
                                             className={`font-bold ${
                                               lfPct >= 85
@@ -2439,7 +2754,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                     </div>
                                     {/* Mini load factor progress bar */}
                                     <div
-                                      className="mt-1 w-24 h-1.5 rounded-full bg-[#E6D7C3]/80 dark:bg-[#3A2212] overflow-hidden"
+                                      className="mt-1 w-20 h-1.5 rounded-full bg-[#E6D7C3]/80 dark:bg-[#3A2212] overflow-hidden"
                                       title={
                                         lfPct !== null
                                           ? `${pick("Remplissage", "Load factor")}: ${lfPct}% (${traveledCount}/${capTotal})`
@@ -2454,7 +2769,11 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                       />
                                     </div>
                                     {(() => {
-                                      const wbCount = getFlightWebCheckinCount(f);
+                                      const wbStats = getFlightLocalWebCheckinStats(
+                                        f,
+                                        fullPriorLegPaxKeysMap.get(f.id)
+                                      );
+                                      const wbCount = wbStats.webCheckinCount;
                                       const unseated = f.passengers.length - f.grandTotals.passengersCount;
                                       const noShow = f.passengers.filter(isPassengerNoShow).length;
                                       return (
@@ -2464,8 +2783,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                               <WebCheckinBadge />
                                               <span>
                                                 {wbCount} WB
-                                                {traveledCount > 0
-                                                  ? ` (${((wbCount / traveledCount) * 100).toFixed(0)}%)`
+                                                {wbStats.localSeatedCount > 0
+                                                  ? ` (${wbStats.webCheckinRatePct.toFixed(0)}%)`
                                                   : ""}
                                               </span>
                                             </div>
@@ -2484,16 +2803,16 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                       );
                                     })()}
                                   </td>
-                                  <td className="py-3.5 px-3 font-mono tabular-nums text-[#321B0A] dark:text-[#FAF7F2] whitespace-nowrap">
+                                  <td className="py-2.5 px-2 font-mono tabular-nums text-[#321B0A] dark:text-[#FAF7F2] whitespace-nowrap">
                                     <span className="font-bold">
                                       {f.grandTotals.bagsCount}/
-                                      {f.grandTotals.totalWeight.toLocaleString(locale)} kg
+                                      {f.grandTotals.totalWeight.toLocaleString(locale)}kg
                                     </span>
                                   </td>
-                                  <td className="py-3.5 px-3 whitespace-nowrap">
+                                  <td className="py-2.5 px-2">
                                     <div className="flex flex-col gap-0.5">
                                       {(f.baggageMissingWeightCount || 0) > 0 && (
-                                        <span className="text-amber-700 dark:text-amber-400 font-bold text-[11px]">
+                                        <span className="text-amber-700 dark:text-amber-400 font-bold text-[10px]">
                                           {f.baggageMissingWeightCount} {pick("poids manq.", "missing wt")}
                                         </span>
                                       )}
@@ -2501,12 +2820,12 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                         <span className="text-rose-700 dark:text-rose-400 font-bold">
                                           {f.baggageUncoveredDeviationsCount} {pick("sans EMD", "no EMD")}
                                           {f.baggageCoveredDeviationsCount > 0
-                                            ? ` · ${f.baggageCoveredDeviationsCount} ${pick("couverts", "covered")}`
+                                            ? ` · ${f.baggageCoveredDeviationsCount} ${pick("couv.", "cov.")}`
                                             : ""}
                                         </span>
                                       ) : f.baggageCoveredDeviationsCount > 0 ? (
                                         <span className="text-[#8C5214] dark:text-[#F7BA42] font-semibold">
-                                          {f.baggageCoveredDeviationsCount} {pick("couverts EMD", "EMD covered")}
+                                          {f.baggageCoveredDeviationsCount} {pick("couv. EMD", "EMD cov.")}
                                         </span>
                                       ) : (f.baggageMissingWeightCount || 0) === 0 ? (
                                         <span className="text-emerald-700 dark:text-emerald-400 font-medium">
@@ -2515,39 +2834,38 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                                       ) : null}
                                     </div>
                                   </td>
-                                  <td className="py-3.5 px-3 font-mono font-semibold text-[#6E472B] dark:text-[#DECAB1] tabular-nums whitespace-nowrap">
+                                  <td className="py-2.5 px-2 font-mono font-semibold text-[#6E472B] dark:text-[#DECAB1] tabular-nums whitespace-nowrap">
                                     {f.emdCount}/{f.ffCount + f.fqtvCount}
                                   </td>
-                                  <td className="py-3.5 pr-5 pl-3 text-right whitespace-nowrap">
-                                    <div className="inline-flex items-center gap-3">
+                                  <td className="py-2.5 pr-3 pl-2 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-2">
                                       <button
                                         type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
+                                        onClick={() => {
                                           downloadTextFile(
-                                            `ENHANCED_MANIFEST_${f.airline}${f.flightNumber}_${f.origin}_${f.date}.txt`,
+                                            formatEnhancedManifestFilename(f),
                                             generateEnhancedManifestText(f, {
                                               excludeUnboarded: true,
+                                              registration: regDisplay,
+                                              flightStatusDetails,
+                                              bagDetailsMap,
                                             })
                                           );
                                         }}
-                                        className="text-xs font-semibold text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A] dark:hover:text-[#F7BA42] inline-flex items-center gap-1 cursor-pointer"
-                                        title={pick("Télécharger Enhanced Manifest (.txt)", "Download Enhanced Manifest (.txt)")}
+                                        className="text-[11px] font-semibold text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A] dark:hover:text-[#F7BA42] inline-flex items-center gap-1 cursor-pointer"
+                                        title={pick("Télécharger Enhanced Manifest", "Download Enhanced Manifest")}
                                       >
-                                        <Download className="w-3.5 h-3.5" />
-                                        .TXT
+                                        <Download className="w-3 h-3" />
+                                        Manif.
                                       </button>
 
                                       <button
                                         type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          openFlightDetail(f.id);
-                                        }}
-                                        className="text-xs font-semibold text-[#4C2812] dark:text-[#F7BA42] hover:text-[#E89C1D] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                        onClick={() => openFlightDetail(f.id)}
+                                        className="text-[11px] font-semibold text-[#4C2812] dark:text-[#F7BA42] hover:text-[#E89C1D] inline-flex items-center gap-1 cursor-pointer transition-colors"
                                       >
                                         {pick("Explorer", "Explore")}
-                                        <ArrowRight className="w-3.5 h-3.5" />
+                                        <ArrowRight className="w-3 h-3" />
                                       </button>
                                     </div>
                                   </td>
@@ -2573,10 +2891,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
           onSelectFlight={setSelectedFlightId}
           flightStatusDetails={flightStatusDetails}
           emdDetailsMap={emdDetailsMap}
-          onOpenEmdAudit={(flight) => {
-            setEmdAuditInitialFlightId(flight.id);
-            setEmdAuditModalFlights(parsedResult.flights);
-          }}
+          onOpenEmdAudit={onOpenEmdAudit ? () => onOpenEmdAudit() : undefined}
           onEditEquipment={(flight) => setEditingEquipmentFlight(flight)}
           onOpenEnhancedManifest={(flight) =>
             setModalConfig({ isOpen: true, scope: "SINGLE", flight })
@@ -2609,8 +2924,6 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         <ManifestAuditView
           parsedResult={parsedResult}
           emdDetailsMap={emdDetailsMap}
-          onImportEmdDetails={handleImportEmdDetails}
-          onClearEmdDetails={handleClearEmdDetails}
         />
       )}
 
@@ -2632,6 +2945,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         flights={parsedResult.flights}
         selectedFlight={modalConfig.flight || activeFlight}
         initialScope={modalConfig.scope}
+        flightStatusDetails={flightStatusDetails}
+        bagDetailsMap={bagDetailsMap}
       />
 
       {/* Flight Equipment Edit Modal */}
@@ -2666,25 +2981,6 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         allStatusDetails={flightStatusDetails}
         onSave={handleSaveFlightEquipment}
         onRemoveManual={handleRemoveFlightEquipment}
-      />
-
-      {/* Audit EMDs WINCMD Extraction Modal */}
-      <EmdAuditWincmdModal
-        isOpen={Boolean(emdAuditModalFlights)}
-        onClose={() => {
-          setEmdAuditModalFlights(null);
-          setEmdAuditInitialFlightId(undefined);
-        }}
-        flights={emdAuditModalFlights || parsedResult.flights}
-        initialFlightId={emdAuditInitialFlightId}
-        dateLabel={
-          overviewDateFilter !== "ALL"
-            ? overviewDateFilter
-            : parsedResult.manifestDate
-        }
-        emdDetailsMap={emdDetailsMap}
-        onImportEmdDetails={handleImportEmdDetails}
-        onClearEmdDetails={handleClearEmdDetails}
       />
     </div>
   );

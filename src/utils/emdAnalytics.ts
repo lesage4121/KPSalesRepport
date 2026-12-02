@@ -7,6 +7,7 @@ import { EmdDocumentDetail, ManifestFlight } from "../types";
 import {
   CurrencyTotalEntry,
   accumulateCurrencyTotals,
+  buildTicketUsageIndex,
   classifyEmdBaggagePieces,
   computeEmdTotalInCurrency,
   computeEmdTotalXof,
@@ -17,11 +18,14 @@ import {
   extractUniqueEmdsFromFlights,
   formatIssuingPointLabel,
   getEmdIssuanceInfo,
+  isEmdUsed,
   loadDisplayCurrency,
   loadXofRates,
   normalizeEmdNumber,
+  resolveEmdUsageInfo,
 } from "./emdAudit";
 import { getDcsFlightDateSortOrder, normalizeDcsFlightDate } from "./manifestParser";
+import { resolveAgentDisplayName } from "./agentDirectory";
 
 export type EmdAnalyticsScopeMode =
   | "ALL_IMPORTED"
@@ -38,6 +42,13 @@ export interface EmdAnalyticsFilterState {
   currency: string;
   fop: string;
   search: string;
+}
+
+export interface EmdAnalyticsScopeContext {
+  restrictToFlightsScope?: boolean;
+  dateFilter?: string | null;
+  hasFlightOrAircraftFilter?: boolean;
+  originFilter?: string;
 }
 
 export interface EmdStationStatRow {
@@ -60,6 +71,7 @@ export interface EmdAgentStatRow {
   station: string;
   pointCode: string;
   agent: string;
+  agentName?: string;
   stationNumber: string;
   emdCount: number;
   pieces32kg: number;
@@ -152,6 +164,9 @@ export interface EmdAnalyticsResult {
   };
   kpis: {
     totalEmds: number;
+    usedEmdsCount: number;
+    unusedEmdsCount: number;
+    unusedTotalTarget: number;
     excessBaggageEmds: number;
     inFlightServiceEmds: number;
     pieces32kg: number;
@@ -199,10 +214,10 @@ function resolveEmdDateMeta(
     if (dateKey) return { dateKey, sortOrder };
   }
   const rawIssue = (detail.dateOfIssue || "").trim().toUpperCase();
-  const m = rawIssue.match(/^(\d{2}[A-Z]{3})(\d{2})?$/);
+  const m = rawIssue.match(/^(\d{2}[A-Z]{3})(\d{2,4})?$/);
   if (m) {
     const dateKey = normalizeDcsFlightDate(m[1]);
-    const year = m[2] ? `20${m[2]}` : undefined;
+    const year = m[2] ? (m[2].length === 2 ? `20${m[2]}` : m[2]) : undefined;
     return {
       dateKey,
       sortOrder: getDcsFlightDateSortOrder(m[1], year),
@@ -222,10 +237,11 @@ export function computeEmdAnalytics(
   emdDetailsMap: Record<string, EmdDocumentDetail>,
   filters: EmdAnalyticsFilterState,
   xofRates: Record<string, number> = loadXofRates(),
-  targetCurrency: string = loadDisplayCurrency()
+  targetCurrency: string = loadDisplayCurrency(),
+  scopeContext?: EmdAnalyticsScopeContext
 ): EmdAnalyticsResult {
   const target = (targetCurrency || "XOF").trim().toUpperCase();
-  const allImported = (
+  const rawImported = (
     Object.values(emdDetailsMap) as EmdDocumentDetail[]
   ).sort((a, b) => a.emdNumber.localeCompare(b.emdNumber));
 
@@ -233,9 +249,46 @@ export function computeEmdAnalytics(
   const manifestByNum = new Map(
     manifestEmds.map((m) => [normalizeEmdNumber(m.emdNumber), m])
   );
-  const flightYearMap = new Map(
-    flights.map((f) => [f.id, f.extractedYear])
+  const ticketUsageIndex = buildTicketUsageIndex(flights);
+  const usageByEmd = new Map(
+    rawImported.map((d) => [
+      normalizeEmdNumber(d.emdNumber),
+      resolveEmdUsageInfo(d, ticketUsageIndex),
+    ])
   );
+
+  const scopedDateKeys = new Set<string>();
+  for (const f of flights) {
+    const dk = normalizeDcsFlightDate(f.date);
+    if (dk) scopedDateKeys.add(dk);
+  }
+  if (
+    scopeContext?.dateFilter &&
+    scopeContext.dateFilter !== "ALL" &&
+    flights.length > 0
+  ) {
+    scopedDateKeys.add(normalizeDcsFlightDate(scopeContext.dateFilter));
+  }
+
+  const allImported = scopeContext?.restrictToFlightsScope
+    ? rawImported.filter((d) => {
+        if (flights.length === 0) return false;
+        const key = normalizeEmdNumber(d.emdNumber);
+        const usage = usageByEmd.get(key);
+        if (manifestByNum.has(key) || usage?.matchedFlight) return true;
+        if (scopeContext.hasFlightOrAircraftFilter) return false;
+        const iss = getEmdIssuanceInfo(d);
+        if (
+          scopeContext.originFilter &&
+          scopeContext.originFilter !== "ALL" &&
+          iss.issuingStation !== scopeContext.originFilter
+        ) {
+          return false;
+        }
+        const usageDate = usage?.usageDateKey || resolveEmdDateMeta(d).dateKey;
+        return usageDate !== "N/D" && scopedDateKeys.has(usageDate);
+      })
+    : rawImported;
 
   const stationsSet = new Set<string>();
   const pointCodesSet = new Set<string>();
@@ -302,7 +355,19 @@ export function computeEmdAnalytics(
     ) {
       return false;
     }
-    if (!matchesSubstringFilter(iss.issuingAgent, filters.agent)) {
+    const resolvedAgentName = iss.issuingAgent
+      ? resolveAgentDisplayName({
+          compositeCode: iss.issuingAgent,
+          station: iss.issuingStation,
+          signIn: iss.issuingAgentSignIn,
+        })
+      : "";
+    if (
+      !matchesSubstringFilter(
+        `${iss.issuingAgent || ""} ${resolvedAgentName}`.trim(),
+        filters.agent
+      )
+    ) {
       return false;
     }
     if (
@@ -338,6 +403,7 @@ export function computeEmdAnalytics(
         iss.issuingStation || "",
         iss.issuingPointCode || "",
         iss.issuingAgent || "",
+        resolvedAgentName,
         iss.issuingStationNumber || "",
         d.fopSummary,
         d.endorsementsRestrictions || "",
@@ -432,9 +498,12 @@ export function computeEmdAnalytics(
   let targetUpgrade = 0;
   let targetOther = 0;
 
-  for (const d of filteredDetails) {
+  const usedDetails = filteredDetails.filter((d) => isEmdUsed(d));
+  const unusedDetails = filteredDetails.filter((d) => !isEmdUsed(d));
+
+  for (const d of usedDetails) {
     const key = normalizeEmdNumber(d.emdNumber);
-    const mRef = manifestByNum.get(key);
+    const usage = usageByEmd.get(key);
     const iss = getEmdIssuanceInfo(d);
     const cls = classifyEmdBaggagePieces(d);
     const emdXof = convertEmdDetailToXof(d, xofRates, "totalValue") || 0;
@@ -491,7 +560,11 @@ export function computeEmdAnalytics(
       targetOther += emdTarget;
     }
 
-    const dateMeta = resolveEmdDateMeta(d, mRef?.flights[0], flightYearMap);
+    // Usage date is governed by the associated ticket/flight usage date (falls back to issue date if unlinked)
+    const dateMeta =
+      usage && usage.usageDateKey !== "N/D"
+        ? { dateKey: usage.usageDateKey, sortOrder: usage.usageDateSortOrder }
+        : resolveEmdDateMeta(d);
     const dayEntry = dailyAcc.get(dateMeta.dateKey) || {
       dateKey: dateMeta.dateKey,
       sortOrder: dateMeta.sortOrder,
@@ -630,6 +703,13 @@ export function computeEmdAnalytics(
         pointCode: v.pointCode,
         agent: v.agent,
         stationNumber: v.stationNumber,
+        agentName:
+          v.agent && v.agent !== "N/D"
+            ? resolveAgentDisplayName({
+                compositeCode: v.agent,
+                station: v.station !== "N/D" ? v.station : undefined,
+              })
+            : "N/D",
         emdCount: v.details.length,
         pieces32kg: v.pieces32kg,
         pieces23kg: v.pieces23kg,
@@ -653,14 +733,14 @@ export function computeEmdAnalytics(
         a.station.localeCompare(b.station)
     );
 
-  const totalFiltered = filteredDetails.length;
+  const totalUsedCount = usedDetails.length;
   const fopBreakdown: EmdFopBreakdownRow[] = Array.from(fopAcc.entries())
     .map(([methodCode, list]) => ({
       methodCode,
       emdCount: list.length,
       sharePct:
-        totalFiltered > 0
-          ? Number(((list.length / totalFiltered) * 100).toFixed(1))
+        totalUsedCount > 0
+          ? Number(((list.length / totalUsedCount) * 100).toFixed(1))
           : 0,
       totalsByCurrency: accumulateCurrencyTotals(list, "totalValue"),
       totalXof: computeEmdTotalXof(list, xofRates, "totalValue").totalXof,
@@ -678,8 +758,8 @@ export function computeEmdAnalytics(
       pointCode,
       emdCount: v.details.length,
       sharePct:
-        totalFiltered > 0
-          ? Number(((v.details.length / totalFiltered) * 100).toFixed(1))
+        totalUsedCount > 0
+          ? Number(((v.details.length / totalUsedCount) * 100).toFixed(1))
           : 0,
       pieces32kg: v.pieces32kg,
       pieces23kg: v.pieces23kg,
@@ -766,7 +846,7 @@ export function computeEmdAnalytics(
     );
     if (rawSummary.totalFlightEmdsCount === 0) continue;
 
-    const activeStationEmds = rawSummary.stationIssuedEmds.filter((d) =>
+    const activeStationEmds = rawSummary.stationUsedIssuedEmds.filter((d) =>
       filteredSet.has(normalizeEmdNumber(d.emdNumber))
     );
     const activeTransitExcluded = rawSummary.transitOrForeignEmds.filter((d) =>
@@ -834,23 +914,29 @@ export function computeEmdAnalytics(
   );
 
   const knownPayments = cardPaymentsCount + cashPaymentsCount;
-  const { totalXof } = computeEmdTotalXof(filteredDetails, xofRates, "totalValue");
+  const { totalXof } = computeEmdTotalXof(usedDetails, xofRates, "totalValue");
   const { totalXof: baseTotalXof } = computeEmdTotalXof(
-    filteredDetails,
+    usedDetails,
     xofRates,
     "baseValue"
   );
   const { total: totalTarget } = computeEmdTotalInCurrency(
-    filteredDetails,
+    usedDetails,
     target,
     xofRates,
     "totalValue"
   );
   const { total: baseTotalTarget } = computeEmdTotalInCurrency(
-    filteredDetails,
+    usedDetails,
     target,
     xofRates,
     "baseValue"
+  );
+  const { total: unusedTotalTarget } = computeEmdTotalInCurrency(
+    unusedDetails,
+    target,
+    xofRates,
+    "totalValue"
   );
 
   return {
@@ -870,6 +956,9 @@ export function computeEmdAnalytics(
     },
     kpis: {
       totalEmds: filteredDetails.length,
+      usedEmdsCount: usedDetails.length,
+      unusedEmdsCount: unusedDetails.length,
+      unusedTotalTarget,
       excessBaggageEmds,
       inFlightServiceEmds,
       pieces32kg,
@@ -877,8 +966,8 @@ export function computeEmdAnalytics(
       specialBagPieces,
       totalExcessPieces: pieces32kg + pieces23kg + specialBagPieces,
       upgradesCount,
-      totalsByCurrency: accumulateCurrencyTotals(filteredDetails, "totalValue"),
-      baseTotalsByCurrency: accumulateCurrencyTotals(filteredDetails, "baseValue"),
+      totalsByCurrency: accumulateCurrencyTotals(usedDetails, "totalValue"),
+      baseTotalsByCurrency: accumulateCurrencyTotals(usedDetails, "baseValue"),
       totalXof,
       baseTotalXof,
       totalTarget,

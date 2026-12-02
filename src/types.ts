@@ -217,6 +217,19 @@ export interface ManifestBagItem {
   marker?: string; // e.g. 'P' (Priority/Heavy) or 'V'
   destination: string; // e.g. 'BGF', 'FIH'
   carrier: string; // e.g. 'KP'
+  // Optional fields populated when reconciled with Sabre *PNR*BT records
+  statuses?: string[];
+  isCancelled?: boolean; // BAG STATUS CXLD (supprimé)
+  isVolSep?: boolean; // BAG STATUS VOLSEP (vol séparé)
+  isPriority?: boolean; // BAG STATUS PRIORITY
+  checkinStation?: string; // e.g. 'JNB'
+  checkinAgent?: string; // e.g. 'JNB61P'
+  checkinTime?: string; // e.g. '01:51'
+  checkinDate?: string; // e.g. '25NOV26'
+  checkinTimestamp?: number; // numeric sortable key YYYYMMDDHHMM
+  fromPnrBt?: boolean;
+  isExcessMarked?: boolean;
+  excessReason?: string;
 }
 
 export interface ManifestAncillaryItem {
@@ -312,8 +325,16 @@ export interface ManifestPassenger {
   // Connections
   inboundFlight?: ManifestConnectionFlight;
   outboundFlight?: ManifestConnectionFlight;
-  // Ticket
+  // PNR & Ticket
+  pnr?: string; // 6-char GDS/DCS PNR record locator (e.g. DQRDGP)
   ticket?: ManifestTicketInfo;
+  // Class vs Ticket discrepancy & CM sector UG/DG flags
+  classDiscrepancy?: "UP" | "DG" | "ETO";
+  cmSectorFlags?: ("UG" | "DG")[];
+  cmSectorDestinations?: string[];
+  upgradeCompliance?: "NONE" | "COUVERT_EMD" | "NON_CONFORME";
+  upgradeEmdNumbers?: string[];
+  upgradeNonComplianceReason?: string;
   // Other remarks (OTHS, CM)
   othsRemarks: string[];
   cmRemarks: string[];
@@ -368,6 +389,8 @@ export interface ManifestFlight {
   codeshareCount: number;
   etoCount: number;
   webCheckinCount?: number;
+  upgradeUncoveredCount?: number;
+  upgradeCoveredEmdCount?: number;
 }
 
 export interface TransportedPassengerReport {
@@ -382,6 +405,9 @@ export interface TransportedPassengerReport {
   infant: number;
   unknownGender: number;
   webCheckin: number;
+  localPassengers: number;
+  localEconomy: number;
+  localBusiness: number;
 }
 
 export interface ManifestParseResult {
@@ -452,4 +478,238 @@ export interface EmdDocumentDetail {
   issuingStationNumber?: string;
   issuedInConnectionWith?: string;
   updatedAt?: string;
+  wincmd?: string;
 }
+
+export interface PnrBagRoutingLeg {
+  airline: string;
+  flightNumber: string;
+  boardPoint?: string;
+  offPoint: string;
+}
+
+export interface PnrCheckedBagDetail {
+  destination: string;
+  airline: string;
+  tag: string;
+  weight: number | null;
+  issuedByRaw: string; // e.g. JNB61P
+  checkinStation: string; // e.g. JNB
+  checkinAgent: string; // e.g. 61P
+  checkinTimeRaw: string; // e.g. 0151
+  checkinTime: string; // e.g. 01:51
+  checkinDate: string; // e.g. 25NOV26
+  checkinTimestamp: number; // sortable numeric YYYYMMDDHHMM
+  statuses: string[]; // e.g. ["PRIORITY", "CXLD"] or ["VOLSEP"]
+  isCancelled: boolean; // BAG STATUS CXLD
+  isVolSep: boolean; // BAG STATUS VOLSEP
+  isPriority: boolean; // BAG STATUS PRIORITY
+  routingSummary?: string;
+}
+
+export interface PnrBagRoutingSection {
+  routings: string[];
+  routingLegs: PnrBagRoutingLeg[];
+  passengerName: string;
+  bags: PnrCheckedBagDetail[];
+  checkedInPiecesDeclared?: number;
+  totalWeightDeclared?: number | null;
+  cabinBag?: string;
+}
+
+export interface PnrBagCheckinRecord {
+  pnr: string;
+  passengerNames: string[];
+  sections: PnrBagRoutingSection[];
+  allBags: PnrCheckedBagDetail[];
+  wincmd: string;
+  updatedAt?: string;
+}
+
+export interface TicketVcrMonetaryValue {
+  currency: string;
+  amount: number;
+  rawAmount: string;
+  isAddCollect?: boolean;
+}
+
+export interface TicketVcrCoupon {
+  couponNumber: string; // e.g. '1', '2', '3', '4'
+  stopoverCode?: string; // 'X' (transit/connection), 'O' (stopover), ''
+  airline: string; // e.g. KP
+  flightNumber: string; // e.g. '11', '0054'
+  bookingClass: string; // e.g. J, D, Y
+  date: string; // e.g. 15NOV26
+  boardPoint: string; // e.g. ABJ
+  offPoint: string; // e.g. LFW
+  route: string; // e.g. ABJLFW
+  time: string; // e.g. 1015A or 1415
+  pnrStatus: string; // e.g. OK
+  baggageAllowance: string; // e.g. 2PC
+  status: string; // USED, OK, OPEN, EXCH, RFND, VOID, CKIN, CTRL
+  fareBasis?: string; // e.g. JRT, DPX2M
+  ffNumber?: string; // e.g. KP 863864315 GLD
+  nvb?: string; // e.g. 25NOV26
+  nva?: string; // e.g. 15JAN27
+  flownFlightInfo?: string; // e.g. KP 0011 C 15NOV ABJLFW
+  originatedDate?: string; // e.g. 15NOV
+  marketedBy?: string;
+  operatedBy?: string;
+}
+
+export type TicketVcrTaxCategory = "COMPANY_YQ" | "CARRIER_YR" | "PAYABLE_TAX";
+
+export interface TicketVcrTaxItem {
+  code: string; // e.g. YQ, YQF, YR, YRF, CI, FQ, OJ, RQ, J8, VO, Y4, YH, DF, HP, KQ, VH, ZE
+  currency: string;
+  amount: number;
+  rawAmount: string;
+  isPaidPreviously: boolean; // true when prefixed by 'PD' (reissue/exchange already collected)
+  category: TicketVcrTaxCategory;
+}
+
+export interface TicketVcrFopEntry {
+  kind: "FOP" | "A/C" | "ORIGINAL" | "EXCHANGE";
+  method: string; // e.g. CASH, EFCASH, VI, CC
+  currency?: string;
+  amount?: number;
+  raw: string;
+}
+
+export interface FareCalcSector {
+  origin: string;
+  destination: string;
+  airline: string;
+  isTransitPoint: boolean;
+  distanceMiles?: number;
+  weightRatio: number;
+  proratedBaseNuc: number;
+  proratedSurchargeNuc: number;
+  proratedTotalNuc: number;
+}
+
+export interface FareCalcComponent {
+  index: number;
+  origin: string;
+  destination: string;
+  routingDisplay: string;
+  fareBasis?: string;
+  baseNuc: number;
+  allocatedSurchargeNuc: number;
+  effectiveNuc: number;
+  sharePct: number;
+  sectors: FareCalcSector[];
+}
+
+export interface FareCalcSurcharge {
+  code: string; // Q, S, D, P
+  cities: string; // e.g. ABJABJ, LFWLFW, ABJ
+  fromCity?: string;
+  toCity?: string;
+  nucAmount: number;
+}
+
+export interface FareCalcBreakdown {
+  raw: string;
+  normalized: string;
+  currency: string; // Usually NUC
+  declaredTotalNuc: number;
+  computedSumNuc: number;
+  roe: number;
+  localEquivalentFromNuc: number;
+  components: FareCalcComponent[];
+  surcharges: FareCalcSurcharge[];
+  isValid: boolean;
+}
+
+export interface TicketVcrDetail {
+  ticketNumber: string; // 13 digits e.g. 0325884397226
+  dateOfIssue?: string; // e.g. 07NOV26
+  issuingCity?: string; // e.g. ABJ, ABJCT, NDJCT, FIH
+  issuingStation?: string; // 3-letter airport station e.g. ABJ, NDJ, FIH
+  issuingChannel?: string; // CT, AP, 1G, etc.
+  iataNumber?: string; // e.g. 39201816
+  issuingAgent?: string; // e.g. ABJZ8R, ABJ04A
+  pnr?: string; // e.g. CTBIGR (empty if PURGED)
+  pnrRaw?: string; // e.g. PURGED/25NOV26 or CTBIGR/24NOV26
+  countryCode?: string; // e.g. CI, CD, TD
+  oac?: string;
+  crs?: string;
+  passengerName: string;
+  nameRef?: string; // DOB e.g. 31MAY61
+  totalCouponsCount: number;
+  coupons: TicketVcrCoupon[];
+  fareCalc?: string;
+  fareCalcBreakdown?: FareCalcBreakdown;
+  roe?: number;
+  fcmi?: string;
+  fcpi?: string;
+  ticketedPsgrType?: string;
+  pricedPsgrType?: string;
+  baseFare?: TicketVcrMonetaryValue;
+  equivPaid?: TicketVcrMonetaryValue;
+  tfcTotal?: TicketVcrMonetaryValue;
+  xtTotal?: TicketVcrMonetaryValue;
+  ticketTotal?: TicketVcrMonetaryValue;
+  feeTotal?: TicketVcrMonetaryValue;
+  grandTotal?: TicketVcrMonetaryValue;
+  taxes: TicketVcrTaxItem[];
+  fopEntries: TicketVcrFopEntry[];
+  fopSummary: string;
+  isExchange: boolean;
+  origTicketNumber?: string;
+  origIssueDatePlace?: string;
+  origIataNumber?: string;
+  addCollectAmount?: number;
+  changeFeeInfo?: string;
+  endorsementsRestrictions?: string;
+  tourCode?: string;
+  wincmd: string;
+  updatedAt?: string;
+}
+
+export type AgentStatusCode = "A" | "I";
+
+export interface AgentEprRecord {
+  id: string; // unique deduplicated key: `${station}|${agentIdFull}|${signIn}`
+  station: string; // 3-letter station header e.g. HDQ, LFW, ABJ
+  extractedDate: string; // e.g. 12OCT26
+  extractedTime: string; // e.g. 0958A
+  extractedTz: string; // e.g. CST
+  agentIdFull: string; // e.g. 7777KP, 25655AOL
+  agentIdNumeric: string; // e.g. 7777, 25655
+  agencyCode: string; // e.g. KP, AOL, AWK, AFR
+  isExternalAgency: boolean; // true when agencyCode !== "KP"
+  initialMarker: string; // e.g. K, DX, CI
+  name: string; // e.g. KPMOBILE
+  status: AgentStatusCode; // "A" = Active, "I" = Inactive
+  signIn: string; // A/S column e.g. MOB, C06, 61P
+  compositeSignIn: string; // `${station}${signIn}` e.g. HDQMOB
+  gr: string; // e.g. "0"
+  ofc: string; // e.g. "0000"
+  areaFlag: string; // "H" | "L" | ""
+  scr: string; // e.g. "000", "015", "027"
+  dutyCodes: string; // raw duty codes string e.g. "012456789#@-"
+  dutyCodeTokens: string[]; // individual characters/symbols in dutyCodes
+}
+
+export interface AgentEprStationSummary {
+  station: string;
+  extractedDate: string;
+  extractedTime: string;
+  extractedTz: string;
+  declaredTotalCount: number;
+  parsedCount: number;
+}
+
+export interface AgentEprParseResult {
+  agents: AgentEprRecord[];
+  stations: AgentEprStationSummary[];
+  totalCount: number;
+  duplicatesRemoved: number;
+  extractedDateSummary: string;
+  sourceFileName?: string;
+  importedAt: string;
+}
+
+

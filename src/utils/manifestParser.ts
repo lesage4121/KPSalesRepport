@@ -5,6 +5,7 @@
 
 import * as XLSX from "xlsx";
 import {
+  FlightStatusDetail,
   ManifestAncillaryItem,
   ManifestBagItem,
   ManifestBaggageCompliance,
@@ -15,8 +16,10 @@ import {
   ManifestParseResult,
   ManifestPassenger,
   ManifestTicketInfo,
+  PnrBagCheckinRecord,
   TransportedPassengerReport,
 } from "../types";
+import { compareChronologicalPointsUtc } from "./airportTimezones";
 
 export const BUSINESS_BOOKING_CLASSES = new Set(["C", "J", "D", "Z", "I", "R"]);
 
@@ -369,10 +372,293 @@ export function isPassengerNoTicket(pax: ManifestPassenger): boolean {
   return !pax.ticket || !tkt;
 }
 
+/**
+ * Compares reservation booking class vs ticket coupon class:
+ * - UP (Upgrade): Resa is Business (C/J/D/Z/I/R) and Ticket is Economy
+ * - DG (Downgrade): Resa is Economy and Ticket is Business (C/J/D/Z/I/R)
+ * - ETO: Both classes are in the same cabin, but booking class letters differ
+ */
+export function evaluateClassDiscrepancy(
+  bookingClass?: string,
+  ticketBookingClass?: string
+): "UP" | "DG" | "ETO" | undefined {
+  const resCls = (bookingClass || "").trim().toUpperCase();
+  const tktCls = (ticketBookingClass || "").trim().toUpperCase();
+  if (!/^[A-Z]$/.test(resCls) || !/^[A-Z]$/.test(tktCls)) return undefined;
+  if (resCls === tktCls) return undefined;
+  const resCab = getCabinClass(resCls);
+  const tktCab = getCabinClass(tktCls);
+  if (resCab === "C" && tktCab === "Y") return "UP";
+  if (resCab === "Y" && tktCab === "C") return "DG";
+  return "ETO";
+}
+
+export function extractCmSectorAdjustments(cmRemarks?: string[]): {
+  flags: ("UG" | "DG")[];
+  mentionedStations: string[];
+} {
+  const flagsSet = new Set<"UG" | "DG">();
+  const stationsSet = new Set<string>();
+  if (!Array.isArray(cmRemarks) || cmRemarks.length === 0) {
+    return { flags: [], mentionedStations: [] };
+  }
+  const NON_STATION_WORDS = new Set([
+    "SUP",
+    "FOR",
+    "MAX",
+    "PAX",
+    "BAG",
+    "EXC",
+    "NUM",
+    "BCB",
+    "ETA",
+    "ETD",
+    "SKD",
+    "AND",
+    "THE",
+    "YES",
+    "NOT",
+    "VIP",
+    "CIP",
+    "SSR",
+    "EMD",
+    "TKT",
+    "PNR",
+    "INF",
+    "CHD",
+    "ADT",
+    "WCH",
+    "PWD",
+    "PET",
+    "BIS",
+    "MIN",
+    "DAY",
+    "PKG",
+    "DOC",
+    "REQ",
+    "OKS",
+    "NIL",
+    "NON",
+    "OUI",
+    "SUR",
+    "PAR",
+    "DES",
+    "LES",
+    "AUX",
+    "AVEC",
+    "SANS",
+  ]);
+  for (const rawRemark of cmRemarks) {
+    const clean = (rawRemark || "").replace(/^\s*\d+\s+/, "").trim().toUpperCase();
+    if (!clean) continue;
+    const hasUg = /\b(?:UG|UPG|UPGRADE)\b/.test(clean);
+    const hasDg = /\b(?:DG|DOWNGRADE)\b/.test(clean);
+    if (hasUg) flagsSet.add("UG");
+    if (hasDg) flagsSet.add("DG");
+    if (hasUg || hasDg) {
+      const sixRouteMatches = clean.match(/\b([A-Z]{3})([A-Z]{3})\b/g) || [];
+      for (const pair of sixRouteMatches) {
+        stationsSet.add(pair.slice(0, 3));
+        stationsSet.add(pair.slice(3, 6));
+      }
+      const threeWords = clean.match(/\b[A-Z]{3}\b/g) || [];
+      for (const w of threeWords) {
+        if (!NON_STATION_WORDS.has(w)) {
+          stationsSet.add(w);
+        }
+      }
+    }
+  }
+  return {
+    flags: Array.from(flagsSet),
+    mentionedStations: Array.from(stationsSet),
+  };
+}
+
+export function isUpgradeAncillary(anc: ManifestAncillaryItem): boolean {
+  const svc = (anc.serviceType || "").trim().toUpperCase();
+  const desc = (anc.description || "").trim().toUpperCase();
+  const raw = (anc.rawHeader || "").trim().toUpperCase();
+  return (
+    svc === "UP" ||
+    svc === "UG" ||
+    svc === "UPG" ||
+    svc === "UPGR" ||
+    /\b(?:UPGRADE|UPGR|UG)\b/.test(desc) ||
+    /\/\s*(?:UP|UG|UPG)\b/.test(raw)
+  );
+}
+
+export function isPassengerUpgrade(pax: ManifestPassenger): boolean {
+  return Boolean(
+    pax.classDiscrepancy === "UP" ||
+      pax.cmSectorFlags?.includes("UG") ||
+      pax.ancillaries?.some(isUpgradeAncillary)
+  );
+}
+
+export function isPassengerDowngrade(pax: ManifestPassenger): boolean {
+  return Boolean(
+    pax.classDiscrepancy === "DG" || pax.cmSectorFlags?.includes("DG")
+  );
+}
+
+export function isPassengerEto(pax: ManifestPassenger): boolean {
+  if (pax.classDiscrepancy === "ETO") return true;
+  if (pax.classDiscrepancy === "UP" || pax.classDiscrepancy === "DG") {
+    return false;
+  }
+  return Boolean(pax.editCodes?.some((c) => c.toUpperCase() === "ETO"));
+}
+
+export function evaluateUpgradeCompliance(pax: {
+  classDiscrepancy?: "UP" | "DG" | "ETO";
+  cmSectorFlags?: ("UG" | "DG")[];
+  ancillaries: ManifestAncillaryItem[];
+  emdNumbers: string[];
+}): {
+  upgradeCompliance: "NONE" | "COUVERT_EMD" | "NON_CONFORME";
+  upgradeEmdNumbers: string[];
+  upgradeNonComplianceReason?: string;
+} {
+  const upgradeAncillaries = (pax.ancillaries || []).filter(isUpgradeAncillary);
+  const nonUpgradeAncillaries = (pax.ancillaries || []).filter(
+    (a) => !isUpgradeAncillary(a)
+  );
+  const hasUpgradeSignal = Boolean(
+    pax.classDiscrepancy === "UP" ||
+      pax.cmSectorFlags?.includes("UG") ||
+      upgradeAncillaries.length > 0
+  );
+
+  if (!hasUpgradeSignal) {
+    return {
+      upgradeCompliance: "NONE",
+      upgradeEmdNumbers: [],
+      upgradeNonComplianceReason: undefined,
+    };
+  }
+
+  const upLinkedEmds = Array.from(
+    new Set(
+      upgradeAncillaries
+        .map((a) => (a.emdNumber || "").trim())
+        .filter(Boolean)
+    )
+  );
+  const nonUpLinkedEmdSet = new Set(
+    nonUpgradeAncillaries
+      .map((a) => (a.emdNumber || "").trim())
+      .filter(Boolean)
+  );
+  const unlinkedEmds = Array.from(
+    new Set(
+      (pax.emdNumbers || [])
+        .map((e) => (e || "").trim())
+        .filter((e) => e && !nonUpLinkedEmdSet.has(e) && !upLinkedEmds.includes(e))
+    )
+  );
+
+  if (upgradeAncillaries.length > 0) {
+    const missingUpAnc = upgradeAncillaries.filter(
+      (a) => !(a.emdNumber || "").trim()
+    );
+    if (missingUpAnc.length === 0 && upLinkedEmds.length > 0) {
+      return {
+        upgradeCompliance: "COUVERT_EMD",
+        upgradeEmdNumbers: upLinkedEmds,
+        upgradeNonComplianceReason: undefined,
+      };
+    }
+    if (upLinkedEmds.length === 0 && unlinkedEmds.length >= missingUpAnc.length) {
+      return {
+        upgradeCompliance: "COUVERT_EMD",
+        upgradeEmdNumbers: unlinkedEmds,
+        upgradeNonComplianceReason: undefined,
+      };
+    }
+    const missingRoutes = missingUpAnc
+      .map((a) => a.route)
+      .filter(Boolean)
+      .join(", ");
+    return {
+      upgradeCompliance: "NON_CONFORME",
+      upgradeEmdNumbers: upLinkedEmds,
+      upgradeNonComplianceReason: missingRoutes
+        ? `Upgrade (UP) sur ${missingRoutes} sans EMD émis`
+        : "Upgrade (UP) sans EMD émis",
+    };
+  }
+
+  if (unlinkedEmds.length > 0) {
+    return {
+      upgradeCompliance: "COUVERT_EMD",
+      upgradeEmdNumbers: unlinkedEmds,
+      upgradeNonComplianceReason: undefined,
+    };
+  }
+
+  return {
+    upgradeCompliance: "NON_CONFORME",
+    upgradeEmdNumbers: [],
+    upgradeNonComplianceReason:
+      nonUpLinkedEmdSet.size > 0
+        ? "Upgrade (UP) sans EMD d'upgrade (EMD présent uniquement pour un autre service)"
+        : "Upgrade (UP) sans EMD émis",
+  };
+}
+
+export function isPassengerUpgradeNonCompliant(pax: ManifestPassenger): boolean {
+  return pax.upgradeCompliance === "NON_CONFORME";
+}
+
+export function isPassengerNonCompliant(pax: ManifestPassenger): boolean {
+  return (
+    pax.baggageCompliance === "ECART_NON_COUVERT" ||
+    pax.upgradeCompliance === "NON_CONFORME"
+  );
+}
+
+/**
+ * Checks whether a given sector/leg (origin -> destination) carries UG or DG
+ * from the passenger's CM comments, AE UP ancillary, or ticket class discrepancy.
+ */
+export function getSectorUgDgBadges(
+  pax: ManifestPassenger,
+  sectorOrigin?: string,
+  sectorDestination?: string
+): ("UG" | "DG")[] {
+  const out: ("UG" | "DG")[] = [];
+  const orig = (sectorOrigin || "").trim().toUpperCase();
+  const dest = (sectorDestination || "").trim().toUpperCase();
+  const cmFlags = pax.cmSectorFlags || [];
+  const mentioned = pax.cmSectorDestinations || [];
+  const matchesStation =
+    mentioned.length === 0 ||
+    mentioned.some((st) => st === orig || st === dest);
+
+  const hasSectorUpAncillary = (pax.ancillaries || []).some((anc) => {
+    if (!isUpgradeAncillary(anc)) return false;
+    const r = (anc.route || "").trim().toUpperCase();
+    if (!orig || !dest || r.length !== 6) return true;
+    return r === `${orig}${dest}`;
+  });
+
+  if ((cmFlags.includes("UG") && matchesStation) || hasSectorUpAncillary) {
+    out.push("UG");
+  }
+  if (cmFlags.includes("DG") && matchesStation) {
+    out.push("DG");
+  }
+  return out;
+}
+
 export function evaluatePassengerBaggageCompliance(pax: {
   bookingClass: string;
   editCodes: string[];
   isWebCheckin?: boolean;
+  hasInfant?: boolean;
+  infant?: ManifestInfantInfo;
   bags: ManifestBagItem[];
   bagsDeclaredCount?: number;
   bagsTotalDeclaredLine?: { count: number; weight: number; hasMissingWeight?: boolean };
@@ -392,13 +678,32 @@ export function evaluatePassengerBaggageCompliance(pax: {
     pax.isWebCheckin ||
       pax.editCodes?.some((c) => c.toUpperCase() === "WB")
   );
-  const baseBagsCount = 2;
+  const hasInfant = Boolean(
+    pax.hasInfant ||
+      pax.infant ||
+      pax.editCodes?.some((c) => {
+        const u = c.toUpperCase();
+        return u === "INF" || u === "IFET";
+      })
+  );
+
+  // Franchise standard: 2 pièces. +1 pièce (23 kg) si accompagné d'un bébé (INF/IFET), +WB si applicable.
+  const baseBagsCount = 2 + (hasInfant ? 1 : 0);
   const allowedBagsCount =
     baseBagsCount + (isWb ? WEB_CHECKIN_ALLOWANCE_EXTRA_BAGS : 0);
   const allowedWeightPerBag = cabinClass === "C" ? 32 : 24;
+
+  // Règle cumulée :
+  // - Sans bébé : Éco (Y) = 48 kg (2x24), Business (C) = 64 kg (2x32) + bonus WB (+5 kg)
+  // - Avec bébé (INF) : Éco (Y) = 69 kg (3x23), Business (C) = 87 kg (2x32 + 23) + bonus WB (+5 kg)
+  const baseWeightLimit = hasInfant
+    ? cabinClass === "C"
+      ? 2 * 32 + 23
+      : 3 * 23
+    : 2 * allowedWeightPerBag;
+
   const allowedTotalWeight =
-    baseBagsCount * allowedWeightPerBag +
-    (isWb ? WEB_CHECKIN_ALLOWANCE_BONUS_KG : 0);
+    baseWeightLimit + (isWb ? WEB_CHECKIN_ALLOWANCE_BONUS_KG : 0);
 
   const actualBagsCount = Math.max(
     pax.bags.length,
@@ -437,6 +742,66 @@ export function evaluatePassengerBaggageCompliance(pax: {
     baggageCompliance,
     baggageDeviations: deviations,
   };
+}
+
+export function identifyPassengerExcessBags<
+  T extends {
+    tag: string;
+    weight: number;
+    checkinTimestamp?: number;
+    isCancelled?: boolean;
+  }
+>(
+  bags: T[],
+  allowedBagsCount: number,
+  allowedTotalWeight: number
+): {
+  excessBagTags: Set<string>;
+  excessReasonsByTag: Map<string, string>;
+  totalActiveWeight: number;
+  activeCount: number;
+} {
+  const excessBagTags = new Set<string>();
+  const excessReasonsByTag = new Map<string, string>();
+  const active = bags.filter((b) => !b.isCancelled);
+  const totalActiveWeight = active.reduce((s, b) => s + (b.weight || 0), 0);
+  const activeCount = active.length;
+
+  if (activeCount === 0) {
+    return { excessBagTags, excessReasonsByTag, totalActiveWeight, activeCount };
+  }
+
+  const hasTimestamps = active.some(
+    (b) => typeof b.checkinTimestamp === "number" && b.checkinTimestamp > 0
+  );
+  const ordered = active.map((bag, idx) => ({ bag, idx }));
+  if (hasTimestamps) {
+    ordered.sort((a, b) => {
+      const ta = a.bag.checkinTimestamp || Number.MAX_SAFE_INTEGER;
+      const tb = b.bag.checkinTimestamp || Number.MAX_SAFE_INTEGER;
+      if (ta !== tb) return ta - tb;
+      return a.idx - b.idx;
+    });
+  }
+
+  let runningWeight = 0;
+  for (let i = 0; i < ordered.length; i++) {
+    const item = ordered[i].bag;
+    runningWeight += item.weight || 0;
+    const isPieceExcess = i + 1 > allowedBagsCount;
+    const isWeightExcess = runningWeight > allowedTotalWeight;
+
+    if (isPieceExcess || isWeightExcess) {
+      excessBagTags.add(item.tag);
+      const reasons: string[] = [];
+      if (isPieceExcess) reasons.push(`Pièce #${i + 1} > ${allowedBagsCount}`);
+      if (isWeightExcess)
+        reasons.push(`Cumul ${runningWeight} kg > ${allowedTotalWeight} kg`);
+      excessReasonsByTag.set(item.tag, reasons.join(" · "));
+    }
+  }
+
+  return { excessBagTags, excessReasonsByTag, totalActiveWeight, activeCount };
 }
 
 export type PassengerDepartureType = "LOCAL" | "TRANSIT" | "CONNECTION";
@@ -503,10 +868,38 @@ export function buildPriorFlightPaxKeys(
 
     const otherDepTime = padDcsTimeToken(other.departureTime);
     let isEarlierLeg = false;
-    if (curDepTime && otherDepTime && otherDepTime !== curDepTime) {
-      isEarlierLeg = otherDepTime < curDepTime;
+    if (curDepTime && otherDepTime) {
+      const utcCmp = compareChronologicalPointsUtc(
+        {
+          date: other.date,
+          time: otherDepTime,
+          airportCode: other.origin,
+          extractedYear: other.extractedYear,
+        },
+        {
+          date: flight.date,
+          time: curDepTime,
+          airportCode: flight.origin,
+          extractedYear: flight.extractedYear,
+        }
+      );
+      if (utcCmp !== 0) {
+        isEarlierLeg = utcCmp < 0;
+      } else {
+        const feedsCurOrigin =
+          other.primaryDestination?.toUpperCase() === curOrigin ||
+          other.passengers.some(
+            (op) => (op.destination || "").trim().toUpperCase() === curOrigin
+          );
+        const curFeedsOtherOrigin =
+          flight.primaryDestination?.toUpperCase() === otherOrigin ||
+          flight.passengers.some(
+            (cp) => (cp.destination || "").trim().toUpperCase() === otherOrigin
+          );
+        isEarlierLeg = feedsCurOrigin && !curFeedsOtherOrigin;
+      }
     } else {
-      // Fallback when departure time is missing/equal: earlier leg feeds passengers into curOrigin
+      // Fallback when departure time is missing: earlier leg feeds passengers into curOrigin
       const feedsCurOrigin =
         other.primaryDestination?.toUpperCase() === curOrigin ||
         other.passengers.some(
@@ -611,15 +1004,67 @@ export function getPassengerDepartureType(
 }
 
 /**
- * Returns the number of seated passengers who checked in online (WB) on a flight.
+ * Returns local-origin seated passenger and Web Check-in (WB) statistics for a flight leg.
+ * Online check-in is counted ONLY for seated passengers departing locally from this leg's
+ * origin (never for transit stopovers or inbound transfer connections).
  */
-export function getFlightWebCheckinCount(flight: ManifestFlight): number {
+export function getFlightLocalWebCheckinStats(
+  flight: ManifestFlight,
+  priorLegPaxKeys?: Set<string>
+): {
+  localSeatedCount: number;
+  localEconomySeatedCount: number;
+  localBusinessSeatedCount: number;
+  webCheckinCount: number;
+  webCheckinRatePct: number;
+} {
+  let localSeatedCount = 0;
+  let localEconomySeatedCount = 0;
+  let localBusinessSeatedCount = 0;
+  let webCheckinCount = 0;
+
+  for (const p of flight.passengers) {
+    if (!isPassengerWithSeat(p)) continue;
+    if (getPassengerDepartureType(p, flight, priorLegPaxKeys) !== "LOCAL") {
+      continue;
+    }
+    localSeatedCount += 1;
+    if (p.cabinClass === "C") {
+      localBusinessSeatedCount += 1;
+    } else {
+      localEconomySeatedCount += 1;
+    }
+    if (isPassengerWebCheckin(p)) {
+      webCheckinCount += 1;
+    }
+  }
+
+  return {
+    localSeatedCount,
+    localEconomySeatedCount,
+    localBusinessSeatedCount,
+    webCheckinCount,
+    webCheckinRatePct:
+      localSeatedCount > 0
+        ? Number(((webCheckinCount / localSeatedCount) * 100).toFixed(1))
+        : 0,
+  };
+}
+
+/**
+ * Returns the number of local-origin seated passengers who checked in online (WB) on a flight.
+ */
+export function getFlightWebCheckinCount(
+  flight: ManifestFlight,
+  priorLegPaxKeys?: Set<string>
+): number {
+  if (priorLegPaxKeys !== undefined) {
+    return getFlightLocalWebCheckinStats(flight, priorLegPaxKeys).webCheckinCount;
+  }
   if (typeof flight.webCheckinCount === "number") {
     return flight.webCheckinCount;
   }
-  return flight.passengers.filter(
-    (p) => isPassengerWithSeat(p) && isPassengerWebCheckin(p)
-  ).length;
+  return getFlightLocalWebCheckinStats(flight).webCheckinCount;
 }
 
 /**
@@ -634,7 +1079,8 @@ export function getFlightWebCheckinCount(flight: ManifestFlight): number {
  *   (e.g., connecting flight), they are counted once per distinct flight number.
  */
 export function computeTransportedPassengerReport(
-  flights: ManifestFlight[]
+  flights: ManifestFlight[],
+  externalPriorLegPaxKeysMap?: Map<string, Set<string>>
 ): TransportedPassengerReport {
   const report: TransportedPassengerReport = {
     totalPassengers: 0,
@@ -648,9 +1094,14 @@ export function computeTransportedPassengerReport(
     infant: 0,
     unknownGender: 0,
     webCheckin: 0,
+    localPassengers: 0,
+    localEconomy: 0,
+    localBusiness: 0,
   };
 
+  const priorKeysMap = externalPriorLegPaxKeysMap || buildPriorFlightPaxKeysMap(flights);
   const seenFlightPassengers = new Set<string>();
+  const seenLocalOriginPax = new Set<string>();
   const adultsWithInfantCounted = new Set<string>();
   const seenExplicitInfants = new Set<string>();
 
@@ -659,6 +1110,9 @@ export function computeTransportedPassengerReport(
     const rawFlightNum = normIdentityToken(flight.flightNumber);
     const normFlightNum = rawFlightNum.replace(/^0+/, "") || rawFlightNum;
     const flightKey = `${airline}|${normFlightNum}`;
+    const normDate = normalizeDcsFlightDate(flight.date);
+    const originCode = (flight.origin || "").trim().toUpperCase();
+    const priorKeys = priorKeysMap.get(flight.id);
 
     // Track per-segment occurrence index for un-ticketed passengers (e.g., CREW)
     // so multiple CREW on the same leg aren't collapsed, while identical legs are deduplicated.
@@ -708,9 +1162,23 @@ export function computeTransportedPassengerReport(
         } else {
           report.unknownGender += 1;
         }
+      }
 
-        if (isPassengerWebCheckin(pax)) {
-          report.webCheckin += 1;
+      // Local-origin counting & Web Check-in attribution:
+      // Online check-in is counted ONCE and attributed solely to the local departure station.
+      if (getPassengerDepartureType(pax, flight, priorKeys) === "LOCAL") {
+        const localOriginPaxKey = `${flightKey}|${normDate}|${originCode}::${paxIdentity}`;
+        if (!seenLocalOriginPax.has(localOriginPaxKey)) {
+          seenLocalOriginPax.add(localOriginPaxKey);
+          report.localPassengers += 1;
+          if (pax.cabinClass === "C") {
+            report.localBusiness += 1;
+          } else {
+            report.localEconomy += 1;
+          }
+          if (isPassengerWebCheckin(pax)) {
+            report.webCheckin += 1;
+          }
         }
       }
 
@@ -858,10 +1326,12 @@ function parsePrimaryPassengerLine(line: string): {
     fareCode = seatFareMatch[2] || "";
     afterFare = seatFareMatch[3];
   } else {
-    const noSeatFareMatch = restTrimmed.match(/^-?([A-Z])\s+(.*)$/);
+    const noSeatFareMatch = restTrimmed.match(/^-?([A-Z])\s+((?:NB|\d+)\b.*)$/);
     if (noSeatFareMatch) {
       fareCode = noSeatFareMatch[1];
       afterFare = noSeatFareMatch[2];
+    } else {
+      return null;
     }
   }
 
@@ -1078,6 +1548,186 @@ export function extractInfantFromRawLines(
   };
 }
 
+const NON_PNR_TOKENS = new Set([
+  "SILVER",
+  "BROWN",
+  "BLACK",
+  "PLATIN",
+  "BRONZE",
+  "GOLDEN",
+  "OTHS",
+  "DOCS",
+  "DOCV",
+  "DCVI",
+  "IFET",
+  "USED",
+  "PAPER",
+  "WHITE",
+  "GREEN",
+  "NONE",
+  "CREW",
+  "INFANT",
+]);
+
+function parsePnrCandidateLine(rawLine: string, trimmed: string): string | null {
+  if (!trimmed || trimmed.includes(" ") || trimmed.includes("\t")) return null;
+  // Wrapped edit codes in DCS are heavily indented (col >= 25); PNR lines sit around col 9
+  const leadingSpaces = rawLine.match(/^\s*/)?.[0].length ?? 0;
+  if (leadingSpaces >= 24) return null;
+
+  const upper = trimmed.toUpperCase();
+  // Standard GDS PNR locator: 6 alphanumeric chars containing at least 1 letter
+  if (!/^[A-Z0-9]{6}$/.test(upper) || !/[A-Z]/.test(upper)) return null;
+  if (NON_PNR_TOKENS.has(upper)) return null;
+  // Exclude short FF/FQTV codes like KP1234 / ET1234
+  if (/^[A-Z]{2}\d{4}$/.test(upper)) return null;
+
+  return upper;
+}
+
+export function extractPnrFromRawLines(rawLines?: string[]): string | undefined {
+  if (!Array.isArray(rawLines) || rawLines.length <= 1) return undefined;
+  for (let i = 1; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
+    const trimmed = rawLine.trim();
+    const candidate = parsePnrCandidateLine(rawLine, trimmed);
+    if (candidate) return candidate;
+  }
+  return undefined;
+}
+
+function parsePaperTicketLine(
+  trimmed: string,
+  defaults?: { date?: string; bookingClass?: string; route?: string }
+): ManifestTicketInfo | null {
+  const paperTicketMatch = trimmed.match(
+    /^(?:\d+\s+)?PAPER\s+TKT\s+NBR\s*:\s*([A-Z0-9-]+)/i
+  );
+  if (!paperTicketMatch) return null;
+  const nbr = paperTicketMatch[1].trim().toUpperCase();
+  if (!nbr) return null;
+  return {
+    ticketNumber: nbr,
+    couponNumber: "PPR",
+    date: (defaults?.date || "").toUpperCase(),
+    bookingClass: (defaults?.bookingClass || "").toUpperCase(),
+    route: (defaults?.route || "").toUpperCase(),
+    status: "PAPER",
+    isPaperTicket: true,
+    paperTicketNumber: nbr,
+  };
+}
+
+export function extractPaperTicketFromRawLines(
+  rawLines?: string[],
+  defaults?: { date?: string; bookingClass?: string; route?: string }
+): ManifestTicketInfo | undefined {
+  if (!Array.isArray(rawLines) || rawLines.length <= 1) return undefined;
+  for (let i = 1; i < rawLines.length; i++) {
+    const parsed = parsePaperTicketLine(rawLines[i].trim(), defaults);
+    if (parsed) return parsed;
+  }
+  return undefined;
+}
+
+function isValidCmRemarkText(trimmed: string): boolean {
+  if (!/^[1-9]\d?\s+\S+/.test(trimmed)) return false;
+  if (parsePaperTicketLine(trimmed)) return false;
+  if (parseBaggageTotalLine(trimmed)) return false;
+  if (parseBaggageTagLine(trimmed)) return false;
+  if (parseIfetTicketLine(trimmed)) return false;
+  if (/^\d{10,15}\s+C\d{1,2}\b/i.test(trimmed)) return false;
+  if (/^[A-Z0-9]{2}\s+\d+\s+[A-Z]\s+[A-Z]{3}\b/.test(trimmed)) return false;
+  if (/^(?:AE-|EMD-|OTHS|PAPER\s+TKT\s+NBR\s*:)/i.test(trimmed)) return false;
+  return true;
+}
+
+function parseAncillaryAeLine(trimmed: string): ManifestAncillaryItem | null {
+  const aeMatch = trimmed.match(
+    /^AE-([A-Z0-9]{2}\s*\d+)\/([A-Z]{6})\/\s*([A-Z0-9]+)(.*)$/i
+  );
+  if (!aeMatch) return null;
+  const qtyMatch = aeMatch[4].match(/\/(\d+)(?:\s*\/\d+)?\s*$/);
+  return {
+    rawHeader: trimmed,
+    flightCode: aeMatch[1].replace(/\s+/, " ").toUpperCase(),
+    route: aeMatch[2].toUpperCase(),
+    serviceType: aeMatch[3].toUpperCase(),
+    quantity: qtyMatch ? parseInt(qtyMatch[1], 10) : undefined,
+    description: "",
+  };
+}
+
+function extractAncillariesAndEmdsFromRawLines(rawLines?: string[]): {
+  ancillaries: ManifestAncillaryItem[];
+  emdNumbers: string[];
+} {
+  const ancillaries: ManifestAncillaryItem[] = [];
+  const emdNumbers: string[] = [];
+  if (!Array.isArray(rawLines) || rawLines.length <= 1) {
+    return { ancillaries, emdNumbers };
+  }
+  let lastAnc: ManifestAncillaryItem | null = null;
+  for (let i = 1; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
+    const line = rawLine.replace(/\s+$/, "");
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    const aeItem = parseAncillaryAeLine(trimmed);
+    if (aeItem) {
+      ancillaries.push(aeItem);
+      lastAnc = aeItem;
+      continue;
+    }
+
+    const emdMatch = trimmed.match(/^EMD-([A-Z0-9]+)(?:\s+(C\d+))?/i);
+    if (emdMatch) {
+      const emdNum = emdMatch[1].toUpperCase();
+      const coupon = emdMatch[2]?.toUpperCase();
+      if (!emdNumbers.includes(emdNum)) emdNumbers.push(emdNum);
+      if (lastAnc && !lastAnc.emdNumber) {
+        lastAnc.emdNumber = emdNum;
+        lastAnc.emdCoupon = coupon;
+      }
+      continue;
+    }
+
+    if (
+      lastAnc &&
+      !lastAnc.emdNumber &&
+      /^\s{10,}/.test(line) &&
+      !/^\s{4,}[1-9]\d?\s+\S+/.test(line) &&
+      !/^[A-Z0-9]{2}\s+[A-Z]{3}\s+\d{7,}/.test(trimmed) &&
+      !/^\d+\s*\/\s*(?:\d*\s*KG|-\s*KG|-\s*|)$/i.test(trimmed) &&
+      !/^(?:\d+\s+)?PAPER\s+TKT\s+NBR\s*:/i.test(trimmed) &&
+      !parsePnrCandidateLine(rawLine, trimmed) &&
+      !/^\d{10,15}\s+C\d{1,2}\b/i.test(trimmed)
+    ) {
+      lastAnc.description = lastAnc.description
+        ? `${lastAnc.description} ${trimmed}`
+        : trimmed;
+    }
+  }
+  return { ancillaries, emdNumbers };
+}
+
+export function extractCmRemarksFromRawLines(rawLines?: string[]): string[] {
+  if (!Array.isArray(rawLines) || rawLines.length <= 1) return [];
+  const remarks: string[] = [];
+  for (let i = 1; i < rawLines.length; i++) {
+    const rawLine = rawLines[i];
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (!/^\s{4,}[1-9]\d?\s+\S+/.test(rawLine)) continue;
+    if (!isValidCmRemarkText(trimmed)) continue;
+    if (!remarks.includes(trimmed)) {
+      remarks.push(trimmed);
+    }
+  }
+  return remarks;
+}
+
 function parseBaggageTagLine(trimmed: string): ManifestBagItem[] | null {
   // Matches e.g.:
   // "KP BGF    3032019163.13,3032019164.14"
@@ -1239,6 +1889,10 @@ function finalizePassenger(
     };
   }
 
+  if (!pax.pnr) {
+    pax.pnr = extractPnrFromRawLines(pax.rawLines);
+  }
+
   pax.hasInfant =
     pax.hasInfant ||
     Boolean(pax.infant) ||
@@ -1276,6 +1930,14 @@ function finalizePassenger(
   const baggageEval = evaluatePassengerBaggageCompliance(pax);
   const missingWeightCheck = evaluateMissingBaggageWeight(pax);
 
+  // Clean up CM remarks (keep valid 1..99 numbered remarks, exclude ticket/paper lines, backfill from rawLines)
+  const baseCmRemarks = (pax.cmRemarks || []).filter((r) =>
+    isValidCmRemarkText(r.trim())
+  );
+  const rawCmRemarks = extractCmRemarksFromRawLines(pax.rawLines);
+  const mergedCmRemarks = Array.from(new Set([...baseCmRemarks, ...rawCmRemarks]));
+  const cmAdj = extractCmSectorAdjustments(mergedCmRemarks);
+
   // Clean up duplicate EMD numbers
   pax.emdNumbers = Array.from(new Set(pax.emdNumbers));
 
@@ -1284,8 +1946,38 @@ function finalizePassenger(
     pax.ticket.route = `${flightOrigin}${pax.destination}`;
   }
 
+  // Evaluate booking class vs ticket coupon class discrepancy (UP / DG / ETO)
+  const classDiscrepancy = evaluateClassDiscrepancy(
+    pax.bookingClass,
+    pax.ticket && !(pax.ticket.isPaperTicket && pax.ticket.couponNumber === "PPR")
+      ? pax.ticket.bookingClass
+      : undefined
+  );
+  if (classDiscrepancy === "ETO" && !uniqueCodes.includes("ETO")) {
+    uniqueCodes.push("ETO");
+    pax.editCodes = uniqueCodes;
+  }
+
+  const upgradeEval = evaluateUpgradeCompliance({
+    classDiscrepancy,
+    cmSectorFlags: cmAdj.flags,
+    ancillaries: pax.ancillaries,
+    emdNumbers: pax.emdNumbers,
+  });
+
   return {
     ...pax,
+    cmRemarks: mergedCmRemarks,
+    cmSectorFlags: cmAdj.flags.length > 0 ? cmAdj.flags : undefined,
+    cmSectorDestinations:
+      cmAdj.mentionedStations.length > 0 ? cmAdj.mentionedStations : undefined,
+    classDiscrepancy,
+    upgradeCompliance: upgradeEval.upgradeCompliance,
+    upgradeEmdNumbers:
+      upgradeEval.upgradeEmdNumbers.length > 0
+        ? upgradeEval.upgradeEmdNumbers
+        : undefined,
+    upgradeNonComplianceReason: upgradeEval.upgradeNonComplianceReason,
     cabinClass: baggageEval.cabinClass,
     allowedBagsCount: baggageEval.allowedBagsCount,
     allowedWeightPerBag: baggageEval.allowedWeightPerBag,
@@ -1301,7 +1993,9 @@ function finalizePassenger(
 function computeFlightStatisticalFields(
   allPassengers: ManifestPassenger[],
   businessPassengers: ManifestPassenger[],
-  economyPassengers: ManifestPassenger[]
+  economyPassengers: ManifestPassenger[],
+  flightContext?: Pick<ManifestFlight, "airline" | "flightNumber" | "origin"> | null,
+  priorLegPaxKeys?: Set<string>
 ) {
   // Statistics & reports only consider passengers who actually traveled (with an assigned seat)
   const traveledPassengers = allPassengers.filter(isPassengerWithSeat);
@@ -1329,6 +2023,8 @@ function computeFlightStatisticalFields(
   let etoCount = 0;
   let transitPassengersCount = 0;
   let webCheckinCount = 0;
+  let upgradeUncoveredCount = 0;
+  let upgradeCoveredEmdCount = 0;
 
   for (const p of traveledPassengers) {
     p.emdNumbers.forEach((e) => uniqueEmds.add(e));
@@ -1341,12 +2037,23 @@ function computeFlightStatisticalFields(
     if (p.hasMissingBaggageWeight) {
       baggageMissingWeightCount += 1;
     }
+    if (p.upgradeCompliance === "NON_CONFORME") {
+      upgradeUncoveredCount += 1;
+    } else if (p.upgradeCompliance === "COUVERT_EMD") {
+      upgradeCoveredEmdCount += 1;
+    }
     if (p.kpFrequentFlyer) ffCount += 1;
     if (p.partnerFrequentFlyer) fqtvCount += 1;
     if (p.isCodeshare) codeshareCount += 1;
-    if (p.editCodes.includes("ETO")) etoCount += 1;
+    if (isPassengerEto(p)) etoCount += 1;
     if (p.isTransitMarker) transitPassengersCount += 1;
-    if (isPassengerWebCheckin(p)) webCheckinCount += 1;
+    if (
+      isPassengerWebCheckin(p) &&
+      (!flightContext ||
+        getPassengerDepartureType(p, flightContext, priorLegPaxKeys) === "LOCAL")
+    ) {
+      webCheckinCount += 1;
+    }
   }
 
   return {
@@ -1366,6 +2073,8 @@ function computeFlightStatisticalFields(
     codeshareCount,
     etoCount,
     webCheckinCount,
+    upgradeUncoveredCount,
+    upgradeCoveredEmdCount,
   };
 }
 
@@ -1422,7 +2131,8 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
     const stats = computeFlightStatisticalFields(
       currentFlight.passengers,
       businessPassengers,
-      economyPassengers
+      economyPassengers,
+      currentFlight
     );
 
     currentFlight.primaryDestination = stats.primaryDestination;
@@ -1440,6 +2150,9 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
     currentFlight.fqtvCount = stats.fqtvCount;
     currentFlight.codeshareCount = stats.codeshareCount;
     currentFlight.etoCount = stats.etoCount;
+    currentFlight.webCheckinCount = stats.webCheckinCount;
+    currentFlight.upgradeUncoveredCount = stats.upgradeUncoveredCount;
+    currentFlight.upgradeCoveredEmdCount = stats.upgradeCoveredEmdCount;
 
     flights.push(currentFlight);
     currentFlight = null;
@@ -1639,20 +2352,13 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
     currentPax.rawLines.push(rawLine);
 
     // 5. Sub-lines inside passenger block
-    // 5a. Ancillary AE line: "         AE-KP 0071/JNBFIH/BG  BG /HI/4 /0"
-    const aeMatch = trimmed.match(/^AE-([A-Z]{2}\s*\d+)\/([A-Z]{6})\/(\S+)\s+(.*)$/);
-    if (aeMatch) {
-      const qtyMatch = aeMatch[4].match(/\/(\d+)\s*\/\d+\s*$/);
-      const item: ManifestAncillaryItem = {
-        rawHeader: trimmed,
-        flightCode: aeMatch[1].replace(/\s+/, " "),
-        route: aeMatch[2],
-        serviceType: aeMatch[3],
-        quantity: qtyMatch ? parseInt(qtyMatch[1], 10) : undefined,
-        description: "",
-      };
-      currentPax.ancillaries.push(item);
-      lastAncillary = item;
+    // 5a. Ancillary AE line:
+    // "         AE-KP 0071/JNBFIH/BG  BG /HI/4 /0"
+    // "         AE-KP 0010/LFWABJ/     UP /HI/1 /0"
+    const aeItem = parseAncillaryAeLine(trimmed);
+    if (aeItem) {
+      currentPax.ancillaries.push(aeItem);
+      lastAncillary = aeItem;
       continue;
     }
 
@@ -1762,13 +2468,16 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
       }
     }
 
-    // 5c. Ancillary description line (follows AE header before EMD, 12 spaces indent)
+    // 5c. Ancillary description line (follows AE header before EMD, 10+ spaces indent)
     if (
       lastAncillary &&
       !lastAncillary.emdNumber &&
       /^\s{10,}/.test(line) &&
+      !/^\s{4,}\d+\s+/.test(line) &&
       !/^[A-Z0-9]{2}\s+[A-Z]{3}\s+\d{7,}/.test(trimmed) &&
-      !/^\d+\s*\/\s*(?:\d*\s*KG|-\s*KG|-\s*|)$/i.test(trimmed)
+      !/^\d+\s*\/\s*(?:\d*\s*KG|-\s*KG|-\s*|)$/i.test(trimmed) &&
+      !/^(?:\d+\s+)?PAPER\s+TKT\s+NBR\s*:/i.test(trimmed) &&
+      !parsePnrCandidateLine(rawLine, trimmed)
     ) {
       lastAncillary.description = lastAncillary.description
         ? `${lastAncillary.description} ${trimmed}`
@@ -1825,30 +2534,47 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
       /^(\d{10,15})\s+(C\d{2})\s+(\d{2}[A-Z]{3})\s+([A-Z])\s+([A-Z]{6})\s+([A-Z]+)$/
     );
     if (ticketMatch) {
+      const existingPaper = currentPax.ticket?.isPaperTicket ? currentPax.ticket : undefined;
       currentPax.ticket = {
-        ticketNumber: ticketMatch[1],
+        ticketNumber: existingPaper?.paperTicketNumber || ticketMatch[1],
         couponNumber: ticketMatch[2],
         date: ticketMatch[3],
         bookingClass: ticketMatch[4],
         route: ticketMatch[5],
         status: ticketMatch[6],
+        ...(existingPaper
+          ? {
+              isPaperTicket: true,
+              paperTicketNumber: existingPaper.paperTicketNumber,
+            }
+          : {}),
       };
       continue;
     }
 
     // 5i. Paper ticket line: "       1 PAPER TKT NBR:03200000000000"
-    const paperTicketMatch = trimmed.match(/^\d+\s+PAPER\s+TKT\s+NBR:([A-Z0-9]+)$/i);
-    if (paperTicketMatch) {
-      currentPax.ticket = {
-        ticketNumber: paperTicketMatch[1],
-        couponNumber: "PPR",
-        date: currentFlight.date,
-        bookingClass: currentPax.bookingClass,
-        route: `${currentFlight.origin}${currentPax.destination}`,
-        status: "PAPER",
-        isPaperTicket: true,
-        paperTicketNumber: paperTicketMatch[1],
-      };
+    const parsedPaperTicket = parsePaperTicketLine(trimmed, {
+      date: currentFlight.date,
+      bookingClass: currentPax.bookingClass,
+      route: `${currentFlight.origin}${currentPax.destination}`,
+    });
+    if (parsedPaperTicket) {
+      const existingTicket = currentPax.ticket;
+      currentPax.ticket = existingTicket
+        ? {
+            ...existingTicket,
+            ticketNumber: parsedPaperTicket.paperTicketNumber || existingTicket.ticketNumber,
+            isPaperTicket: true,
+            paperTicketNumber: parsedPaperTicket.paperTicketNumber,
+          }
+        : parsedPaperTicket;
+      continue;
+    }
+
+    // 5i-bis. PNR locator line (6 chars, e.g. "         DQRDGP" or "         QVQVYZ")
+    const parsedPnr = parsePnrCandidateLine(rawLine, trimmed);
+    if (parsedPnr && !currentPax.pnr) {
+      currentPax.pnr = parsedPnr;
       continue;
     }
 
@@ -1900,9 +2626,11 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
       continue;
     }
 
-    // 5l. CM numbered remark: "       1 ACC 02KG AMATH" or "       1 07030990901"
-    if (/^\s{5,}\d+\s+/.test(line)) {
-      currentPax.cmRemarks.push(trimmed);
+    // 5l. CM numbered remark: "       1 VISA REQUIRED..." or "       2 EXC BAG PAID..." or "       1 UG SUP ABJ ANAIS"
+    if (/^\s{4,}[1-9]\d?\s+\S+/.test(line) && isValidCmRemarkText(trimmed)) {
+      if (!currentPax.cmRemarks.includes(trimmed)) {
+        currentPax.cmRemarks.push(trimmed);
+      }
       continue;
     }
 
@@ -2043,10 +2771,29 @@ export function aggregateManifestFlights(
     const numB = parseInt(b.flightNumber, 10) || 0;
     if (numA !== numB) return numA - numB;
 
-    const timeDiff = (a.departureTime || "").localeCompare(b.departureTime || "");
-    if (timeDiff !== 0) return timeDiff;
+    const utcCmp = compareChronologicalPointsUtc(
+      {
+        date: a.date,
+        time: a.departureTime,
+        airportCode: a.origin,
+        extractedYear: a.extractedYear,
+      },
+      {
+        date: b.date,
+        time: b.departureTime,
+        airportCode: b.origin,
+        extractedYear: b.extractedYear,
+      }
+    );
+    if (utcCmp !== 0) return utcCmp;
 
     return (a.origin || "").localeCompare(b.origin || "");
+  });
+
+  const priorKeysMap = buildPriorFlightPaxKeysMap(dedupedFlights);
+  const finalizedFlights = dedupedFlights.map((f) => {
+    const localWb = getFlightLocalWebCheckinStats(f, priorKeysMap.get(f.id)).webCheckinCount;
+    return f.webCheckinCount === localWb ? f : { ...f, webCheckinCount: localWb };
   });
 
   let totalPassengers = 0;
@@ -2060,9 +2807,10 @@ export function aggregateManifestFlights(
   let totalEmds = 0;
   let totalLoyaltyCount = 0;
   let totalWebCheckin = 0;
+  const globalUniqueEmds = new Set<string>();
 
   const uniqueDates: string[] = [];
-  for (const f of dedupedFlights) {
+  for (const f of finalizedFlights) {
     if (f.date && !uniqueDates.includes(f.date)) {
       uniqueDates.push(f.date);
     }
@@ -2074,14 +2822,26 @@ export function aggregateManifestFlights(
     totalUncoveredDeviations += f.baggageUncoveredDeviationsCount;
     totalCoveredDeviations += f.baggageCoveredDeviationsCount;
     totalMissingBaggageWeightCount += f.baggageMissingWeightCount || 0;
-    totalEmds += f.emdCount;
+    for (const p of f.passengers) {
+      for (const e of p.emdNumbers || []) {
+        const clean = (e || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+        if (clean) globalUniqueEmds.add(clean);
+      }
+      for (const anc of p.ancillaries || []) {
+        if (anc.emdNumber) {
+          const clean = anc.emdNumber.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+          if (clean) globalUniqueEmds.add(clean);
+        }
+      }
+    }
     totalLoyaltyCount += f.ffCount + f.fqtvCount;
-    totalWebCheckin += getFlightWebCheckinCount(f);
+    totalWebCheckin += getFlightWebCheckinCount(f, priorKeysMap.get(f.id));
   }
+  totalEmds = globalUniqueEmds.size;
 
   return {
-    flights: dedupedFlights,
-    totalFlights: dedupedFlights.length,
+    flights: finalizedFlights,
+    totalFlights: finalizedFlights.length,
     totalPassengers,
     totalBusinessPassengers,
     totalEconomyPassengers,
@@ -2094,7 +2854,7 @@ export function aggregateManifestFlights(
     totalLoyaltyCount,
     totalWebCheckin,
     manifestDate: uniqueDates.join(", ") || "",
-    extractedTimestamp: dedupedFlights.find((f) => f.footerTimestamp)?.footerTimestamp,
+    extractedTimestamp: finalizedFlights.find((f) => f.footerTimestamp)?.footerTimestamp,
   };
 }
 
@@ -2120,7 +2880,7 @@ export function hydrateManifestResult(
   if (!result || !Array.isArray(result.flights)) return result;
 
   let changed = false;
-  const hydratedFlights = result.flights.map((flight) => {
+  const prelimFlights = result.flights.map((flight) => {
     let flightChanged = false;
     const enrichPax = (pax: ManifestPassenger): ManifestPassenger => {
       let nextPax = pax;
@@ -2141,6 +2901,119 @@ export function hydrateManifestResult(
             infant: extracted,
           };
         }
+      }
+
+      if (!nextPax.pnr) {
+        const extractedPnr = extractPnrFromRawLines(nextPax.rawLines);
+        if (extractedPnr) {
+          paxChanged = true;
+          nextPax = {
+            ...nextPax,
+            pnr: extractedPnr,
+          };
+        }
+      }
+
+      if (!nextPax.ticket || !nextPax.ticket.isPaperTicket) {
+        const extractedPaper = extractPaperTicketFromRawLines(nextPax.rawLines, {
+          date: flight.date,
+          bookingClass: nextPax.bookingClass,
+          route: `${flight.origin}${nextPax.destination}`,
+        });
+        if (extractedPaper) {
+          paxChanged = true;
+          nextPax = {
+            ...nextPax,
+            ticket: nextPax.ticket
+              ? {
+                  ...nextPax.ticket,
+                  ticketNumber:
+                    extractedPaper.paperTicketNumber || nextPax.ticket.ticketNumber,
+                  isPaperTicket: true,
+                  paperTicketNumber: extractedPaper.paperTicketNumber,
+                }
+              : extractedPaper,
+          };
+        }
+      }
+
+      const { ancillaries: rawAncillaries, emdNumbers: rawEmdNumbers } =
+        extractAncillariesAndEmdsFromRawLines(nextPax.rawLines);
+      if (
+        rawAncillaries.length > nextPax.ancillaries.length ||
+        rawAncillaries.some(
+          (ra, idx) =>
+            !nextPax.ancillaries[idx] ||
+            nextPax.ancillaries[idx].rawHeader !== ra.rawHeader ||
+            nextPax.ancillaries[idx].emdNumber !== ra.emdNumber
+        )
+      ) {
+        paxChanged = true;
+        const mergedEmds = Array.from(
+          new Set([...nextPax.emdNumbers, ...rawEmdNumbers])
+        );
+        nextPax = {
+          ...nextPax,
+          ancillaries: rawAncillaries,
+          emdNumbers: mergedEmds,
+        };
+      }
+
+      const rawCm = extractCmRemarksFromRawLines(nextPax.rawLines);
+      const cleanExistingCm = (nextPax.cmRemarks || []).filter((r) =>
+        isValidCmRemarkText(r.trim())
+      );
+      const mergedCm = Array.from(new Set([...cleanExistingCm, ...rawCm]));
+      if (
+        mergedCm.length !== (nextPax.cmRemarks || []).length ||
+        mergedCm.some((c, idx) => c !== (nextPax.cmRemarks || [])[idx])
+      ) {
+        paxChanged = true;
+        nextPax = { ...nextPax, cmRemarks: mergedCm };
+      }
+
+      const cmAdj = extractCmSectorAdjustments(nextPax.cmRemarks);
+      const expectedFlags = cmAdj.flags.length > 0 ? cmAdj.flags : undefined;
+      const expectedStations =
+        cmAdj.mentionedStations.length > 0 ? cmAdj.mentionedStations : undefined;
+      if (
+        JSON.stringify(nextPax.cmSectorFlags || []) !==
+          JSON.stringify(expectedFlags || []) ||
+        JSON.stringify(nextPax.cmSectorDestinations || []) !==
+          JSON.stringify(expectedStations || [])
+      ) {
+        paxChanged = true;
+        nextPax = {
+          ...nextPax,
+          cmSectorFlags: expectedFlags,
+          cmSectorDestinations: expectedStations,
+        };
+      }
+
+      const expectedClassDisc = evaluateClassDiscrepancy(
+        nextPax.bookingClass,
+        nextPax.ticket &&
+          !(nextPax.ticket.isPaperTicket && nextPax.ticket.couponNumber === "PPR")
+          ? nextPax.ticket.bookingClass
+          : undefined
+      );
+      if (nextPax.classDiscrepancy !== expectedClassDisc) {
+        paxChanged = true;
+        const nextCodes =
+          expectedClassDisc === "ETO" && !nextPax.editCodes.includes("ETO")
+            ? [...nextPax.editCodes, "ETO"]
+            : nextPax.editCodes;
+        nextPax = {
+          ...nextPax,
+          classDiscrepancy: expectedClassDisc,
+          editCodes: nextCodes,
+        };
+      } else if (expectedClassDisc === "ETO" && !nextPax.editCodes.includes("ETO")) {
+        paxChanged = true;
+        nextPax = {
+          ...nextPax,
+          editCodes: [...nextPax.editCodes, "ETO"],
+        };
       }
 
       if (nextPax.hasMissingBaggageWeight === undefined) {
@@ -2199,6 +3072,32 @@ export function hydrateManifestResult(
         };
       }
 
+      const upgradeEval = evaluateUpgradeCompliance({
+        classDiscrepancy: nextPax.classDiscrepancy,
+        cmSectorFlags: nextPax.cmSectorFlags,
+        ancillaries: nextPax.ancillaries,
+        emdNumbers: nextPax.emdNumbers,
+      });
+      const expectedUpEmds =
+        upgradeEval.upgradeEmdNumbers.length > 0
+          ? upgradeEval.upgradeEmdNumbers
+          : undefined;
+      if (
+        nextPax.upgradeCompliance !== upgradeEval.upgradeCompliance ||
+        JSON.stringify(nextPax.upgradeEmdNumbers || []) !==
+          JSON.stringify(expectedUpEmds || []) ||
+        nextPax.upgradeNonComplianceReason !==
+          upgradeEval.upgradeNonComplianceReason
+      ) {
+        paxChanged = true;
+        nextPax = {
+          ...nextPax,
+          upgradeCompliance: upgradeEval.upgradeCompliance,
+          upgradeEmdNumbers: expectedUpEmds,
+          upgradeNonComplianceReason: upgradeEval.upgradeNonComplianceReason,
+        };
+      }
+
       if (paxChanged) {
         flightChanged = true;
         changed = true;
@@ -2209,39 +3108,61 @@ export function hydrateManifestResult(
     const passengers = flight.passengers.map(enrichPax);
     const businessPassengers = passengers.filter((p) => p.cabinClass === "C");
     const economyPassengers = passengers.filter((p) => p.cabinClass === "Y");
-    const stats = computeFlightStatisticalFields(
-      passengers,
-      businessPassengers,
-      economyPassengers
-    );
 
-    const statsMismatch =
-      flight.grandTotals?.passengersCount !== stats.grandTotals.passengersCount ||
-      flight.businessTotals?.passengersCount !== stats.businessTotals.passengersCount ||
-      flight.economyTotals?.passengersCount !== stats.economyTotals.passengersCount ||
-      flight.grandTotals?.bagsCount !== stats.grandTotals.bagsCount ||
-      flight.grandTotals?.totalWeight !== stats.grandTotals.totalWeight ||
-      flight.baggageMissingWeightCount !== stats.baggageMissingWeightCount ||
-      flight.baggageUncoveredDeviationsCount !== stats.baggageUncoveredDeviationsCount ||
-      flight.baggageCoveredDeviationsCount !== stats.baggageCoveredDeviationsCount ||
-      flight.emdCount !== stats.emdCount ||
-      flight.ffCount !== stats.ffCount ||
-      flight.fqtvCount !== stats.fqtvCount ||
-      flight.webCheckinCount !== stats.webCheckinCount;
-
-    if (!flightChanged && !statsMismatch) {
-      return flight;
-    }
-
-    changed = true;
     return {
-      ...flight,
+      flight,
+      flightChanged,
       passengers,
       businessPassengers,
       economyPassengers,
-      ...stats,
     };
   });
+
+  const priorKeysMap = buildPriorFlightPaxKeysMap(
+    prelimFlights.map((p) => ({ ...p.flight, passengers: p.passengers }))
+  );
+
+  const hydratedFlights = prelimFlights.map(
+    ({ flight, flightChanged, passengers, businessPassengers, economyPassengers }) => {
+      const stats = computeFlightStatisticalFields(
+        passengers,
+        businessPassengers,
+        economyPassengers,
+        flight,
+        priorKeysMap.get(flight.id)
+      );
+
+      const statsMismatch =
+        flight.grandTotals?.passengersCount !== stats.grandTotals.passengersCount ||
+        flight.businessTotals?.passengersCount !== stats.businessTotals.passengersCount ||
+        flight.economyTotals?.passengersCount !== stats.economyTotals.passengersCount ||
+        flight.grandTotals?.bagsCount !== stats.grandTotals.bagsCount ||
+        flight.grandTotals?.totalWeight !== stats.grandTotals.totalWeight ||
+        flight.baggageMissingWeightCount !== stats.baggageMissingWeightCount ||
+        flight.baggageUncoveredDeviationsCount !== stats.baggageUncoveredDeviationsCount ||
+        flight.baggageCoveredDeviationsCount !== stats.baggageCoveredDeviationsCount ||
+        flight.emdCount !== stats.emdCount ||
+        flight.ffCount !== stats.ffCount ||
+        flight.fqtvCount !== stats.fqtvCount ||
+        flight.etoCount !== stats.etoCount ||
+        flight.webCheckinCount !== stats.webCheckinCount ||
+        flight.upgradeUncoveredCount !== stats.upgradeUncoveredCount ||
+        flight.upgradeCoveredEmdCount !== stats.upgradeCoveredEmdCount;
+
+      if (!flightChanged && !statsMismatch) {
+        return flight;
+      }
+
+      changed = true;
+      return {
+        ...flight,
+        passengers,
+        businessPassengers,
+        economyPassengers,
+        ...stats,
+      };
+    }
+  );
 
   const expectedTotalPassengers = hydratedFlights.reduce(
     (sum, f) => sum + f.grandTotals.passengersCount,
@@ -2256,15 +3177,32 @@ export function hydrateManifestResult(
     0
   );
   const expectedTotalWebCheckin = hydratedFlights.reduce(
-    (sum, f) => sum + getFlightWebCheckinCount(f),
+    (sum, f) => sum + getFlightWebCheckinCount(f, priorKeysMap.get(f.id)),
     0
   );
+  const expectedUniqueEmds = new Set<string>();
+  for (const f of hydratedFlights) {
+    for (const p of f.passengers) {
+      for (const e of p.emdNumbers || []) {
+        const clean = (e || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+        if (clean) expectedUniqueEmds.add(clean);
+      }
+      for (const anc of p.ancillaries || []) {
+        if (anc.emdNumber) {
+          const clean = anc.emdNumber.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+          if (clean) expectedUniqueEmds.add(clean);
+        }
+      }
+    }
+  }
+  const expectedTotalEmds = expectedUniqueEmds.size;
 
   if (
     !changed &&
     result.totalPassengers === expectedTotalPassengers &&
     result.totalBusinessPassengers === expectedTotalBusiness &&
     result.totalEconomyPassengers === expectedTotalEconomy &&
+    result.totalEmds === expectedTotalEmds &&
     result.totalWebCheckin === expectedTotalWebCheckin
   ) {
     return result;
@@ -2290,13 +3228,58 @@ export function hydrateManifestResult(
       (sum, f) => sum + (f.baggageMissingWeightCount || 0),
       0
     ),
-    totalEmds: hydratedFlights.reduce((sum, f) => sum + f.emdCount, 0),
+    totalEmds: expectedTotalEmds,
     totalLoyaltyCount: hydratedFlights.reduce(
       (sum, f) => sum + f.ffCount + f.fqtvCount,
       0
     ),
     totalWebCheckin: expectedTotalWebCheckin,
   };
+}
+
+/**
+ * Builds standard Enhanced Manifest filename: e.g. KP023-01DEC26 FNA.txt
+ */
+export function formatEnhancedManifestFilename(flight: ManifestFlight): string {
+  const airline = (flight.airline || "KP").trim().toUpperCase();
+  const numClean = String(flight.flightNumber || "")
+    .trim()
+    .toUpperCase()
+    .replace(/^KP\s*/i, "")
+    .replace(/^0+(?=\d)/, "");
+  const numPadded = numClean.padStart(3, "0");
+  const dcsDate = normalizeDcsFlightDate(flight.date);
+  const year = (flight.extractedYear || "26").trim();
+  const origin = (flight.origin || "").trim().toUpperCase();
+  return `${airline}${numPadded}-${dcsDate}${year} ${origin}.txt`;
+}
+
+function resolveRegistrationFromStatusDetails(
+  flight: ManifestFlight,
+  details?: FlightStatusDetail[]
+): string {
+  if (!details || details.length === 0) return "";
+  const normFn = (flight.flightNumber || "")
+    .trim()
+    .toUpperCase()
+    .replace(/^KP\s*/i, "")
+    .replace(/^0+/, "");
+  const normDate = normalizeDcsFlightDate(flight.date);
+  const normOrigin = (flight.origin || "").trim().toUpperCase();
+  if (!normFn || !normDate || !normOrigin) return "";
+
+  const exact = details.find((d) => {
+    const dFn = (d.flightNumber || "")
+      .trim()
+      .toUpperCase()
+      .replace(/^KP\s*/i, "")
+      .replace(/^0+/, "");
+    const dDate = normalizeDcsFlightDate(d.date);
+    const dOrigin = (d.origin || "").trim().toUpperCase();
+    return dFn === normFn && dDate === normDate && dOrigin === normOrigin;
+  });
+
+  return (exact?.registration || "").trim().toUpperCase();
 }
 
 /**
@@ -2308,9 +3291,57 @@ function padDotLeft(value: string | number, width: number): string {
   return ".".repeat(width - s.length) + s;
 }
 
+function resolveEnhancedPassengerBags(
+  pax: ManifestPassenger,
+  bagDetailsMap?: Record<string, PnrBagCheckinRecord>
+): {
+  bags: { tag: string; weight: number }[];
+  totalWeight: number;
+  totalCount: number;
+} {
+  const pnrKey = (pax.pnr || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const pnrRecord = pnrKey && bagDetailsMap ? bagDetailsMap[pnrKey] : undefined;
+  const pnrBagWeightsByTag = new Map<string, number>();
+  if (pnrRecord?.allBags) {
+    for (const pb of pnrRecord.allBags) {
+      if (pb.tag && pb.weight !== null && pb.weight !== undefined && pb.weight > 0) {
+        pnrBagWeightsByTag.set(pb.tag.trim(), pb.weight);
+      }
+    }
+  }
+
+  const rawBags = pax.bags || [];
+  const resolvedBags = rawBags.map((b) => {
+    let w = b.weight > 0 ? b.weight : 0;
+    if (w <= 0) {
+      const fromBt = pnrBagWeightsByTag.get((b.tag || "").trim());
+      if (fromBt && fromBt > 0) {
+        w = fromBt;
+      } else if (rawBags.length === 1 && pax.totalBagWeight > 0) {
+        w = pax.totalBagWeight;
+      }
+    }
+    return {
+      tag: b.tag,
+      weight: w,
+    };
+  });
+
+  const sumWeights = resolvedBags.reduce((s, b) => s + b.weight, 0);
+  const totalWeight = sumWeights > 0 ? sumWeights : pax.totalBagWeight;
+  const totalCount = Math.max(getEffectiveBagsCount(pax), resolvedBags.length);
+
+  return {
+    bags: resolvedBags,
+    totalWeight,
+    totalCount,
+  };
+}
+
 function formatEnhancedPassengerRows(
   passengers: ManifestPassenger[],
-  excludeUnboarded: boolean
+  excludeUnboarded: boolean,
+  bagDetailsMap?: Record<string, PnrBagCheckinRecord>
 ): { lines: string[]; totals: ManifestCabinTotals } {
   const included = excludeUnboarded
     ? passengers.filter((p) => isPassengerWithSeat(p))
@@ -2339,22 +3370,31 @@ function formatEnhancedPassengerRows(
     // SEAT: 3 chars dot-left-padded -> ".2L" or "19L" or "..."
     const seatCol = pax.seat ? padDotLeft(pax.seat, 3) : "...";
 
+    const hydratedBags = resolveEnhancedPassengerBags(pax, bagDetailsMap);
+
     // BAGS: 3 chars dot-left-padded -> "..2", "..0"
-    const actualBagsCount = getEffectiveBagsCount(pax);
-    const bagsCol = padDotLeft(actualBagsCount, 3);
+    const bagsCol = padDotLeft(hydratedBags.totalCount, 3);
 
     // WEIGHT: 6 chars dot-left-padded -> "....46" or "......" if 0 bags or missing weight
     const weightCol =
-      pax.totalBagWeight > 0
-        ? padDotLeft(pax.totalBagWeight, 6)
+      hydratedBags.totalWeight > 0
+        ? padDotLeft(hydratedBags.totalWeight, 6)
         : "......";
 
-    // BAGTAG: 10 chars -> bag 1 tag or ".........."
-    const bagTagCol = pax.bags[0]?.tag
-      ? pax.bags[0].tag.slice(0, 10).padStart(10, ".")
-      : "..........";
+    // BAGTAG: 13 chars -> bag 1 TAG.WEIGHT (e.g. "3032019163.13") or "............."
+    const bag1 = hydratedBags.bags[0];
+    const bag1Str = bag1?.tag
+      ? bag1.weight > 0
+        ? `${bag1.tag}.${bag1.weight}`
+        : bag1.tag
+      : "";
+    const bagTagCol = bag1Str
+      ? bag1Str.length >= 13
+        ? bag1Str
+        : bag1Str.padEnd(13, ".")
+      : ".............";
 
-    // TKT#: 13 chars -> ticketNumber or "............." (Paper ticket shows dots like KP_13-11-2026 line 100)
+    // TKT#: 13 chars -> ticketNumber or "............."
     const rawTkt =
       pax.ticket && !pax.ticket.isPaperTicket ? pax.ticket.ticketNumber : "";
     const tktCol = rawTkt
@@ -2390,14 +3430,34 @@ function formatEnhancedPassengerRows(
       ? "CHD."
       : "....";
 
-    const row = `${seqCol} ${nameCol}/${typeCol}/${seatCol}/${bagsCol}/${weightCol}/${bagTagCol}/${tktCol}/${inFltCol}/${trOrgCol}/${otFltCol}/${fDstCol}/${specialCol}`;
+    // INF: 13 chars -> infant ticket number or "............."
+    const rawInfTkt =
+      pax.infant?.ticket && !pax.infant.ticket.isPaperTicket
+        ? pax.infant.ticket.ticketNumber
+        : "";
+    const infTktCol = rawInfTkt
+      ? rawInfTkt.slice(0, 13).padStart(13, ".")
+      : ".............";
+
+    // FF: 14 chars -> KP FF or partner FQTV or ".............."
+    const rawFf = pax.kpFrequentFlyer?.number
+      ? `KP${pax.kpFrequentFlyer.number}${pax.kpFrequentFlyer.tier || ""}`
+      : pax.partnerFrequentFlyer?.number
+      ? `${pax.partnerFrequentFlyer.carrier || ""}${pax.partnerFrequentFlyer.number}`
+      : "";
+    const cleanFf = rawFf.replace(/\s+/g, "").toUpperCase();
+    const ffCol = cleanFf
+      ? cleanFf.slice(0, 14).padEnd(14, ".")
+      : "..............";
+
+    const row = `${seqCol} ${nameCol}/${typeCol}/${seatCol}/${bagsCol}/${weightCol}/${bagTagCol}/${tktCol}/${inFltCol}/${trOrgCol}/${otFltCol}/${fDstCol}/${specialCol}/${infTktCol}/${ffCol}`;
     lines.push(row);
 
-    // Extra baggage lines (. + 33 spaces + TAG.WEIGHT)
-    for (let bIdx = 1; bIdx < pax.bags.length; bIdx++) {
-      const b = pax.bags[bIdx];
+    // Extra baggage lines aligned under BAGTAG column (. + 35 spaces + TAG.WEIGHT)
+    for (let bIdx = 1; bIdx < hydratedBags.bags.length; bIdx++) {
+      const b = hydratedBags.bags[bIdx];
       lines.push(
-        `.                                 ${b.tag}${b.hasMissingWeight || b.weight <= 0 ? "" : `.${b.weight}`}`
+        `.${" ".repeat(35)}${b.tag}${b.weight <= 0 ? "" : `.${b.weight}`}`
       );
     }
   }
@@ -2433,7 +3493,12 @@ function formatEnhancedTotalsLines(totals: ManifestCabinTotals, includeHeader = 
  */
 export function generateEnhancedManifestText(
   flight: ManifestFlight,
-  options?: { excludeUnboarded?: boolean }
+  options?: {
+    excludeUnboarded?: boolean;
+    registration?: string;
+    flightStatusDetails?: FlightStatusDetail[];
+    bagDetailsMap?: Record<string, PnrBagCheckinRecord>;
+  }
 ): string {
   const excludeUnboarded = options?.excludeUnboarded ?? true;
   const lines: string[] = [];
@@ -2442,18 +3507,27 @@ export function generateEnhancedManifestText(
   const dateWithYear = `${flight.date}${flight.extractedYear || "26"}`;
   const embarkPadded = (flight.origin || "...").padEnd(13, " ");
   const dest = flight.primaryDestination || "...";
+  const resolvedReg =
+    (options?.registration || "").trim().toUpperCase() ||
+    resolveRegistrationFromStatusDetails(flight, options?.flightStatusDetails);
+  const regDisplay = resolvedReg ? resolvedReg.slice(0, 10) : ".......";
+  const regField = regDisplay.padEnd(15, " ");
 
   lines.push("ENHANCED PASSENGER MANIFEST");
   lines.push(`FLIGHT: ${flight.airline} ${fltNumPadded}             DATE: ${dateWithYear}`);
-  lines.push(`A/C REG. .......        PT.OF EMBARKATION: ${embarkPadded}PT.OF DEST: ${dest}`);
-  lines.push("-".repeat(80));
-  lines.push("LNAME/FNAME/TYPE/SEAT/BAGS/WEIGHT/BAGTAG/TKT#/IN.FLT/TR.ORG/OT.FLT/F.DST/SPECIAL");
+  lines.push(`A/C REG. ${regField}PT.OF EMBARKATION: ${embarkPadded}PT.OF DEST: ${dest}`);
+  lines.push("-".repeat(122));
+  lines.push("LNAME/FNAME/TYPE/SEAT/BAGS/WEIGHT/BAGTAG/TKT#/IN.FLT/TR.ORG/OT.FLT/F.DST/SPECIAL/INF/FF");
   lines.push("");
 
   // C CLASS
   lines.push("C CLASS");
   lines.push("");
-  const cResult = formatEnhancedPassengerRows(flight.businessPassengers, excludeUnboarded);
+  const cResult = formatEnhancedPassengerRows(
+    flight.businessPassengers,
+    excludeUnboarded,
+    options?.bagDetailsMap
+  );
   lines.push(...cResult.lines);
   lines.push("");
   lines.push("");
@@ -2464,7 +3538,11 @@ export function generateEnhancedManifestText(
   // Y CLASS
   lines.push("Y CLASS");
   lines.push("");
-  const yResult = formatEnhancedPassengerRows(flight.economyPassengers, excludeUnboarded);
+  const yResult = formatEnhancedPassengerRows(
+    flight.economyPassengers,
+    excludeUnboarded,
+    options?.bagDetailsMap
+  );
   lines.push(...yResult.lines);
   lines.push("");
   lines.push("");
@@ -2485,7 +3563,7 @@ export function generateEnhancedManifestText(
   };
 
   lines.push(`TOTALS PASSENGERS: ${grandTotals.passengersCount}`);
-  lines.push("-".repeat(80));
+  lines.push("-".repeat(122));
   lines.push("TOTALS:   MALE  FEMALE  UNKNOWN  CHILD  INFANT  BAGS    WEIGHT");
   lines.push(...formatEnhancedTotalsLines(grandTotals, false));
   lines.push("");
@@ -2498,11 +3576,15 @@ export function generateEnhancedManifestText(
 
 export function generateAllEnhancedManifestsText(
   flights: ManifestFlight[],
-  options?: { excludeUnboarded?: boolean }
+  options?: {
+    excludeUnboarded?: boolean;
+    flightStatusDetails?: FlightStatusDetail[];
+    bagDetailsMap?: Record<string, PnrBagCheckinRecord>;
+  }
 ): string {
   return flights
     .map((flight) => generateEnhancedManifestText(flight, options))
-    .join("\r\n" + "=".repeat(80) + "\r\n\r\n");
+    .join("\r\n" + "=".repeat(122) + "\r\n\r\n");
 }
 
 export function downloadTextFile(filename: string, content: string): void {
@@ -2524,16 +3606,15 @@ export function exportManifestToExcel(
 ): void {
   const wb = XLSX.utils.book_new();
   const isEn = language === "en";
+  const priorKeysMap = buildPriorFlightPaxKeysMap(flights);
 
   if (isEn) {
     const flightsSummaryRows = flights.map((f) => {
       const noShowCount = f.passengers.filter(isPassengerNoShow).length;
       const unseatedCount = f.passengers.length - f.grandTotals.passengersCount;
-      const wbCount = getFlightWebCheckinCount(f);
-      const wbPct =
-        f.grandTotals.passengersCount > 0
-          ? Number(((wbCount / f.grandTotals.passengersCount) * 100).toFixed(1))
-          : 0;
+      const wbStats = getFlightLocalWebCheckinStats(f, priorKeysMap.get(f.id));
+      const wbCount = wbStats.webCheckinCount;
+      const wbPct = wbStats.webCheckinRatePct;
       return {
         "Flight": `${f.airline} ${f.flightNumber}`,
         "Date": f.date,
@@ -2632,9 +3713,25 @@ export function exportManifestToExcel(
         "Outbound Flight": p.outboundFlight
           ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber} ${p.outboundFlight.destination} ETD${p.outboundFlight.time}`
           : "-",
-        "Ticket No.": p.ticket?.ticketNumber || "-",
+        "PNR": p.pnr || "-",
+        "Ticket No.": p.ticket?.paperTicketNumber || p.ticket?.ticketNumber || "-",
+        "Ticket Type": isPassengerPaperTicket(p) ? "TKT (Paper)" : p.ticket ? "ET" : "NO ET",
         "Coupon": p.ticket?.couponNumber || "-",
+        "Ticket Class": p.ticket?.bookingClass || "-",
+        "Class Audit": [
+          p.classDiscrepancy || "",
+          ...(p.cmSectorFlags || []),
+        ]
+          .filter(Boolean)
+          .join(" / ") || "-",
+        "Upgrade Compliance":
+          p.upgradeCompliance === "NON_CONFORME"
+            ? "NON-COMPLIANT (UP without EMD)"
+            : p.upgradeCompliance === "COUVERT_EMD"
+            ? `Covered by UP EMD (${(p.upgradeEmdNumbers || []).join(", ")})`
+            : "-",
         "Ticket Status": p.ticket?.status || "-",
+        "CM Comments": p.cmRemarks.join(" | ") || "-",
         "Edit Codes": p.editCodes.join(" "),
       }))
     );
@@ -2693,11 +3790,9 @@ export function exportManifestToExcel(
   const flightsSummaryRows = flights.map((f) => {
     const noShowCount = f.passengers.filter(isPassengerNoShow).length;
     const unseatedCount = f.passengers.length - f.grandTotals.passengersCount;
-    const wbCount = getFlightWebCheckinCount(f);
-    const wbPct =
-      f.grandTotals.passengersCount > 0
-        ? Number(((wbCount / f.grandTotals.passengersCount) * 100).toFixed(1))
-        : 0;
+    const wbStats = getFlightLocalWebCheckinStats(f, priorKeysMap.get(f.id));
+    const wbCount = wbStats.webCheckinCount;
+    const wbPct = wbStats.webCheckinRatePct;
     return {
       "Vol": `${f.airline} ${f.flightNumber}`,
       "Date": f.date,
@@ -2792,9 +3887,25 @@ export function exportManifestToExcel(
       "Vol Sortant": p.outboundFlight
         ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber} ${p.outboundFlight.destination} ETD${p.outboundFlight.time}`
         : "-",
-      "N° Billet": p.ticket?.ticketNumber || "-",
+      "PNR": p.pnr || "-",
+      "N° Billet": p.ticket?.paperTicketNumber || p.ticket?.ticketNumber || "-",
+      "Type Billet": isPassengerPaperTicket(p) ? "TKT (Papier)" : p.ticket ? "ET" : "NO ET",
       "Coupon": p.ticket?.couponNumber || "-",
+      "Classe Billet": p.ticket?.bookingClass || "-",
+      "Audit Classe": [
+        p.classDiscrepancy || "",
+        ...(p.cmSectorFlags || []),
+      ]
+        .filter(Boolean)
+        .join(" / ") || "-",
+      "Conformité Upgrade":
+        p.upgradeCompliance === "NON_CONFORME"
+          ? "NON CONFORME (UP sans EMD)"
+          : p.upgradeCompliance === "COUVERT_EMD"
+          ? `Couvert EMD UP (${(p.upgradeEmdNumbers || []).join(", ")})`
+          : "-",
       "Statut Billet": p.ticket?.status || "-",
+      "Commentaires CM": p.cmRemarks.join(" | ") || "-",
       "Edit Codes": p.editCodes.join(" "),
     }))
   );
@@ -2842,4 +3953,277 @@ export function exportManifestToExcel(
   }
 
   XLSX.writeFile(wb, filename);
+}
+
+/**
+ * Normalizes multi-leg journey segments sequentially:
+ * 1) Through-flight shared destination (e.g. KP 23 FNA->LFW followed by KP 23 ACC->LFW
+ *    becomes KP 23 FNA->ACC followed by KP 23 ACC->LFW).
+ * 2) Repeated hub origin (e.g. KP 20 LFW->LOS followed by KP 20 LFW->ACC
+ *    becomes KP 20 LFW->LOS followed by KP 20 LOS->ACC).
+ */
+export function normalizeChainedJourneySegments<
+  T extends {
+    origin: string;
+    destination: string;
+    flightLabel?: string;
+    date?: string;
+    time?: string;
+    isTransit?: boolean;
+  }
+>(segments: T[]): T[] {
+  if (!segments || segments.length === 0) return [];
+
+  const normFlightKey = (label?: string): string =>
+    (label || "").toUpperCase().replace(/\s+/g, "").replace(/0+(?=\d)/, "");
+
+  // Step 0: Normalize codes and deduplicate identical (origin, destination, flight) legs
+  const list: T[] = [];
+  const seenExact = new Set<string>();
+  for (const rawSeg of segments) {
+    const o = (rawSeg.origin || "").trim().toUpperCase();
+    const d = (rawSeg.destination || "").trim().toUpperCase();
+    if (!o || !d || o === d) continue;
+    const fk = normFlightKey(rawSeg.flightLabel);
+    const exactKey = `${o}|${d}|${fk}`;
+    if (seenExact.has(exactKey)) continue;
+    seenExact.add(exactKey);
+    list.push({
+      ...rawSeg,
+      origin: o,
+      destination: d,
+    });
+  }
+
+  const sameFlight = (a?: T, b?: T): boolean => {
+    const fa = normFlightKey(a?.flightLabel);
+    const fb = normFlightKey(b?.flightLabel);
+    return Boolean(fa && fb && fa === fb);
+  };
+
+  // Reorder same-origin groups when a connecting hub appears first
+  for (let i = 0; i < list.length - 1; i++) {
+    const a = list[i];
+    const b = list[i + 1];
+    if (
+      a.origin === b.origin &&
+      a.destination !== b.destination &&
+      normFlightKey(a.flightLabel) === normFlightKey(b.flightLabel)
+    ) {
+      const aFeedsNext = list.slice(i + 2).some((later) => later.origin === a.destination);
+      const bFeedsNext = list.slice(i + 2).some((later) => later.origin === b.destination);
+      if (aFeedsNext && !bFeedsNext) {
+        list[i] = b;
+        list[i + 1] = a;
+      }
+    }
+  }
+
+  // Drop redundant through-flight summary leg if explicit intermediate legs already exist for that same flight
+  // e.g. [KP 46 LFW->NIM, KP 46 LFW->OUA, KP 46 NIM->OUA] -> drop LFW->OUA
+  const filteredList: T[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const cur = list[i];
+    const curFk = normFlightKey(cur.flightLabel);
+    const hasSplitLegs = list.some(
+      (other, j) =>
+        j !== i &&
+        normFlightKey(other.flightLabel) === curFk &&
+        other.origin === cur.origin &&
+        other.destination !== cur.destination &&
+        list.some(
+          (cont, k) =>
+            k !== i &&
+            k !== j &&
+            normFlightKey(cont.flightLabel) === curFk &&
+            cont.origin === other.destination &&
+            cont.destination === cur.destination
+        )
+    );
+    if (!hasSplitLegs) {
+      filteredList.push(cur);
+    }
+  }
+
+  // Pass 1 (Through-flight forward destination split):
+  // If seg[i] (e.g. KP 46 LFW->OUA) and a subsequent seg[j] (e.g. KP 46 NIM->OUA) end at the same
+  // through-destination `OUA` while `seg[j].origin` (`NIM`) is an intermediate stop on the
+  // same flight (or consecutive leg), split `seg[i].destination` to `seg[j].origin` (`LFW->NIM`).
+  for (let i = 0; i < filteredList.length - 1; i++) {
+    const cur = filteredList[i];
+    for (let j = i + 1; j < filteredList.length; j++) {
+      const nxt = filteredList[j];
+      if (
+        cur.origin &&
+        cur.destination &&
+        nxt.origin &&
+        nxt.destination &&
+        cur.destination === nxt.destination &&
+        cur.origin !== nxt.origin &&
+        nxt.origin !== cur.destination &&
+        (sameFlight(cur, nxt) || !cur.flightLabel || !nxt.flightLabel)
+      ) {
+        filteredList[i] = {
+          ...cur,
+          destination: nxt.origin,
+        };
+        break;
+      }
+    }
+  }
+
+  const originsFollowing = new Set<string>();
+  for (const seg of filteredList) {
+    if (seg.origin) originsFollowing.add(seg.origin);
+  }
+
+  // Pass 2 (Same-origin repeated hub chaining & exact dedup)
+  const normalized: T[] = [];
+  let prevOrig = "";
+  let prevDest = "";
+
+  for (let idx = 0; idx < filteredList.length; idx++) {
+    const seg = filteredList[idx];
+    let o = seg.origin;
+    const d = seg.destination;
+    if (!o || !d) {
+      normalized.push(seg);
+      continue;
+    }
+
+    if (
+      prevDest &&
+      o !== prevDest &&
+      o === prevOrig &&
+      d !== prevDest &&
+      (sameFlight(normalized[normalized.length - 1], seg) || !originsFollowing.has(o))
+    ) {
+      o = prevDest;
+    }
+
+    if (o === d) continue;
+
+    const lastNorm = normalized[normalized.length - 1];
+    if (
+      lastNorm &&
+      lastNorm.origin === o &&
+      lastNorm.destination === d &&
+      normFlightKey(lastNorm.flightLabel) === normFlightKey(seg.flightLabel)
+    ) {
+      continue;
+    }
+
+    normalized.push({
+      ...seg,
+      origin: o,
+      destination: d,
+    });
+    prevOrig = o;
+    prevDest = d;
+  }
+
+  return normalized;
+}
+
+export function buildCleanStationChain(
+  segments: {
+    origin: string;
+    destination: string;
+    date?: string;
+    time?: string;
+    timeAirport?: string;
+    extractedYear?: string;
+    flightLabel?: string;
+    isTransit?: boolean;
+  }[]
+): string[] {
+  if (!segments || segments.length === 0) return [];
+
+  const getRefAirportForTime = (seg: (typeof segments)[number]): string => {
+    if (seg.timeAirport) return seg.timeAirport;
+    if (/^(?:ETA|ATA|SKD)\b/i.test((seg.time || "").trim())) {
+      return seg.destination;
+    }
+    return seg.origin;
+  };
+
+  const sorted = [...segments].sort((a, b) => {
+    const da = (a.date || "").trim();
+    const db = (b.date || "").trim();
+    const oa = da ? getDcsFlightDateSortOrder(da, a.extractedYear) : 0;
+    const ob = db ? getDcsFlightDateSortOrder(db, b.extractedYear) : 0;
+    const utcCmp = compareChronologicalPointsUtc(
+      {
+        date: da || undefined,
+        time: a.time,
+        airportCode: getRefAirportForTime(a),
+        extractedYear: a.extractedYear,
+        dateSortOrder: oa || undefined,
+      },
+      {
+        date: db || undefined,
+        time: b.time,
+        airportCode: getRefAirportForTime(b),
+        extractedYear: b.extractedYear,
+        dateSortOrder: ob || undefined,
+      }
+    );
+    if (utcCmp !== 0) return utcCmp;
+
+    const aOrig = (a.origin || "").trim().toUpperCase();
+    const aDest = (a.destination || "").trim().toUpperCase();
+    const bOrig = (b.origin || "").trim().toUpperCase();
+    const bDest = (b.destination || "").trim().toUpperCase();
+    if (aDest && bOrig && aDest === bOrig && bDest !== aOrig) return -1;
+    if (bDest && aOrig && bDest === aOrig && aDest !== bOrig) return 1;
+    if (aDest && bDest && aDest === bDest && aOrig !== bOrig) {
+      if (!a.isTransit && b.isTransit) return -1;
+      if (a.isTransit && !b.isTransit) return 1;
+    }
+    return 0;
+  });
+
+  const chained = normalizeChainedJourneySegments(sorted);
+
+  const stations: string[] = [];
+  for (const seg of chained) {
+    const o = (seg.origin || "").trim().toUpperCase();
+    const d = (seg.destination || "").trim().toUpperCase();
+    if (!o || !d || o === d) continue;
+
+    if (stations.length === 0) {
+      stations.push(o, d);
+    } else {
+      const last = stations[stations.length - 1];
+      if (last === o) {
+        stations.push(d);
+      } else {
+        const origIdx = stations.indexOf(o);
+        const destIdx = stations.indexOf(d);
+        if (origIdx >= 0) {
+          stations.splice(origIdx + 1);
+          if (!stations.includes(d)) stations.push(d);
+        } else if (destIdx > 0) {
+          // Through-flight intermediate stop: `o -> d` shares `d` with an earlier leg (`LFW -> OUA` + `NIM -> OUA`).
+          // Insert `o` immediately BEFORE `d` (`LFW -> NIM -> OUA`) rather than appending after `d`.
+          stations.splice(destIdx, 0, o);
+        } else {
+          if (!stations.includes(o)) stations.push(o);
+          if (!stations.includes(d)) stations.push(d);
+        }
+      }
+    }
+  }
+
+  const cleaned: string[] = [];
+  for (const s of stations) {
+    const existingIdx = cleaned.indexOf(s);
+    if (existingIdx >= 0) {
+      cleaned.splice(existingIdx + 1);
+    } else {
+      cleaned.push(s);
+    }
+  }
+
+  return cleaned.length >= 2 ? cleaned : (chained[0] ? [chained[0].origin, chained[0].destination] : []);
 }

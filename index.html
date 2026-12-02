@@ -11,9 +11,103 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem("asky_app_theme") === "dark") {
+            document.documentElement.classList.add("dark");
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      #asky-boot-loader {
+        min-height: 100vh;
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        background-color: #faf7f2;
+        color: #321b0a;
+        font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+      }
+      html.dark #asky-boot-loader {
+        background-color: #140b05;
+        color: #faf7f2;
+      }
+      .asky-boot-ring-wrap {
+        position: relative;
+        width: 60px;
+        height: 60px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .asky-boot-ring-outer {
+        position: absolute;
+        inset: 0;
+        border-radius: 9999px;
+        border: 3px solid #e6d7c3;
+        border-top-color: #e89c1d;
+        border-right-color: #4c2812;
+        animation: asky-spin 0.85s linear infinite;
+      }
+      html.dark .asky-boot-ring-outer {
+        border-color: #4c2812;
+        border-top-color: #f7ba42;
+        border-right-color: #e89c1d;
+      }
+      .asky-boot-ring-inner {
+        position: absolute;
+        inset: 9px;
+        border-radius: 9999px;
+        border: 2.5px solid transparent;
+        border-bottom-color: #e89c1d;
+        border-left-color: #8c5214;
+        animation: asky-spin-rev 1.05s linear infinite;
+      }
+      html.dark .asky-boot-ring-inner {
+        border-bottom-color: #f7ba42;
+        border-left-color: #decab1;
+      }
+      .asky-boot-dot {
+        width: 12px;
+        height: 12px;
+        border-radius: 9999px;
+        background-color: #e89c1d;
+        box-shadow: 0 0 10px rgba(232, 156, 29, 0.55);
+      }
+      .asky-boot-label {
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.01em;
+        opacity: 0.9;
+      }
+      @keyframes asky-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @keyframes asky-spin-rev {
+        to {
+          transform: rotate(-360deg);
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="asky-boot-loader" role="status" aria-label="Chargement">
+        <div class="asky-boot-ring-wrap">
+          <div class="asky-boot-ring-outer"></div>
+          <div class="asky-boot-ring-inner"></div>
+          <div class="asky-boot-dot"></div>
+        </div>
+        <div class="asky-boot-label">ASKY Airlines · Chargement...</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

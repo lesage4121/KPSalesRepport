@@ -1,4 +1,7 @@
-
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
 import React, { useEffect, useMemo, useState } from "react";
 import {
@@ -36,15 +39,26 @@ import {
 import { resolveFlightStatusDetail } from "../../utils/flightStatusParser";
 import {
   buildPriorFlightPaxKeys,
+  evaluateClassDiscrepancy,
+  evaluateUpgradeCompliance,
   extractInfantFromRawLines,
+  extractPnrFromRawLines,
   getDcsFlightDateSortOrder,
   getEditCodeLabel,
+  getFlightLocalWebCheckinStats,
   getFlightWebCheckinCount,
   getPassengerDepartureType,
+  getSectorUgDgBadges,
+  isPassengerDowngrade,
+  isPassengerEto,
   isPassengerNoShow,
   isPassengerNoTicket,
+  isPassengerPaperTicket,
+  isPassengerUpgrade,
+  isPassengerUpgradeNonCompliant,
   isPassengerWebCheckin,
   isPassengerWithSeat,
+  isUpgradeAncillary,
   normalizeDcsFlightDate,
   PassengerDepartureType,
 } from "../../utils/manifestParser";
@@ -54,6 +68,7 @@ import {
 } from "../../utils/flightStatsExport";
 import {
   computeStationFlightEmdSummary,
+  extractUniqueEmdsFromFlights,
   formatCurrencyAmount,
   formatCurrencyTotals,
   formatEmdMonetaryWithTarget,
@@ -68,6 +83,7 @@ import { WebCheckinBadge } from "../ui/WebCheckinBadge";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { FilterOptionField } from "./FilterOptionField";
 import { useLanguage } from "../../context/LanguageContext";
+import { useAgentDirectory } from "../../utils/agentDirectory";
 
 interface ManifestFlightDetailViewProps {
   parsedResult: ManifestParseResult;
@@ -93,6 +109,16 @@ type BaggageFilter =
   | "CONFORME"
   | "ECART_NON_COUVERT"
   | "COUVERT_EMD";
+type SpecialFilter =
+  | "ALL"
+  | "UPGRADE"
+  | "UP_NON_COMPLIANT"
+  | "DOWNGRADE"
+  | "ETO"
+  | "HAS_EMD"
+  | "HAS_CM"
+  | "PAPER_TKT"
+  | "NO_TICKET";
 
 export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> = ({
   parsedResult,
@@ -104,6 +130,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
   onEditEquipment,
   onOpenEnhancedManifest,
 }) => {
+  const { resolveAgentName } = useAgentDirectory();
   const { language, locale, pick } = useLanguage();
   const [cabinFilter, setCabinFilter] = useState<CabinFilter>("BOTH");
   const [seatStatusFilter, setSeatStatusFilter] =
@@ -115,6 +142,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
   const [bookingClassFilter, setBookingClassFilter] = useState<string>("ALL");
   const [editCodeFilter, setEditCodeFilter] = useState<string>("ALL");
   const [baggageFilter, setBaggageFilter] = useState<BaggageFilter>("ALL");
+  const [specialFilter, setSpecialFilter] = useState<SpecialFilter>("ALL");
   const [destFilter, setDestFilter] = useState<string>("ALL");
   const [searchTerm, setSearchTerm] = useState("");
   const [pageSize, setPageSize] = useState<number>(25);
@@ -190,7 +218,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       };
     }
     const traveled = activeFlight.grandTotals.passengersCount;
-    const wbCount = getFlightWebCheckinCount(activeFlight);
+    const wbStats = getFlightLocalWebCheckinStats(activeFlight, priorLegPaxKeys);
     let noShow = 0;
     let noTicket = 0;
     for (const pax of activeFlight.passengers) {
@@ -205,16 +233,19 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       weight: activeFlight.grandTotals.totalWeight,
       uncoveredDeviations: activeFlight.baggageUncoveredDeviationsCount,
       missingBagWeight: activeFlight.baggageMissingWeightCount || 0,
-      emd: activeFlight.emdCount,
+      emd: extractUniqueEmdsFromFlights([activeFlight]).length,
       ff: activeFlight.ffCount,
       fqtv: activeFlight.fqtvCount,
       loyaltyTotal: activeFlight.ffCount + activeFlight.fqtvCount,
       noShow,
       noTicket,
-      wbCount,
-      wbPct: traveled > 0 ? ((wbCount / traveled) * 100).toFixed(1) : "0",
+      wbCount: wbStats.webCheckinCount,
+      wbPct:
+        wbStats.localSeatedCount > 0
+          ? wbStats.webCheckinRatePct.toFixed(1)
+          : "0",
     };
-  }, [activeFlight]);
+  }, [activeFlight, priorLegPaxKeys]);
 
   const activeFilterSummary = useMemo(() => {
     const parts: string[] = [];
@@ -225,6 +256,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     if (bookingClassFilter !== "ALL") parts.push(`${pick("Classe", "Cls")}: ${bookingClassFilter}`);
     if (editCodeFilter !== "ALL") parts.push(`Code: ${editCodeFilter}`);
     if (baggageFilter !== "ALL") parts.push(baggageFilter);
+    if (specialFilter !== "ALL") parts.push(specialFilter);
     if (destFilter !== "ALL") parts.push(`Dest: ${destFilter}`);
     if (searchTerm.trim()) parts.push(`"${searchTerm.trim()}"`);
     return parts.join(" · ");
@@ -236,6 +268,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     bookingClassFilter,
     editCodeFilter,
     baggageFilter,
+    specialFilter,
     destFilter,
     searchTerm,
     pick,
@@ -389,6 +422,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     bookingClassFilter,
     editCodeFilter,
     baggageFilter,
+    specialFilter,
     destFilter,
     searchTerm,
     pageSize,
@@ -414,6 +448,11 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
           DEP_LOCAL: 0,
           DEP_TRANSIT: 0,
           DEP_CONNECTION: 0,
+          UPGRADE: 0,
+          UP_NON_COMPLIANT: 0,
+          DOWNGRADE: 0,
+          ETO: 0,
+          HAS_CM: 0,
         },
       };
     }
@@ -434,6 +473,11 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       DEP_LOCAL: 0,
       DEP_TRANSIT: 0,
       DEP_CONNECTION: 0,
+      UPGRADE: 0,
+      UP_NON_COMPLIANT: 0,
+      DOWNGRADE: 0,
+      ETO: 0,
+      HAS_CM: 0,
     };
 
     for (const p of activeFlight.passengers) {
@@ -459,6 +503,21 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       if (p.hasInfant) counts.INF++;
       if (isPassengerWebCheckin(p)) counts.WEB_CHECKIN++;
       if (p.isOffloadedOrNoSeat) counts.NO_SEAT++;
+      if (isPassengerUpgrade(p)) counts.UPGRADE++;
+      const upStatus =
+        p.upgradeCompliance ??
+        evaluateUpgradeCompliance({
+          classDiscrepancy:
+            p.classDiscrepancy ??
+            evaluateClassDiscrepancy(p.bookingClass, p.ticket?.bookingClass),
+          cmSectorFlags: p.cmSectorFlags,
+          ancillaries: p.ancillaries || [],
+          emdNumbers: p.emdNumbers || [],
+        }).upgradeCompliance;
+      if (upStatus === "NON_CONFORME") counts.UP_NON_COMPLIANT++;
+      if (isPassengerDowngrade(p)) counts.DOWNGRADE++;
+      if (isPassengerEto(p)) counts.ETO++;
+      if ((p.cmRemarks?.length || 0) > 0) counts.HAS_CM++;
     }
 
     return {
@@ -483,6 +542,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     bookingClassFilter !== "ALL" ||
     editCodeFilter !== "ALL" ||
     baggageFilter !== "ALL" ||
+    specialFilter !== "ALL" ||
     destFilter !== "ALL" ||
     searchTerm.trim() !== "";
 
@@ -494,6 +554,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     setBookingClassFilter("ALL");
     setEditCodeFilter("ALL");
     setBaggageFilter("ALL");
+    setSpecialFilter("ALL");
     setDestFilter("ALL");
     setSearchTerm("");
   };
@@ -603,6 +664,31 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
         return false;
       }
 
+      // 5b. Filtres spéciaux (UP, DG, ETO, CM, Billet, EMD)
+      if (specialFilter === "UPGRADE" && !isPassengerUpgrade(pax)) return false;
+      if (
+        specialFilter === "UP_NON_COMPLIANT" &&
+        !isPassengerUpgradeNonCompliant(pax) &&
+        evaluateUpgradeCompliance({
+          classDiscrepancy:
+            pax.classDiscrepancy ??
+            evaluateClassDiscrepancy(pax.bookingClass, pax.ticket?.bookingClass),
+          cmSectorFlags: pax.cmSectorFlags,
+          ancillaries: pax.ancillaries || [],
+          emdNumbers: pax.emdNumbers || [],
+        }).upgradeCompliance !== "NON_CONFORME"
+      ) {
+        return false;
+      }
+      if (specialFilter === "DOWNGRADE" && !isPassengerDowngrade(pax)) return false;
+      if (specialFilter === "ETO" && !isPassengerEto(pax)) return false;
+      if (specialFilter === "HAS_CM" && (pax.cmRemarks?.length || 0) === 0) return false;
+      if (specialFilter === "HAS_EMD" && pax.emdNumbers.length === 0 && pax.ancillaries.length === 0) {
+        return false;
+      }
+      if (specialFilter === "PAPER_TKT" && !isPassengerPaperTicket(pax)) return false;
+      if (specialFilter === "NO_TICKET" && !isPassengerNoTicket(pax)) return false;
+
       // 6. Recherche texte libre
       if (!q) return true;
       const infantFallback =
@@ -612,12 +698,19 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
           bookingClass: pax.bookingClass,
           route: `${activeFlight.origin}${pax.destination}`,
         });
+      const resolvedPnr = pax.pnr || extractPnrFromRawLines(pax.rawLines) || "";
       const haystack = [
         pax.fullNameDisplay,
         pax.seat,
         pax.destination,
         pax.baggageDestination,
         pax.bookingClass,
+        pax.ticket?.bookingClass || "",
+        isPassengerUpgrade(pax) ? "up upgrade ug" : "",
+        isPassengerDowngrade(pax) ? "dg downgrade" : "",
+        isPassengerEto(pax) ? "eto" : "",
+        resolvedPnr,
+        pax.ticket?.paperTicketNumber || "",
         pax.ticket?.ticketNumber || "",
         infantFallback?.fullNameDisplay || "",
         infantFallback?.birthDate || "",
@@ -627,6 +720,8 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
         ...pax.bags.map((b) => b.tag),
         ...pax.emdNumbers,
         ...pax.editCodes,
+        ...(pax.cmRemarks || []),
+        ...(pax.othsRemarks || []),
       ]
         .join(" ")
         .toLowerCase();
@@ -643,6 +738,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     editCodeFilter,
     destFilter,
     baggageFilter,
+    specialFilter,
     searchTerm,
   ]);
 
@@ -667,14 +763,28 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
   const pageBusiness = paginatedPassengers.filter((p) => p.cabinClass === "C");
   const pageEconomy = paginatedPassengers.filter((p) => p.cabinClass === "Y");
 
-  const activeFlightWebCheckinCount = getFlightWebCheckinCount(activeFlight);
+  const activeFlightWebCheckinCount = getFlightWebCheckinCount(
+    activeFlight,
+    priorLegPaxKeys
+  );
   const activeFlightBizWbCount = activeFlight.businessPassengers.filter(
-    (p) => isPassengerWithSeat(p) && isPassengerWebCheckin(p)
+    (p) =>
+      isPassengerWithSeat(p) &&
+      isPassengerWebCheckin(p) &&
+      getPassengerDepartureType(p, activeFlight, priorLegPaxKeys) === "LOCAL"
   ).length;
   const activeFlightEcoWbCount = activeFlight.economyPassengers.filter(
-    (p) => isPassengerWithSeat(p) && isPassengerWebCheckin(p)
+    (p) =>
+      isPassengerWithSeat(p) &&
+      isPassengerWebCheckin(p) &&
+      getPassengerDepartureType(p, activeFlight, priorLegPaxKeys) === "LOCAL"
   ).length;
-  const filteredWbCount = orderedPassengers.filter(isPassengerWebCheckin).length;
+  const filteredWbCount = orderedPassengers.filter(
+    (p) =>
+      isPassengerWithSeat(p) &&
+      isPassengerWebCheckin(p) &&
+      getPassengerDepartureType(p, activeFlight, priorLegPaxKeys) === "LOCAL"
+  ).length;
 
   const renderRows = (rows: ManifestPassenger[]) =>
     rows.map((pax, rowIndex) => {
@@ -693,9 +803,27 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       );
       const depType = getPassengerDepartureType(pax, activeFlight, priorLegPaxKeys);
       const orderNum = String(pax.classSeq || rowIndex + 1).padStart(3, "0");
+      const resolvedPnr = pax.pnr || extractPnrFromRawLines(pax.rawLines) || "";
+      const classDiscrepancy =
+        pax.classDiscrepancy ??
+        evaluateClassDiscrepancy(pax.bookingClass, pax.ticket?.bookingClass);
+      const sectorUgDg = getSectorUgDgBadges(
+        pax,
+        activeFlight.origin,
+        pax.destination
+      );
+      const upgradeEval = evaluateUpgradeCompliance({
+        classDiscrepancy,
+        cmSectorFlags: pax.cmSectorFlags,
+        ancillaries: pax.ancillaries || [],
+        emdNumbers: pax.emdNumbers || [],
+      });
+      const isUpNonCompliant = upgradeEval.upgradeCompliance === "NON_CONFORME";
+      const isUpCovered = upgradeEval.upgradeCompliance === "COUVERT_EMD";
+      const upAncillaries = (pax.ancillaries || []).filter(isUpgradeAncillary);
 
       const rowThemeClass =
-        pax.baggageCompliance === "ECART_NON_COUVERT"
+        pax.baggageCompliance === "ECART_NON_COUVERT" || isUpNonCompliant
           ? rowIndex % 2 === 0
             ? "bg-rose-50/75 dark:bg-rose-950/35 hover:bg-rose-100/75 dark:hover:bg-rose-950/55 shadow-[inset_3px_0_0_#f43f5e]"
             : "bg-rose-100/45 dark:bg-rose-950/50 hover:bg-rose-100/80 dark:hover:bg-rose-950/65 shadow-[inset_3px_0_0_#f43f5e]"
@@ -766,11 +894,63 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                 <span className="text-[#6E472B] dark:text-[#DECAB1] font-semibold"> · Codeshare</span>
               )}
             </div>
+            {pax.cmRemarks && pax.cmRemarks.length > 0 && (
+              <div
+                className="text-[10px] font-mono text-indigo-700 dark:text-indigo-300 mt-0.5 truncate max-w-[240px]"
+                title={pax.cmRemarks.join(" | ")}
+              >
+                CM ({pax.cmRemarks.length}): {pax.cmRemarks[0]}
+              </div>
+            )}
           </td>
 
           <td className="py-3 px-3 font-mono whitespace-nowrap">
-            <div className="font-semibold text-[#321B0A] dark:text-[#FAF7F2] tabular-nums flex items-center gap-1.5">
-              <span>{pax.bookingClass} ·</span>
+            {resolvedPnr ? (
+              <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[11px] font-bold tracking-wider">
+                {resolvedPnr}
+              </span>
+            ) : (
+              <span className="text-[#8C5214]/50 dark:text-[#DECAB1]/40">—</span>
+            )}
+          </td>
+
+          <td className="py-3 px-3 font-mono whitespace-nowrap">
+            <div className="font-semibold text-[#321B0A] dark:text-[#FAF7F2] tabular-nums flex items-center gap-1.5 flex-wrap">
+              <span>{pax.bookingClass}</span>
+              {classDiscrepancy === "UP" && (
+                <span
+                  className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 font-sans text-[10px] font-bold uppercase"
+                  title={pick(
+                    `Upgrade : Résa ${pax.bookingClass} (Biz) vs Billet ${pax.ticket?.bookingClass || "?"} (Éco)`,
+                    `Upgrade: Booking ${pax.bookingClass} (Biz) vs Ticket ${pax.ticket?.bookingClass || "?"} (Eco)`
+                  )}
+                >
+                  UP{pax.ticket?.bookingClass ? ` (${pax.ticket.bookingClass})` : ""}
+                </span>
+              )}
+              {classDiscrepancy === "DG" && (
+                <span
+                  className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700 font-sans text-[10px] font-bold uppercase"
+                  title={pick(
+                    `Downgrade : Résa ${pax.bookingClass} (Éco) vs Billet ${pax.ticket?.bookingClass || "?"} (Biz)`,
+                    `Downgrade: Booking ${pax.bookingClass} (Eco) vs Ticket ${pax.ticket?.bookingClass || "?"} (Biz)`
+                  )}
+                >
+                  DG{pax.ticket?.bookingClass ? ` (${pax.ticket.bookingClass})` : ""}
+                </span>
+              )}
+              {classDiscrepancy === "ETO" && (
+                <span
+                  className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 font-sans text-[10px] font-bold uppercase"
+                  title={pick(
+                    `ETO (même cabine) : Résa ${pax.bookingClass} vs Billet ${pax.ticket?.bookingClass || "?"}`,
+                    `ETO (same cabin): Booking ${pax.bookingClass} vs Ticket ${pax.ticket?.bookingClass || "?"}`
+                  )}
+                >
+                  ETO{pax.ticket?.bookingClass ? ` (${pax.ticket.bookingClass})` : ""}
+                </span>
+              )}
+              <span>·</span>
               {isPassengerWebCheckin(pax) && <WebCheckinBadge />}
               <span>{pax.seat || pick("Sans siège", "No seat")}</span>
               {isPassengerNoShow(pax) && (
@@ -781,6 +961,18 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
             </div>
             <div className="text-[11px] text-[#6E472B] dark:text-[#DECAB1] flex items-center gap-1.5 flex-wrap">
               <span>→ {pax.destination}</span>
+              {sectorUgDg.map((flag) => (
+                <span
+                  key={flag}
+                  className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-bold uppercase ${
+                    flag === "UG"
+                      ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700"
+                      : "bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700"
+                  }`}
+                >
+                  {flag}
+                </span>
+              ))}
               <span
                 className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-bold ${
                   depType === "TRANSIT"
@@ -839,10 +1031,41 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                   {pick("Écart sans EMD", "Excess (No EMD)")}
                 </span>
               )}
+              {isUpNonCompliant && (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] text-rose-700 dark:text-rose-400 font-bold"
+                  title={upgradeEval.upgradeNonComplianceReason}
+                >
+                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                  {pick("Non-compliance UP (Sans EMD)", "Non-compliant UP (No EMD)")}
+                </span>
+              )}
+              {isUpCovered && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-indigo-700 dark:text-indigo-300 font-semibold">
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  {pick("UP couvert EMD", "UP EMD Covered")}
+                </span>
+              )}
             </div>
           </td>
 
           <td className="py-3 px-3 font-mono text-[11px]">
+            {upAncillaries.length > 0 && (
+              <div className="mb-1 flex flex-wrap gap-1">
+                {upAncillaries.map((anc, idx) => (
+                  <span
+                    key={`up-ae-${idx}`}
+                    className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-bold uppercase ${
+                      anc.emdNumber
+                        ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700"
+                        : "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-700"
+                    }`}
+                  >
+                    AE UP · {anc.route}
+                  </span>
+                ))}
+              </div>
+            )}
             {pax.emdNumbers.length > 0 && (
               <div className="space-y-0.5">
                 {pax.emdNumbers.map((rawNum) => {
@@ -869,7 +1092,11 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                             ? ` · ${detail.fopSummary}`
                             : ""}
                           {iss.issuingAgent
-                            ? ` · ${iss.issuingAgent}`
+                            ? ` · ${resolveAgentName({
+                                compositeCode: iss.issuingAgent,
+                                station: iss.issuingStation,
+                                signIn: iss.issuingAgentSignIn,
+                              })}`
                             : iss.issuingStation
                             ? ` · ${iss.issuingStation}`
                             : ""}
@@ -896,15 +1123,26 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
               </div>
             )}
             {pax.emdNumbers.length === 0 &&
+              upAncillaries.length === 0 &&
               !pax.kpFrequentFlyer &&
               !pax.partnerFrequentFlyer && <span className="text-[#8C5214]/60 dark:text-[#DECAB1]/40">—</span>}
           </td>
 
           <td className="py-3 px-3 font-mono text-[11px]">
             {pax.ticket ? (
-              <div className="text-[#321B0A] dark:text-[#FAF7F2] tabular-nums">
-                {pax.ticket.ticketNumber} · {pax.ticket.couponNumber}
-              </div>
+              isPassengerPaperTicket(pax) ? (
+                <div className="text-rose-600 dark:text-rose-400 font-bold tabular-nums">
+                  TKT {pax.ticket.paperTicketNumber || pax.ticket.ticketNumber}
+                </div>
+              ) : (
+                <div className="text-[#321B0A] dark:text-[#FAF7F2] tabular-nums">
+                  {pax.ticket.ticketNumber} · {pax.ticket.couponNumber}
+                </div>
+              )
+            ) : isPassengerPaperTicket(pax) ? (
+              <span className="text-rose-600 dark:text-rose-400 font-bold">
+                TKT ({pick("Papier", "Paper")})
+              </span>
             ) : (
               <span className="text-[#8C5214]/70 dark:text-[#DECAB1]/60 font-sans">
                 {pick("Sans billet", "No ticket")}
@@ -1006,7 +1244,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
               <span className="text-[#6E472B] dark:text-[#DECAB1]">
                 {activeFlight.grandTotals.passengersCount} pax (
                 {activeFlight.isPureEconomy
-                  ? pick(`Pure Éco ${activeFlight.configRaw}`, `All-Economy ${activeFlight.configRaw}`)
+                  ? `Y${activeFlight.economyTotals.passengersCount}`
                   : activeFlight.configRaw || `${activeFlight.businessTotals.passengersCount}C/${activeFlight.economyTotals.passengersCount}Y`}
                 )
               </span>
@@ -1086,7 +1324,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                   <option value="ALL">{pick("Toutes origines", "All origins")}</option>
                   {selectorMeta.origins.map((o) => (
                     <option key={o.code} value={o.code}>
-                      {pick("Départ", "Dep.")} {o.code} ({o.count})
+                      {o.code} ({o.count})
                     </option>
                   ))}
                 </select>
@@ -1170,7 +1408,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                         >
                           <div className="flex items-center justify-between gap-1.5 font-mono text-xs font-bold">
                             <span className="truncate">
-                              {flight.airline} {flight.flightNumber} · {pick("Départ", "Dep.")} {flight.origin}
+                              {flight.airline} {flight.flightNumber} · {flight.origin}
                               {flightReg ? (
                                 <span className={isSelected ? "text-[#F7BA42]" : "text-[#8C5214] dark:text-[#F7BA42]"}>
                                   {" "}· {flightReg}
@@ -1194,7 +1432,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                           >
                             {flight.grandTotals.passengersCount} pax (
                             {flight.isPureEconomy
-                              ? pick(`Pure Éco ${flight.configRaw}`, `All-Economy ${flight.configRaw}`)
+                              ? `Y${flight.economyTotals.passengersCount}`
                               : flight.configRaw ||
                                 `${flight.businessTotals.passengersCount}C/${flight.economyTotals.passengersCount}Y`}
                             ) · {flight.grandTotals.totalWeight} kg
@@ -1311,7 +1549,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                   type="text"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder={pick("Nom, billet, tag, EMD, FF...", "Name, ticket, tag, EMD, FF...")}
+                  placeholder={pick("Nom, PNR, billet, tag, EMD, FF...", "Name, PNR, ticket, tag, EMD, FF...")}
                   className="w-full pl-8 pr-3 py-1.5 bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#5C351B] rounded-lg text-xs font-medium text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
                 />
               </div>
@@ -1541,6 +1779,61 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
               ]}
             />
 
+              <FilterOptionField
+                value={specialFilter}
+                onChange={(v) => setSpecialFilter(v as SpecialFilter)}
+                prefixLabel={pick("Audit / Billet", "Audit / Ticket")}
+                allLabel={pick("Tous", "All")}
+                placeholder={pick("UP, DG, ETO, CM, Billet...", "UP, DG, ETO, CM, Ticket...")}
+                options={[
+                  {
+                    value: "UPGRADE",
+                    label: pick("Surclassement (UP / UG)", "Upgrade (UP / UG)"),
+                    count: filterMeta.counts.UPGRADE,
+                    keywords: "up upgrade ug surclassement",
+                  },
+                  {
+                    value: "UP_NON_COMPLIANT",
+                    label: pick("Non-compliance UP (sans EMD)", "Non-compliant UP (no EMD)"),
+                    count: filterMeta.counts.UP_NON_COMPLIANT,
+                    keywords: "non compliance up upgrade sans emd",
+                  },
+                  {
+                    value: "DOWNGRADE",
+                    label: pick("Déclassement (DG)", "Downgrade (DG)"),
+                    count: filterMeta.counts.DOWNGRADE,
+                    keywords: "dg downgrade declassement",
+                  },
+                  {
+                    value: "ETO",
+                    label: pick("Coupon ETO (même cabine)", "ETO Coupon (same cabin)"),
+                    count: filterMeta.counts.ETO,
+                    keywords: "eto out of sync",
+                  },
+                  {
+                    value: "HAS_CM",
+                    label: pick("Avec commentaires (CM)", "With agent comments (CM)"),
+                    count: filterMeta.counts.HAS_CM,
+                    keywords: "cm commentaire remark",
+                  },
+                  {
+                    value: "HAS_EMD",
+                    label: pick("Avec EMD / Ancillary", "With EMD / Ancillary"),
+                    keywords: "emd ancillary ae",
+                  },
+                  {
+                    value: "PAPER_TKT",
+                    label: pick("Billet papier (TKT)", "Paper ticket (TKT)"),
+                    keywords: "billet papier tkt paper ticket",
+                  },
+                  {
+                    value: "NO_TICKET",
+                    label: pick("Sans billet (NO ET)", "Without ticket (NO ET)"),
+                    keywords: "sans billet no ticket et",
+                  },
+                ]}
+              />
+
             {filterMeta.destinations.length > 1 && (
               <FilterOptionField
                 value={destFilter}
@@ -1749,7 +2042,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                   (stationEmdSummary.stationIssuedEmds.length > 0 ||
                     stationEmdSummary.transitOrForeignEmds.length > 0) && (
                     <tr className="bg-[#FDF4E3] dark:bg-[#28170C] border-b border-[#E6D7C3] dark:border-[#4C2812] text-xs">
-                      <th colSpan={7} className="py-2.5 px-5 font-normal">
+                      <th colSpan={8} className="py-2.5 px-5 font-normal">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
                             <CreditCard className="w-3.5 h-3.5 text-[#E89C1D] shrink-0" />
@@ -1824,6 +2117,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                 <tr className="bg-[#4C2812] dark:bg-[#2E180A] text-[#F7BA42] text-[11px] font-semibold uppercase tracking-wider border-b border-[#321B0A] dark:border-[#5C351B]">
                   <th className="py-3 pl-5 pr-2 w-20">{pick("N° Ordre", "Seq #")}</th>
                   <th className="py-3 px-3">{pick("Passager (A → Z)", "Passenger (A → Z)")}</th>
+                  <th className="py-3 px-3">PNR</th>
                   <th className="py-3 px-3">
                     <span className="inline-flex items-center gap-1.5">
                       <span>{pick("Résa / Siège", "Booking / Seat")}</span>
@@ -1842,7 +2136,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                 {pageBusiness.length > 0 && (
                   <>
                     <tr className="bg-[#321B0A] dark:bg-[#2C180B] text-[#F7BA42] border-y border-[#6E472B] dark:border-[#5C351B]">
-                      <td colSpan={7} className="py-2 px-5 font-mono text-[11px] font-bold tracking-wide">
+                      <td colSpan={8} className="py-2 px-5 font-mono text-[11px] font-bold tracking-wide">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span>
                             {pick(
@@ -1864,7 +2158,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                 {pageEconomy.length > 0 && (
                   <>
                     <tr className="bg-[#6E472B] dark:bg-[#3A2212] text-[#FAF7F2] border-y border-[#4C2812] dark:border-[#5C351B]">
-                      <td colSpan={7} className="py-2 px-5 font-mono text-[11px] font-bold tracking-wide">
+                      <td colSpan={8} className="py-2 px-5 font-mono text-[11px] font-bold tracking-wide">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span>
                             {pick(
@@ -1931,6 +2225,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       <PassengerDossierDrawer
         passenger={activeDrawerPax}
         flight={activeFlight}
+        allFlights={parsedResult.flights}
         emdDetailsMap={emdDetailsMap}
         onClose={() => setDrawerPaxId(null)}
         hasPrev={drawerIndex > 0}

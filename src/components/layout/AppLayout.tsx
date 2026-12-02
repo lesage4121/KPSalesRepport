@@ -22,6 +22,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
 
   const isActive = (path: string) => location.pathname === path;
   const isLanding = location.pathname === "/";
+  const isFlightOps = location.pathname === "/flight-operations";
 
   // The header only appears for the Station Reports workflow
   const showHeader = location.pathname === "/import-station" || 
@@ -29,11 +30,11 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
                      location.pathname === "/analytics";
 
   return (
-    <div id="root-viewport" className="min-h-screen bg-[#FAF7F2] dark:bg-[#140B05] text-[#321B0A] dark:text-[#FAF7F2] antialiased font-sans flex flex-col justify-between transition-colors duration-150 ">
+    <div id="root-viewport" className="min-h-screen bg-[#FAF7F2] dark:bg-[#140B05] text-[#321B0A] dark:text-[#FAF7F2] antialiased font-sans flex flex-col justify-between transition-colors duration-150">
       {/* Premium Header */}
       {showHeader && (
         <header id="app-header" className="bg-white dark:bg-[#1F1209] border-b border-[#E6D7C3] dark:border-[#4C2812] py-3.5 px-3 sm:px-6 sticky top-0 z-50 shadow-xs">
-          <div className="w-full flex flex-col md:flex-row md:items-center justify-between gap-4 px-3">
+          <div className="w-full flex flex-col md:flex-row md:items-center justify-between gap-4 px-1">
             <Link to="/" className="flex items-center gap-3 hover:opacity-90 transition-opacity">
               <div className="bg-[#4C2812] text-[#F7BA42] p-2.5 rounded-xl shadow-md flex items-center justify-center">
                 <ScanEye className="w-6 h-6" />
@@ -115,30 +116,30 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
       <main
         id="app-main-workspace"
         className={
-          isLanding
+          isLanding || isFlightOps
             ? "flex-1 w-full flex flex-col"
             : "flex-1 pt-6 pb-24 md:pb-16 px-3 sm:px-5 lg:px-7 w-full mx-auto"
         }
       >
-        <div className={isLanding ? "w-full flex-1 flex flex-col" : "w-full"}>
+        <div className={isLanding || isFlightOps ? "w-full flex-1 flex flex-col" : "w-full"}>
           {children}
         </div>
       </main>
 
       {/* Corporate Solid Fixed Footer */}
-      {!isLanding && (
+      {!isLanding && !isFlightOps && (
         <footer
           id="app-footer"
           className="fixed bottom-0 left-0 right-0 z-30 bg-[#321B0A]/95 dark:bg-[#0D0703]/95 backdrop-blur-md border-t border-[#4C2812] py-3 px-4 sm:px-6 text-center text-[#E6D7C3] shadow-[0_-4px_16px_rgba(50,27,10,0.2)]"
         >
-          <div className="w-full flex flex-col md:flex-row items-center justify-between text-xs gap-2 px-2">
+          <div className="w-full flex flex-col md:flex-row items-center justify-between text-xs gap-2 px-1">
             <p className="font-semibold text-[#F3E9D8]">© 2026 ASKY Airlines · Station Sales Audit & Flight Operations</p>
             <div className="flex items-center gap-4 text-[#DECAB1]">
               <span>Privacy</span>
               <span>·</span>
               <span>Audit Terms</span>
               <span>·</span>
-              <span className="text-[#F7BA42] font-bold">v2.3</span>
+              <span className="text-[#F7BA42] font-bold">v5.0</span>
             </div>
           </div>
         </footer>

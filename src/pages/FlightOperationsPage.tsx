@@ -3,35 +3,79 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { Menu, X } from "lucide-react";
 import {
-  ChevronLeft,
-  Layers,
-  Terminal,
-  BarChart3,
-} from "lucide-react";
+  Agents3DIcon,
+  BagExcess3DIcon,
+  Dashboard3DIcon,
+  EmdManagement3DIcon,
+  MainMenu3DIcon,
+  Manifest3DIcon,
+  Schedule3DIcon,
+  SidebarToggle3DIcon,
+  TicketRevenue3DIcon,
+} from "../components/ui/Sidebar3DIcons";
 import { motion, AnimatePresence } from "motion/react";
 import { PageWrapper } from "../components/layout/PageWrapper";
-import { ScheduledFlightsViewer } from "../components/flights/ScheduledFlightsViewer";
-import {
-  FlightManifestUploader,
+import { PageLoader } from "../components/ui/PageLoader";
+import type {
   ManifestFileMeta,
   ManifestPageTab,
 } from "../components/flights/FlightManifestUploader";
+import type { AgentsSubTab } from "../components/flights/AgentsModule";
+import type { BiLens } from "../components/flights/FlightAnalyticsDashboardView";
+
+const ScheduledFlightsViewer = lazy(() =>
+  import("../components/flights/ScheduledFlightsViewer").then((m) => ({
+    default: m.ScheduledFlightsViewer,
+  }))
+);
+const FlightManifestUploader = lazy(() =>
+  import("../components/flights/FlightManifestUploader").then((m) => ({
+    default: m.FlightManifestUploader,
+  }))
+);
+const FlightAnalyticsDashboardView = lazy(() =>
+  import("../components/flights/FlightAnalyticsDashboardView").then((m) => ({
+    default: m.FlightAnalyticsDashboardView,
+  }))
+);
+const EmdManagementModule = lazy(() =>
+  import("../components/flights/EmdManagementModule").then((m) => ({
+    default: m.EmdManagementModule,
+  }))
+);
+const BagExcessModule = lazy(() =>
+  import("../components/flights/BagExcessModule").then((m) => ({
+    default: m.BagExcessModule,
+  }))
+);
+const TicketRevenueModule = lazy(() =>
+  import("../components/flights/TicketRevenueModule").then((m) => ({
+    default: m.TicketRevenueModule,
+  }))
+);
+const AgentsModule = lazy(() =>
+  import("../components/flights/AgentsModule").then((m) => ({
+    default: m.AgentsModule,
+  }))
+);
 import {
-  BiLens,
-  FlightAnalyticsDashboardView,
-} from "../components/flights/FlightAnalyticsDashboardView";
-import {
+  EmdDocumentDetail,
   FlightScheduleParseResult,
   FlightSegment,
   FlightStatusDetail,
+  ManifestFlight,
   ManifestParseResult,
+  PnrBagCheckinRecord,
+  TicketVcrDetail,
 } from "../types";
 import {
   loadStoredScheduleData,
   loadStoredScheduleSegments,
+  normalizeDcsScheduleDate,
   saveStoredScheduleData,
 } from "../utils/flightParser";
 import {
@@ -43,13 +87,46 @@ import {
   upsertFlightStatusDetail,
 } from "../utils/flightStatusParser";
 import {
+  loadStoredEmdDetails,
+  saveStoredEmdDetails,
+  clearStoredEmdDetails,
+  upsertEmdDetails,
+} from "../utils/emdAudit";
+import {
+  loadStoredBagDetails,
+  saveStoredBagDetails,
+  clearStoredBagDetails,
+  upsertBagDetails,
+} from "../utils/baggageAudit";
+import {
+  clearStoredTicketDetails,
+  loadStoredTicketDetails,
+  saveStoredTicketDetails,
+  upsertTicketDetails,
+} from "../utils/ticketRevenue";
+import {
+  StoredFlightScheduleRecord,
   StoredManifestDayRecord,
+  deleteFlightScheduleFromDb,
+  getAllSavedFlightSchedules,
   getAllSavedManifestRecords,
+  saveFlightScheduleToDb,
 } from "../utils/manifestDb";
 import { LanguageToggleButton, useLanguage } from "../context/LanguageContext";
 import { ThemeToggleButton } from "../context/ThemeContext";
 
-type OpsTab = "schedule" | "manifest" | "analytics";
+type OpsTab =
+  | "analytics"
+  | "schedule"
+  | "manifest"
+  | "emd-management"
+  | "bag-excess"
+  | "ticket-revenue"
+  | "agents";
+
+const SIDEBAR_COLLAPSE_STORAGE_KEY = "kp_ops_sidebar_collapsed_v1";
+
+const VALID_AGENTS_SUBS: AgentsSubTab[] = ["LIST", "ANALYTICS"];
 
 const VALID_MANIFEST_SUBS: ManifestPageTab[] = [
   "OVERVIEW",
@@ -74,21 +151,77 @@ const VALID_BI_LENSES: BiLens[] = [
 export const FlightOperationsPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { pick } = useLanguage();
+  const { locale, pick } = useLanguage();
+
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_COLLAPSE_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState<boolean>(false);
+
+  const toggleSidebarCollapsed = () => {
+    setIsSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDEBAR_COLLAPSE_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage restrictions
+      }
+      return next;
+    });
+  };
 
   const rawTab = searchParams.get("tab");
   const activeTab: OpsTab =
-    rawTab === "manifest" || rawTab === "analytics" ? rawTab : "schedule";
+    rawTab === "schedule"
+      ? "schedule"
+      : rawTab === "manifest"
+      ? "manifest"
+      : rawTab === "emd-management"
+      ? "emd-management"
+      : rawTab === "bag-excess"
+      ? "bag-excess"
+      : rawTab === "ticket-revenue"
+      ? "ticket-revenue"
+      : rawTab === "agents"
+      ? "agents"
+      : "analytics";
 
-  const rawSub = searchParams.get("sub") as ManifestPageTab | null;
+  const rawSub = searchParams.get("sub");
   const manifestSubPage: ManifestPageTab =
-    rawSub && VALID_MANIFEST_SUBS.includes(rawSub) ? rawSub : "OVERVIEW";
+    rawSub && VALID_MANIFEST_SUBS.includes(rawSub as ManifestPageTab)
+      ? (rawSub as ManifestPageTab)
+      : "OVERVIEW";
+  const agentsSubPage: AgentsSubTab =
+    rawSub && VALID_AGENTS_SUBS.includes(rawSub as AgentsSubTab)
+      ? (rawSub as AgentsSubTab)
+      : "LIST";
 
   const manifestFlightId = searchParams.get("flight") || "";
 
   const rawLens = searchParams.get("lens") as BiLens | null;
   const analyticsLens: BiLens =
     rawLens && VALID_BI_LENSES.includes(rawLens) ? rawLens : "ALL";
+
+  const [renderedTab, setRenderedTab] = useState<OpsTab>(activeTab);
+
+  useEffect(() => {
+    if (renderedTab === activeTab) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        setRenderedTab(activeTab);
+      });
+    });
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [activeTab, renderedTab]);
 
   const updateNavParams = useCallback(
     (mutator: (next: URLSearchParams) => void, replace = false) => {
@@ -102,25 +235,63 @@ export const FlightOperationsPage: React.FC = () => {
 
   const setActiveTab = useCallback(
     (nextTab: OpsTab) => {
+      setIsMobileSidebarOpen(false);
       updateNavParams((next) => {
-        if (nextTab === "schedule") {
+        if (nextTab === "analytics") {
           next.delete("tab");
-          next.delete("sub");
-          next.delete("flight");
-          next.delete("lens");
-          next.delete("mapfs");
-        } else if (nextTab === "manifest") {
-          next.set("tab", "manifest");
-          next.delete("lens");
-          next.delete("mapfs");
-          if (!next.get("sub")) next.set("sub", "OVERVIEW");
-        } else {
-          next.set("tab", "analytics");
           next.delete("sub");
           next.delete("flight");
           next.delete("mapfs");
           if (!next.get("lens")) next.set("lens", "ALL");
+        } else if (nextTab === "schedule") {
+          next.set("tab", "schedule");
+          next.delete("sub");
+          next.delete("flight");
+          next.delete("lens");
+          next.delete("mapfs");
+        } else if (nextTab === "emd-management") {
+          next.set("tab", "emd-management");
+          next.delete("sub");
+          next.delete("flight");
+          next.delete("lens");
+          next.delete("mapfs");
+        } else if (nextTab === "bag-excess") {
+          next.set("tab", "bag-excess");
+          next.delete("sub");
+          next.delete("flight");
+          next.delete("lens");
+          next.delete("mapfs");
+        } else if (nextTab === "ticket-revenue") {
+          next.set("tab", "ticket-revenue");
+          next.delete("sub");
+          next.delete("flight");
+          next.delete("lens");
+          next.delete("mapfs");
+        } else if (nextTab === "agents") {
+          next.set("tab", "agents");
+          next.delete("flight");
+          next.delete("lens");
+          next.delete("mapfs");
+          if (!next.get("sub")) next.set("sub", "LIST");
+        } else {
+          next.set("tab", "manifest");
+          next.delete("lens");
+          next.delete("mapfs");
+          if (!next.get("sub")) next.set("sub", "OVERVIEW");
         }
+      });
+    },
+    [updateNavParams]
+  );
+
+  const handleChangeAgentsSubPage = useCallback(
+    (sub: AgentsSubTab) => {
+      updateNavParams((next) => {
+        next.set("tab", "agents");
+        next.delete("flight");
+        next.delete("lens");
+        next.delete("mapfs");
+        next.set("sub", sub);
       });
     },
     [updateNavParams]
@@ -161,13 +332,19 @@ export const FlightOperationsPage: React.FC = () => {
   const handleChangeAnalyticsLens = useCallback(
     (lens: BiLens) => {
       updateNavParams((next) => {
-        next.set("tab", "analytics");
+        next.delete("tab");
         next.delete("mapfs");
         next.set("lens", lens);
       });
     },
     [updateNavParams]
   );
+
+  // Schedules State (defaults to the most recent schedule date available in DB)
+  const [savedSchedules, setSavedSchedules] = useState<
+    StoredFlightScheduleRecord[]
+  >([]);
+  const hasUserSelectedScheduleRef = useRef<boolean>(false);
   const [scheduleData, setScheduleData] =
     useState<FlightScheduleParseResult | null>(() => loadStoredScheduleData());
   const [storedScheduleSegments, setStoredScheduleSegments] = useState<
@@ -176,6 +353,56 @@ export const FlightOperationsPage: React.FC = () => {
   const [flightStatusDetails, setFlightStatusDetails] = useState<
     FlightStatusDetail[]
   >(() => loadStoredFlightStatusDetails());
+
+  const mergeAllScheduleSegments = useCallback(
+    (records: StoredFlightScheduleRecord[], fallbackSegs: FlightSegment[]) => {
+      const seen = new Set<string>();
+      const all: FlightSegment[] = [];
+      const pushSeg = (s: FlightSegment) => {
+        const key = `${normalizeDcsScheduleDate(s.date)}|${s.flightNumber}|${s.origin}|${s.destination}|${s.carrierType}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        all.push(s);
+      };
+      for (const rec of records) {
+        for (const seg of rec.data.segments) pushSeg(seg);
+      }
+      for (const seg of fallbackSegs) pushSeg(seg);
+      return all;
+    },
+    []
+  );
+
+  const [isInitialSchedulesLoading, setIsInitialSchedulesLoading] =
+    useState<boolean>(true);
+
+  useEffect(() => {
+    let active = true;
+    void getAllSavedFlightSchedules()
+      .then((records) => {
+        if (!active) return;
+        setSavedSchedules(records);
+        const mergedSegs = mergeAllScheduleSegments(
+          records,
+          loadStoredScheduleSegments()
+        );
+        if (mergedSegs.length > 0) {
+          setStoredScheduleSegments(mergedSegs);
+        }
+        if (records.length > 0 && !hasUserSelectedScheduleRef.current) {
+          const latestSchedule = records[0].data;
+          setScheduleData(latestSchedule);
+          saveStoredScheduleData(latestSchedule);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setIsInitialSchedulesLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mergeAllScheduleSegments]);
 
   const enrichedScheduleData = useMemo(
     () => enrichScheduleResultWithStatusDetails(scheduleData, flightStatusDetails),
@@ -189,34 +416,122 @@ export const FlightOperationsPage: React.FC = () => {
 
   const handleScheduleLoaded = useCallback(
     (data: FlightScheduleParseResult | null) => {
+      if (data && data.segments.length === 0) {
+        return;
+      }
+      hasUserSelectedScheduleRef.current = true;
       setScheduleData(data);
       const nextAll = saveStoredScheduleData(data);
       setStoredScheduleSegments(nextAll);
+      if (data && data.segments.length > 0) {
+        void saveFlightScheduleToDb(data)
+          .then((records) => {
+            setSavedSchedules(records);
+            setStoredScheduleSegments(mergeAllScheduleSegments(records, nextAll));
+          })
+          .catch(() => {});
+      }
     },
-    []
+    [mergeAllScheduleSegments]
   );
+
+  const handleSelectSavedScheduleDate = useCallback(
+    (dateKey: string) => {
+      const normKey = normalizeDcsScheduleDate(dateKey);
+      const target = savedSchedules.find((s) => s.dateKey === normKey);
+      if (!target) return;
+      hasUserSelectedScheduleRef.current = true;
+      setScheduleData(target.data);
+      saveStoredScheduleData(target.data);
+    },
+    [savedSchedules]
+  );
+
+  const handleDeleteSavedScheduleDate = useCallback(
+    (dateKey: string) => {
+      const normKey = normalizeDcsScheduleDate(dateKey);
+      void deleteFlightScheduleFromDb(normKey)
+        .then((remaining) => {
+          setSavedSchedules(remaining);
+          setStoredScheduleSegments(
+            mergeAllScheduleSegments(remaining, loadStoredScheduleSegments())
+          );
+          if (
+            scheduleData &&
+            normalizeDcsScheduleDate(scheduleData.date) === normKey
+          ) {
+            const nextDefault = remaining[0]?.data || null;
+            setScheduleData(nextDefault);
+            saveStoredScheduleData(nextDefault);
+          }
+        })
+        .catch(() => {});
+    },
+    [mergeAllScheduleSegments, scheduleData]
+  );
+
+  // Manifests State (defaults to the most recent manifest date available in DB)
   const [manifestData, setManifestData] =
     useState<ManifestParseResult | null>(null);
   const [manifestFileMeta, setManifestFileMeta] =
     useState<ManifestFileMeta | null>(null);
+  const hasExplicitlyResetManifestRef = useRef<boolean>(false);
 
   const [requestedManifestFlightId, setRequestedManifestFlightId] = useState<
     string | null
   >(null);
   const [analyticsFlightNumber, setAnalyticsFlightNumber] = useState<string>("");
   const [archiveRefreshNonce, setArchiveRefreshNonce] = useState<number>(0);
+  const [isInitialArchiveLoading, setIsInitialArchiveLoading] =
+    useState<boolean>(true);
   const [savedRecords, setSavedRecords] = useState<StoredManifestDayRecord[]>([]);
   const savedDaysCount = savedRecords.length;
+  const latestManifestDate = savedRecords[0]?.dateKey || "";
 
   const refreshArchiveCount = useCallback(() => {
     void getAllSavedManifestRecords()
-      .then((records) => setSavedRecords(records))
-      .catch(() => {});
+      .then((records) => {
+        setSavedRecords(records);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setIsInitialArchiveLoading(false);
+      });
   }, []);
 
   useEffect(() => {
     refreshArchiveCount();
-  }, [refreshArchiveCount, archiveRefreshNonce, activeTab]);
+  }, [refreshArchiveCount, archiveRefreshNonce]);
+
+  useEffect(() => {
+    if (
+      savedRecords.length > 0 &&
+      manifestData === null &&
+      !hasExplicitlyResetManifestRef.current
+    ) {
+      const latest = savedRecords[0];
+      setManifestData(latest.data);
+      setManifestFileMeta({
+        name: `${latest.sourceFileName} (Archive ${latest.dateKey})`,
+        size: 0,
+        uploadedAt: new Date(latest.savedAt).toLocaleString(locale),
+        linesCount: latest.data.totalFlights,
+      });
+    }
+  }, [savedRecords, manifestData, locale]);
+
+  const handleManifestLoaded = useCallback(
+    (data: ManifestParseResult | null, meta: ManifestFileMeta | null) => {
+      if (data === null) {
+        hasExplicitlyResetManifestRef.current = true;
+      } else {
+        hasExplicitlyResetManifestRef.current = false;
+      }
+      setManifestData(data);
+      setManifestFileMeta(meta);
+    },
+    []
+  );
 
   const handleSavedToDb = useCallback(() => {
     setArchiveRefreshNonce((n) => n + 1);
@@ -241,6 +556,75 @@ export const FlightOperationsPage: React.FC = () => {
     });
   }, []);
 
+  const [emdDetailsMap, setEmdDetailsMap] = useState<
+    Record<string, EmdDocumentDetail>
+  >(() => loadStoredEmdDetails());
+
+  const handleImportEmdDetails = useCallback((emds: EmdDocumentDetail[]) => {
+    setEmdDetailsMap((prev) => {
+      const next = upsertEmdDetails(prev, emds);
+      saveStoredEmdDetails(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearEmdDetails = useCallback(() => {
+    clearStoredEmdDetails();
+    setEmdDetailsMap({});
+  }, []);
+
+  const [bagDetailsMap, setBagDetailsMap] = useState<
+    Record<string, PnrBagCheckinRecord>
+  >(() => loadStoredBagDetails());
+
+  const handleImportBagDetails = useCallback(
+    (records: PnrBagCheckinRecord[]) => {
+      setBagDetailsMap((prev) => {
+        const next = upsertBagDetails(prev, records);
+        saveStoredBagDetails(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleClearBagDetails = useCallback(() => {
+    clearStoredBagDetails();
+    setBagDetailsMap({});
+  }, []);
+
+  const [ticketDetailsMap, setTicketDetailsMap] = useState<
+    Record<string, TicketVcrDetail>
+  >(() => loadStoredTicketDetails());
+
+  const handleImportTicketDetails = useCallback((tickets: TicketVcrDetail[]) => {
+    setTicketDetailsMap((prev) => {
+      const next = upsertTicketDetails(prev, tickets);
+      saveStoredTicketDetails(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearTicketDetails = useCallback(() => {
+    clearStoredTicketDetails();
+    setTicketDetailsMap({});
+  }, []);
+
+  const allArchiveFlights = useMemo<ManifestFlight[]>(() => {
+    const byId = new Map<string, ManifestFlight>();
+    for (const rec of savedRecords) {
+      for (const fl of rec.data.flights) {
+        if (!byId.has(fl.id)) byId.set(fl.id, fl);
+      }
+    }
+    if (manifestData) {
+      for (const fl of manifestData.flights) {
+        byId.set(fl.id, fl);
+      }
+    }
+    return Array.from(byId.values());
+  }, [savedRecords, manifestData]);
+
   const handleOpenAnalytics = useCallback(
     (flightNumber?: string) => {
       setAnalyticsFlightNumber(flightNumber || "");
@@ -249,143 +633,391 @@ export const FlightOperationsPage: React.FC = () => {
     [setActiveTab]
   );
 
-  return (
-    <PageWrapper className="w-full px-1 sm:px-2 space-y-4 pb-16">
-      {/* Compact Top Bar + 1-Line Navigation */}
-      <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
-        <div className="flex items-center gap-3">
-          <button
-            onClick={() => navigate("/")}
-            className="flex items-center gap-1.5 text-xs font-bold text-[#6E472B] dark:text-[#DECAB1] hover:text-[#4C2812] dark:hover:text-[#F7BA42] transition-colors cursor-pointer group"
-          >
-            <ChevronLeft className="w-4 h-4 group-hover:-translate-x-0.5 transition-transform" />
-            {pick("Menu Principal", "Main Menu")}
-          </button>
-          <div className="hidden sm:flex items-center gap-2 pl-3 border-l border-[#E6D7C3] dark:border-[#4C2812]">
-            <img src="/assets/aistudio/image_logo_4528d090.png" alt="ASKY Logo" className="h-6 w-auto object-contain bg-white rounded-md p-0.5" />
-            <span className="font-extrabold text-[#4C2812] dark:text-[#F7BA42] text-xs">
-              {pick("ASKY Vols & Manifestes", "ASKY Flights & Manifests")}
-            </span>
+  const navItems: Array<{
+    id: OpsTab;
+    label: string;
+    subtitle: string;
+    renderIcon: (isActive: boolean) => React.ReactNode;
+  }> = useMemo(
+    () => [
+      {
+        id: "analytics",
+        label: "Dashboard",
+        subtitle: latestManifestDate
+          ? `${latestManifestDate} · ${pick("Statistiques", "Analytics")}`
+          : pick("Statistiques & Analyses", "Statistics & Analytics"),
+        renderIcon: (isActive) => (
+          <Dashboard3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+      {
+        id: "schedule",
+        label: "Flight Schedule",
+        subtitle: scheduleData
+          ? `${scheduleData.date} · ${scheduleData.kpOperatedSegmentsCount} KP`
+          : pick("Programme des vols", "Flight Schedule"),
+        renderIcon: (isActive) => (
+          <Schedule3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+      {
+        id: "manifest",
+        label: "Flights Manifest",
+        subtitle: manifestData
+          ? `${manifestData.manifestDate || latestManifestDate || "DCS"} · ${manifestData.totalFlights} ${pick("vols", "flt")}`
+          : savedDaysCount > 0
+          ? `${latestManifestDate} · ${savedDaysCount}j`
+          : pick("Manifestes DCS", "All Manifests"),
+        renderIcon: (isActive) => (
+          <Manifest3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+      {
+        id: "emd-management",
+        label: pick("Gestion EMD", "EMD Management"),
+        subtitle: pick("Audit et Analyse financière des EMDs", "EMD Audit & Financial Study"),
+        renderIcon: (isActive) => (
+          <EmdManagement3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+      {
+        id: "bag-excess",
+        label: "BAG & EXCESS",
+        subtitle: pick("Audit Bagages & Excédents (PTR*PNR*BT)", "Baggage & Excess Audit (PTR*PNR*BT)"),
+        renderIcon: (isActive) => (
+          <BagExcess3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+      {
+        id: "ticket-revenue",
+        label: "Ticket & Revenu",
+        subtitle: pick("Revenus Billets VCR* & Taxes", "Ticket VCR* Revenue & Taxes"),
+        renderIcon: (isActive) => (
+          <TicketRevenue3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+      {
+        id: "agents",
+        label: "Agents",
+        subtitle: pick("Répertoire EPR & Analytiques 3D", "EPR Agents & 3D Analytics"),
+        renderIcon: (isActive) => (
+          <Agents3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+    ],
+    [latestManifestDate, scheduleData, manifestData, savedDaysCount, pick]
+  );
+
+  const activeNavMeta =
+    navItems.find((item) => item.id === activeTab) || navItems[0];
+
+  const renderSidebarContent = (collapsed: boolean, isMobileDrawer = false) => (
+    <div className="flex flex-col justify-between h-full">
+      <div className="flex-1 flex flex-col min-h-0">
+        {/* Sidebar Header: Brand + Aesthetic 3D Collapse / Close Toggle */}
+        <div
+          className={`border-b border-[#4C2812] flex items-center shrink-0 ${
+            collapsed ? "flex-col gap-2 py-2.5 px-2" : "justify-between gap-2 px-3.5 py-2.5"
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/assets/aistudio/image_logo_4528d090.png"
+              alt="ASKY"
+              className="h-9 w-auto object-contain bg-white rounded-lg p-1 shrink-0"
+            />
+            {!collapsed && (
+              <span className="font-extrabold text-[#F7BA42] text-sm tracking-tight whitespace-nowrap truncate">
+                ASKY Ops
+              </span>
+            )}
           </div>
+
+          {isMobileDrawer ? (
+            <button
+              type="button"
+              onClick={() => setIsMobileSidebarOpen(false)}
+              className="p-1.5 rounded-xl bg-[#4C2812]/70 hover:bg-[#4C2812] text-[#F7BA42] cursor-pointer transition shrink-0"
+              title={pick("Fermer le menu", "Close sidebar")}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={toggleSidebarCollapsed}
+              className="p-1 rounded-xl hover:bg-[#4C2812]/70 cursor-pointer transition-transform hover:scale-105 shrink-0"
+              title={
+                collapsed
+                  ? pick("Déplier le menu", "Expand sidebar")
+                  : pick("Plier le menu", "Collapse sidebar")
+              }
+            >
+              <SidebarToggle3DIcon collapsed={collapsed} className="w-6 h-6" />
+            </button>
+          )}
         </div>
 
-        {/* Compact 3-Menu Switcher + Theme + Language Toggle */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setActiveTab("schedule")}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                activeTab === "schedule"
-                  ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-sm font-bold"
-                  : "bg-[#FAF7F2] dark:bg-[#2A180D] text-[#4C2812] dark:text-[#FAF7F2] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] border border-[#E6D7C3] dark:border-[#4C2812]"
-              }`}
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              <span>{pick("1. Programme des Vols", "1. Flight Schedule")}</span>
-              {scheduleData && (
-                <span className="font-mono text-[10px] opacity-85">
-                  ({scheduleData.date})
-                </span>
-              )}
-            </button>
+        {/* Navigation Links (Tightened Spacing + Larger 3D Icons) */}
+        <nav className="px-2.5 py-2 space-y-1 flex-1 overflow-y-auto" aria-label="ASKY Operations Navigation">
+          {navItems.map((item) => {
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                title={`${item.label} — ${item.subtitle}`}
+                className={`w-full rounded-xl transition-all cursor-pointer flex items-center ${
+                  collapsed ? "justify-center px-2 py-1.5" : "gap-2.5 px-3 py-1.5 text-left"
+                } ${
+                  isActive
+                    ? "bg-[#E89C1D] text-[#1F1209] shadow-sm font-bold"
+                    : "text-[#F3E9D8] hover:bg-[#4C2812] hover:text-[#F7BA42]"
+                }`}
+              >
+                <span className="shrink-0">{item.renderIcon(isActive)}</span>
+                {!collapsed && (
+                  <span className="text-xs font-semibold leading-tight whitespace-nowrap truncate">
+                    {item.label}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
 
-            <button
-              type="button"
-              onClick={() => setActiveTab("manifest")}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                activeTab === "manifest"
-                  ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-sm font-bold"
-                  : "bg-[#FAF7F2] dark:bg-[#2A180D] text-[#4C2812] dark:text-[#FAF7F2] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] border border-[#E6D7C3] dark:border-[#4C2812]"
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span>{pick("2. Manifeste de Tous les Vols", "2. All Flights Manifest")}</span>
-              {(manifestData || savedDaysCount > 0) && (
-                <span className="font-mono text-[10px] opacity-85">
-                  ({manifestData ? manifestData.totalFlights : `${savedDaysCount}j`})
-                </span>
-              )}
-            </button>
+      {/* Bottom Main Menu Button (pinned at the end of the sidebar) */}
+      <div className="mt-auto p-2 border-t border-[#4C2812] shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setIsMobileSidebarOpen(false);
+            navigate("/");
+          }}
+          title={collapsed ? pick("Menu Principal", "Main Menu") : undefined}
+          className={`w-full rounded-xl py-2 transition-colors cursor-pointer flex items-center text-xs font-semibold text-[#DECAB1] hover:text-[#F7BA42] hover:bg-[#4C2812] group ${
+            collapsed ? "justify-center px-2" : "gap-2.5 px-3"
+          }`}
+        >
+          <MainMenu3DIcon className="w-6 h-6 shrink-0 group-hover:-translate-x-0.5 transition-transform" />
+          {!collapsed && (
+            <span className="whitespace-nowrap truncate">
+              {pick("Menu Principal", "Main Menu")}
+            </span>
+          )}
+        </button>
+      </div>
+    </div>
+  );
 
-            <button
-              type="button"
-              onClick={() => setActiveTab("analytics")}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                activeTab === "analytics"
-                  ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-sm font-bold"
-                  : "bg-[#FAF7F2] dark:bg-[#2A180D] text-[#4C2812] dark:text-[#FAF7F2] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] border border-[#E6D7C3] dark:border-[#4C2812]"
-              }`}
+  return (
+    <PageWrapper className="w-full flex-1 flex">
+      {/* Mobile Slide-Over Drawer */}
+      <AnimatePresence>
+        {isMobileSidebarOpen && (
+          <div className="fixed inset-0 z-50 md:hidden flex">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setIsMobileSidebarOpen(false)}
+              className="fixed inset-0 bg-[#140B05]/65 backdrop-blur-[2px]"
+            />
+            <motion.aside
+              initial={{ x: -240 }}
+              animate={{ x: 0 }}
+              exit={{ x: -240 }}
+              transition={{ duration: 0.2, ease: "easeOut" }}
+              className="relative z-10 w-56 max-w-[78vw] h-full bg-[#321B0A] dark:bg-[#1F1209] border-r border-[#4C2812] rounded-tr-2xl shadow-2xl"
             >
-              <BarChart3 className="w-3.5 h-3.5" />
-              <span>{pick("3. Statistique et Analyse", "3. Statistics & Analytics")}</span>
-            </button>
+              {renderSidebarContent(false, true)}
+            </motion.aside>
           </div>
+        )}
+      </AnimatePresence>
 
-          <ThemeToggleButton />
-          <LanguageToggleButton />
+      <div className="flex w-full items-start">
+        {/* Desktop Full-Height Flush-Left & Flush-Bottom Collapsible Sidebar (Rounded Right Corners) */}
+        <aside
+          className={`hidden md:flex flex-col shrink-0 sticky top-0 h-screen bg-[#321B0A] dark:bg-[#1F1209] border-r border-[#4C2812] rounded-tr-2xl rounded-br-none shadow-lg overflow-hidden transition-all duration-200 z-40 ${
+            isSidebarCollapsed ? "w-[68px]" : "w-56"
+          }`}
+        >
+          {renderSidebarContent(isSidebarCollapsed, false)}
+        </aside>
+
+        {/* Main Workspace Column */}
+        <div className="flex-1 min-w-0 flex flex-col p-2.5 sm:p-4 pb-24 sm:pb-24 space-y-4">
+          {/* Rounded Compact Top Navbar (Theme & Language toggles stay in place) */}
+          <header className="bg-white/95 dark:bg-[#1F1209]/95 backdrop-blur-md border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl px-4 py-2.5 flex items-center justify-between gap-3 sticky top-2.5 z-30 shadow-xs">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setIsMobileSidebarOpen(true)}
+                className="md:hidden p-1.5 rounded-xl bg-[#FAF7F2] dark:bg-[#2A180D] border border-[#E6D7C3] dark:border-[#4C2812] text-[#4C2812] dark:text-[#F7BA42] cursor-pointer shrink-0"
+                title={pick("Ouvrir le menu", "Open navigation menu")}
+              >
+                <Menu className="w-4 h-4" />
+              </button>
+
+              <span className="font-extrabold text-[#4C2812] dark:text-[#F7BA42] text-sm truncate whitespace-nowrap">
+                {activeNavMeta.label}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <ThemeToggleButton />
+              <LanguageToggleButton />
+            </div>
+          </header>
+
+          {/* Main Tab Content */}
+          <div className="flex-1">
+            {(renderedTab !== activeTab ||
+              (activeTab === "schedule"
+                ? isInitialSchedulesLoading
+                : isInitialArchiveLoading)) && (
+              <PageLoader
+                variant="fullscreen"
+                className={isSidebarCollapsed ? "md:left-[68px]" : "md:left-56"}
+                label={pick(
+                  `Chargement de ${activeNavMeta.label}...`,
+                  `Loading ${activeNavMeta.label}...`
+                )}
+              />
+            )}
+
+            {renderedTab === activeTab &&
+              !(activeTab === "schedule"
+                ? isInitialSchedulesLoading
+                : isInitialArchiveLoading) && (
+                <Suspense
+                  fallback={
+                    <PageLoader
+                      variant="fullscreen"
+                      className={isSidebarCollapsed ? "md:left-[68px]" : "md:left-56"}
+                      label={pick(
+                        `Chargement de ${activeNavMeta.label}...`,
+                        `Loading ${activeNavMeta.label}...`
+                      )}
+                    />
+                  }
+                >
+                  <motion.div
+                    key={renderedTab}
+                    initial={{ opacity: 0.96, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.16, ease: "easeOut" }}
+                  >
+                    {renderedTab === "analytics" ? (
+                      <FlightAnalyticsDashboardView
+                        savedRecords={savedRecords}
+                        activeManifest={manifestData}
+                        flightStatusDetails={flightStatusDetails}
+                        scheduleData={enrichedScheduleData}
+                        storedScheduleSegments={enrichedStoredSegments}
+                        focusedFlightNumber={analyticsFlightNumber}
+                        onGoToManifestUpload={() => setActiveTab("manifest")}
+                        onGoToSchedule={() => setActiveTab("schedule")}
+                        activeLens={analyticsLens}
+                        onChangeLens={handleChangeAnalyticsLens}
+                      />
+                    ) : renderedTab === "schedule" ? (
+                      <ScheduledFlightsViewer
+                        scheduleData={enrichedScheduleData}
+                        onScheduleLoaded={handleScheduleLoaded}
+                        flightStatusDetails={flightStatusDetails}
+                        onFlightStatusLoaded={setFlightStatusDetails}
+                        onUpsertFlightStatusDetail={handleUpsertFlightStatusDetail}
+                        onRemoveManualFlightStatusDetail={handleRemoveManualFlightStatusDetail}
+                        savedSchedules={savedSchedules}
+                        onSelectSavedScheduleDate={handleSelectSavedScheduleDate}
+                        onDeleteSavedScheduleDate={handleDeleteSavedScheduleDate}
+                      />
+                    ) : renderedTab === "emd-management" ? (
+                      <EmdManagementModule
+                        parsedResult={manifestData}
+                        allArchiveFlights={allArchiveFlights}
+                        emdDetailsMap={emdDetailsMap}
+                        onImportEmdDetails={handleImportEmdDetails}
+                        onClearEmdDetails={handleClearEmdDetails}
+                      />
+                    ) : renderedTab === "bag-excess" ? (
+                      <BagExcessModule
+                        savedRecords={savedRecords}
+                        activeManifest={manifestData}
+                        allArchiveFlights={allArchiveFlights}
+                        bagDetailsMap={bagDetailsMap}
+                        onImportBagDetails={handleImportBagDetails}
+                        onClearBagDetails={handleClearBagDetails}
+                        emdDetailsMap={emdDetailsMap}
+                      />
+                    ) : renderedTab === "ticket-revenue" ? (
+                      <TicketRevenueModule
+                        savedRecords={savedRecords}
+                        activeManifest={manifestData}
+                        allArchiveFlights={allArchiveFlights}
+                        ticketDetailsMap={ticketDetailsMap}
+                        onImportTicketDetails={handleImportTicketDetails}
+                        onClearTicketDetails={handleClearTicketDetails}
+                        emdDetailsMap={emdDetailsMap}
+                      />
+                    ) : renderedTab === "agents" ? (
+                      <AgentsModule
+                        activeSubPage={agentsSubPage}
+                        onChangeSubPage={handleChangeAgentsSubPage}
+                      />
+                    ) : (
+                      <FlightManifestUploader
+                        scheduleData={enrichedScheduleData}
+                        storedScheduleSegments={enrichedStoredSegments}
+                        onScheduleLoaded={handleScheduleLoaded}
+                        flightStatusDetails={flightStatusDetails}
+                        onUpsertFlightStatusDetail={handleUpsertFlightStatusDetail}
+                        onRemoveManualFlightStatusDetail={handleRemoveManualFlightStatusDetail}
+                        manifestData={manifestData}
+                        manifestFileMeta={manifestFileMeta}
+                        onManifestLoaded={handleManifestLoaded}
+                        requestedFlightId={requestedManifestFlightId}
+                        onRequestedFlightConsumed={() =>
+                          setRequestedManifestFlightId(null)
+                        }
+                        onOpenAnalytics={handleOpenAnalytics}
+                        onSavedToDb={handleSavedToDb}
+                        activeSubPage={manifestSubPage}
+                        onChangeSubPage={handleChangeManifestSubPage}
+                        selectedFlightId={manifestFlightId}
+                        onChangeSelectedFlightId={handleChangeManifestFlightId}
+                        onOpenEmdAudit={() => setActiveTab("emd-management")}
+                      />
+                    )}
+                  </motion.div>
+                </Suspense>
+              )}
+          </div>
         </div>
       </div>
 
-      {/* Main Tab Content */}
-      <AnimatePresence mode="wait">
-        <motion.div
-          key={activeTab}
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -12 }}
-          transition={{ duration: 0.18 }}
-        >
-          {activeTab === "schedule" ? (
-            <ScheduledFlightsViewer
-              scheduleData={enrichedScheduleData}
-              onScheduleLoaded={handleScheduleLoaded}
-              flightStatusDetails={flightStatusDetails}
-              onFlightStatusLoaded={setFlightStatusDetails}
-              onUpsertFlightStatusDetail={handleUpsertFlightStatusDetail}
-              onRemoveManualFlightStatusDetail={handleRemoveManualFlightStatusDetail}
-            />
-          ) : activeTab === "manifest" ? (
-            <FlightManifestUploader
-              scheduleData={enrichedScheduleData}
-              storedScheduleSegments={enrichedStoredSegments}
-              onScheduleLoaded={handleScheduleLoaded}
-              flightStatusDetails={flightStatusDetails}
-              onUpsertFlightStatusDetail={handleUpsertFlightStatusDetail}
-              onRemoveManualFlightStatusDetail={handleRemoveManualFlightStatusDetail}
-              manifestData={manifestData}
-              manifestFileMeta={manifestFileMeta}
-              onManifestLoaded={(data, meta) => {
-                setManifestData(data);
-                setManifestFileMeta(meta);
-              }}
-              requestedFlightId={requestedManifestFlightId}
-              onRequestedFlightConsumed={() =>
-                setRequestedManifestFlightId(null)
-              }
-              onOpenAnalytics={handleOpenAnalytics}
-              onSavedToDb={handleSavedToDb}
-              activeSubPage={manifestSubPage}
-              onChangeSubPage={handleChangeManifestSubPage}
-              selectedFlightId={manifestFlightId}
-              onChangeSelectedFlightId={handleChangeManifestFlightId}
-            />
-          ) : (
-            <FlightAnalyticsDashboardView
-              savedRecords={savedRecords}
-              activeManifest={manifestData}
-              flightStatusDetails={flightStatusDetails}
-              scheduleData={enrichedScheduleData}
-              storedScheduleSegments={enrichedStoredSegments}
-              focusedFlightNumber={analyticsFlightNumber}
-              onGoToManifestUpload={() => setActiveTab("manifest")}
-              onGoToSchedule={() => setActiveTab("schedule")}
-              activeLens={analyticsLens}
-              onChangeLens={handleChangeAnalyticsLens}
-            />
-          )}
-        </motion.div>
-      </AnimatePresence>
+      {/* Corporate Solid Fixed Footer starting right after the sidebar */}
+      <footer
+        id="app-footer"
+        className={`fixed bottom-0 left-0 right-0 z-30 bg-[#321B0A]/95 dark:bg-[#0D0703]/95 backdrop-blur-md border-t border-[#4C2812] py-3 px-4 sm:px-6 text-center text-[#E6D7C3] shadow-[0_-4px_16px_rgba(50,27,10,0.2)] transition-all duration-200 ${
+          isSidebarCollapsed ? "md:left-[68px]" : "md:left-56"
+        }`}
+      >
+        <div className="w-full flex flex-col md:flex-row items-center justify-between text-xs gap-2 px-1">
+          <p className="font-semibold text-[#F3E9D8]">© 2026 ASKY Airlines · Station Sales Audit & Flight Operations</p>
+          <div className="flex items-center gap-4 text-[#DECAB1]">
+            <span>Privacy</span>
+            <span>·</span>
+            <span>Audit Terms</span>
+            <span>·</span>
+            <span className="text-[#F7BA42] font-bold">v5.0</span>
+          </div>
+        </div>
+      </footer>
     </PageWrapper>
   );
 };

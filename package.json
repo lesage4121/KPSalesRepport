@@ -11,6 +11,8 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@azure/msal-browser": "^5.30.0",
+    "@azure/msal-react": "^5.8.3",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.1.14",
     "@types/topojson-client": "^3.1.5",

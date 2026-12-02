@@ -1,3 +1,8 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -20,8 +25,14 @@ import { WebCheckinBadge } from "../ui/WebCheckinBadge";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { useLanguage } from "../../context/LanguageContext";
 import {
+  evaluateClassDiscrepancy,
+  extractPnrFromRawLines,
   getDcsFlightDateSortOrder,
+  getSectorUgDgBadges,
+  isPassengerDowngrade,
+  isPassengerEto,
   isPassengerNoShow,
+  isPassengerUpgrade,
   isPassengerWebCheckin,
   isPassengerWithSeat,
   translateBaggageDeviation,
@@ -32,9 +43,7 @@ import {
   DateRangeValue,
   dcsDateToIso,
 } from "../ui/DateRangePicker";
-import { EmdAuditWincmdModal } from "./EmdAuditWincmdModal";
 import {
-  extractUniqueEmdsFromFlights,
   formatEmdMonetaryValue,
   normalizeEmdNumber,
 } from "../../utils/emdAudit";
@@ -42,8 +51,6 @@ import {
 interface ManifestAuditViewProps {
   parsedResult: ManifestParseResult;
   emdDetailsMap?: Record<string, EmdDocumentDetail>;
-  onImportEmdDetails?: (emds: EmdDocumentDetail[]) => void;
-  onClearEmdDetails?: () => void;
 }
 
 type AuditCategory =
@@ -53,6 +60,15 @@ type AuditCategory =
   | "TICKET_SEAT"
   | "LOYALTY";
 
+type TicketSubFilter =
+  | "ALL"
+  | "UP"
+  | "DG"
+  | "ETO"
+  | "PAPER_TKT"
+  | "NO_TKT"
+  | "NO_SHOW";
+
 interface CrossFlightPax {
   flight: ManifestFlight;
   passenger: ManifestPassenger;
@@ -61,11 +77,10 @@ interface CrossFlightPax {
 export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
   parsedResult,
   emdDetailsMap = {},
-  onImportEmdDetails,
-  onClearEmdDetails,
 }) => {
   const { language, pick } = useLanguage();
   const [category, setCategory] = useState<AuditCategory>("UNCOVERED_BAG");
+  const [ticketSubFilter, setTicketSubFilter] = useState<TicketSubFilter>("ALL");
   const [flightFilter, setFlightFilter] = useState<string>("ALL");
   const [dateRange, setDateRange] = useState<DateRangeValue>({
     startDate: "",
@@ -73,7 +88,6 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
   });
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedItem, setSelectedItem] = useState<CrossFlightPax | null>(null);
-  const [isEmdAuditModalOpen, setIsEmdAuditModalOpen] = useState(false);
 
   const availableIsoDates = useMemo(() => {
     const out = new Set<string>();
@@ -139,6 +153,9 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
       }
       if (
         p.editCodes.includes("ETO") ||
+        isPassengerUpgrade(p) ||
+        isPassengerDowngrade(p) ||
+        isPassengerEto(p) ||
         p.ticket?.isPaperTicket ||
         !p.ticket ||
         p.isOffloadedOrNoSeat ||
@@ -150,13 +167,23 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
     return { uncovered, missingBagWeight, coveredEmd, ticketSeat, loyalty };
   }, [allEntries]);
 
-  const scopedUniqueEmdCount = useMemo(() => {
-    const scope =
-      flightFilter === "ALL"
-        ? dateScopedFlights
-        : dateScopedFlights.filter((f) => f.id === flightFilter);
-    return extractUniqueEmdsFromFlights(scope).length;
-  }, [dateScopedFlights, flightFilter]);
+  const ticketSubCounts = useMemo(() => {
+    let up = 0;
+    let dg = 0;
+    let eto = 0;
+    let paper = 0;
+    let noTkt = 0;
+    let noShow = 0;
+    for (const { passenger: p } of allEntries) {
+      if (isPassengerUpgrade(p)) up++;
+      if (isPassengerDowngrade(p)) dg++;
+      if (isPassengerEto(p)) eto++;
+      if (p.ticket?.isPaperTicket) paper++;
+      if (!p.ticket) noTkt++;
+      if (isPassengerNoShow(p)) noShow++;
+    }
+    return { up, dg, eto, paper, noTkt, noShow };
+  }, [allEntries]);
 
   const filteredRows = useMemo(() => {
     const byCat = allEntries.filter(({ passenger: p }) => {
@@ -175,13 +202,23 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
         );
       }
       if (category === "TICKET_SEAT") {
-        return (
+        const matchesBase =
           p.editCodes.includes("ETO") ||
+          isPassengerUpgrade(p) ||
+          isPassengerDowngrade(p) ||
+          isPassengerEto(p) ||
           p.ticket?.isPaperTicket ||
           !p.ticket ||
           p.isOffloadedOrNoSeat ||
-          !isPassengerWithSeat(p)
-        );
+          !isPassengerWithSeat(p);
+        if (!matchesBase) return false;
+        if (ticketSubFilter === "UP") return isPassengerUpgrade(p);
+        if (ticketSubFilter === "DG") return isPassengerDowngrade(p);
+        if (ticketSubFilter === "ETO") return isPassengerEto(p);
+        if (ticketSubFilter === "PAPER_TKT") return Boolean(p.ticket?.isPaperTicket);
+        if (ticketSubFilter === "NO_TKT") return !p.ticket;
+        if (ticketSubFilter === "NO_SHOW") return isPassengerNoShow(p);
+        return true;
       }
       return (
         isPassengerWithSeat(p) &&
@@ -196,6 +233,13 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
         flight.flightNumber,
         flight.origin,
         passenger.fullNameDisplay,
+        passenger.bookingClass,
+        passenger.ticket?.bookingClass || "",
+        isPassengerUpgrade(passenger) ? "up upgrade ug" : "",
+        isPassengerDowngrade(passenger) ? "dg downgrade" : "",
+        isPassengerEto(passenger) ? "eto" : "",
+        passenger.pnr || extractPnrFromRawLines(passenger.rawLines) || "",
+        passenger.ticket?.paperTicketNumber || "",
         passenger.ticket?.ticketNumber || "",
         passenger.infant?.fullNameDisplay || "",
         passenger.infant?.birthDate || "",
@@ -205,12 +249,14 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
         ...passenger.emdNumbers,
         ...passenger.bags.map((b) => b.tag),
         ...(passenger.missingBaggageWeightDetails || []),
+        ...(passenger.cmRemarks || []),
+        ...(passenger.othsRemarks || []),
       ]
         .join(" ")
         .toLowerCase()
         .includes(q)
     );
-  }, [allEntries, category, searchTerm]);
+  }, [allEntries, category, ticketSubFilter, searchTerm]);
 
   const drawerIdx = selectedItem
     ? filteredRows.findIndex(
@@ -253,23 +299,6 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
         subtitle={`${activeCategoryLabel} · ${filteredRows.length} ${pick("dossiers", "records")}`}
         icon={<AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />}
         defaultOpen={false}
-        rightContent={
-          <button
-            type="button"
-            onClick={() => setIsEmdAuditModalOpen(true)}
-            className="px-2.5 py-1 rounded-lg border border-[#E89C1D]/60 bg-[#FDF4E3] dark:bg-[#2E1A0D] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[11px] font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
-            title={pick(
-              "Extraire les commandes WINCMD(\"PTRWEMD*...\") pour contrôler les montants des EMD",
-              "Extract WINCMD(\"PTRWEMD*...\") commands to audit EMD amounts"
-            )}
-          >
-            <CreditCard className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#E89C1D]" />
-            <span>Audit EMDs</span>
-            <span className="font-mono tabular-nums opacity-85">
-              ({scopedUniqueEmdCount})
-            </span>
-          </button>
-        }
       >
         <div className="space-y-4">
           {/* Sub-Tabs for Audit Categories */}
@@ -423,7 +452,7 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder={pick("Nom, EMD, FF, N° bagage...", "Name, EMD, FF, bag tag...")}
+              placeholder={pick("Nom, PNR, billet, EMD, FF, N° bagage...", "Name, PNR, ticket, EMD, FF, bag tag...")}
               className="w-full min-h-[40px] pl-8 pr-3 py-1.5 bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#5C351B] rounded-xl text-xs font-medium text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
             />
           </div>
@@ -438,25 +467,45 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
             <WebCheckinBadge />
             {filteredRows.filter((r) => isPassengerWebCheckin(r.passenger)).length} WB
           </span>
-          <button
-            type="button"
-            onClick={() => setIsEmdAuditModalOpen(true)}
-            className="font-sans px-3 py-1.5 rounded-xl border border-[#E89C1D]/60 bg-[#FDF4E3] dark:bg-[#2E1A0D] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
-            title={pick(
-              "Extraire les commandes WINCMD(\"PTRWEMD*...\") pour contrôler les montants des EMD",
-              "Extract WINCMD(\"PTRWEMD*...\") commands to audit EMD amounts"
-            )}
-          >
-            <CreditCard className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#E89C1D]" />
-            <span>Audit EMDs</span>
-            <span className="font-mono tabular-nums opacity-85">
-              ({scopedUniqueEmdCount})
-            </span>
-          </button>
         </div>
       </div>
         </div>
       </CollapsiblePanel>
+
+      {category === "TICKET_SEAT" && (
+        <div className="flex flex-wrap items-center gap-1.5 bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl px-4 py-2.5 text-xs">
+          <span className="font-semibold text-[#6E472B] dark:text-[#DECAB1] mr-1">
+            {pick("Filtrer contrôle billet :", "Filter ticket audit:")}
+          </span>
+          {(
+            [
+              { id: "ALL", label: pick("Tous", "All"), count: counts.ticketSeat },
+              { id: "UP", label: "UP (Upgrade)", count: ticketSubCounts.up },
+              { id: "DG", label: "DG (Downgrade)", count: ticketSubCounts.dg },
+              { id: "ETO", label: "ETO", count: ticketSubCounts.eto },
+              { id: "PAPER_TKT", label: pick("Billet papier", "Paper TKT"), count: ticketSubCounts.paper },
+              { id: "NO_TKT", label: pick("Sans billet", "No Ticket"), count: ticketSubCounts.noTkt },
+              { id: "NO_SHOW", label: "No-Show", count: ticketSubCounts.noShow },
+            ] as { id: TicketSubFilter; label: string; count: number }[]
+          ).map((pill) => {
+            const active = ticketSubFilter === pill.id;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                onClick={() => setTicketSubFilter(pill.id)}
+                className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold border transition cursor-pointer ${
+                  active
+                    ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] border-[#4C2812] dark:border-[#E89C1D]"
+                    : "bg-[#FAF7F2] dark:bg-[#28170C] text-[#4C2812] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#5C351B] hover:border-[#E89C1D]"
+                }`}
+              >
+                {pill.label} ({pill.count})
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Table */}
       <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden">
@@ -471,6 +520,7 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
                 <tr className="bg-[#4C2812] dark:bg-[#2E180A] text-[#F7BA42] border-b border-[#321B0A] dark:border-[#5C351B] text-[11px] font-semibold uppercase tracking-wider">
                   <th className="py-3 pl-5 pr-3">{pick("Vol & Tronçon", "Flight & Sector")}</th>
                   <th className="py-3 px-3">{pick("Ordre (Classe) & Passager", "Seq (Class) & Passenger")}</th>
+                  <th className="py-3 px-3">PNR</th>
                   <th className="py-3 px-3">
                     <span className="inline-flex items-center gap-1.5">
                       <span>{pick("Cabine / Siège", "Cabin / Seat")}</span>
@@ -491,6 +541,19 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
                     passenger.bagsDeclaredCount || 0,
                     passenger.bagsTotalDeclaredLine?.count || 0
                   );
+                  const resolvedPnr =
+                    passenger.pnr || extractPnrFromRawLines(passenger.rawLines) || "";
+                  const classDiscrepancy =
+                    passenger.classDiscrepancy ??
+                    evaluateClassDiscrepancy(
+                      passenger.bookingClass,
+                      passenger.ticket?.bookingClass
+                    );
+                  const sectorUgDg = getSectorUgDgBadges(
+                    passenger,
+                    flight.origin,
+                    passenger.destination
+                  );
 
                   return (
                     <tr
@@ -503,9 +566,25 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
                       }`}
                     >
                       <td className="py-3 pl-5 pr-3 font-mono font-bold text-[#321B0A] dark:text-[#FAF7F2] whitespace-nowrap">
-                        <span className="text-[#8C5214] dark:text-[#F7BA42] mr-1.5">{flight.date}</span>
-                        · {flight.airline} {flight.flightNumber} · {flight.origin} →{" "}
-                        {passenger.destination}
+                        <div className="inline-flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[#8C5214] dark:text-[#F7BA42]">{flight.date}</span>
+                          <span>
+                            · {flight.airline} {flight.flightNumber} · {flight.origin} →{" "}
+                            {passenger.destination}
+                          </span>
+                          {sectorUgDg.map((flag) => (
+                            <span
+                              key={flag}
+                              className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-bold uppercase ${
+                                flag === "UG"
+                                  ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700"
+                                  : "bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700"
+                              }`}
+                            >
+                              {flag}
+                            </span>
+                          ))}
+                        </div>
                       </td>
                       <td className="py-3 px-3">
                         <div className="inline-flex items-center gap-1.5">
@@ -524,9 +603,34 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
                           </span>
                         </div>
                       </td>
+                      <td className="py-3 px-3 font-mono whitespace-nowrap">
+                        {resolvedPnr ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[11px] font-bold tracking-wider">
+                            {resolvedPnr}
+                          </span>
+                        ) : (
+                          <span className="text-[#8C5214]/50 dark:text-[#DECAB1]/40">—</span>
+                        )}
+                      </td>
                       <td className="py-3 px-3 font-mono text-[#6E472B] dark:text-[#DECAB1] whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <span>{passenger.cabinClass} ({passenger.bookingClass}) ·</span>
+                        <div className="inline-flex items-center gap-1.5 flex-wrap">
+                          <span>{passenger.cabinClass} ({passenger.bookingClass})</span>
+                          {classDiscrepancy === "UP" && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 font-sans text-[10px] font-bold uppercase">
+                              UP{passenger.ticket?.bookingClass ? ` (${passenger.ticket.bookingClass})` : ""}
+                            </span>
+                          )}
+                          {classDiscrepancy === "DG" && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700 font-sans text-[10px] font-bold uppercase">
+                              DG{passenger.ticket?.bookingClass ? ` (${passenger.ticket.bookingClass})` : ""}
+                            </span>
+                          )}
+                          {classDiscrepancy === "ETO" && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 font-sans text-[10px] font-bold uppercase">
+                              ETO{passenger.ticket?.bookingClass ? ` (${passenger.ticket.bookingClass})` : ""}
+                            </span>
+                          )}
+                          <span>·</span>
                           {isPassengerWebCheckin(passenger) && <WebCheckinBadge />}
                           <span>{passenger.seat || pick("Sans siège", "No seat")}</span>
                         </div>
@@ -627,20 +731,50 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
                                 No-Show ({pick("sans siège", "unseated")})
                               </span>
                             )}
-                            <span>
-                              {passenger.editCodes.includes("ETO") &&
-                                "Coupon ETO (Out of Sync) · "}
-                              {passenger.ticket?.isPaperTicket &&
-                                pick(
-                                  `Billet papier ${passenger.ticket.ticketNumber}`,
-                                  `Paper ticket ${passenger.ticket.ticketNumber}`
+                            {classDiscrepancy === "UP" && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 font-bold text-[10px]">
+                                {pick(
+                                  `UP (Résa ${passenger.bookingClass} / Billet ${passenger.ticket?.bookingClass || "?"})`,
+                                  `UP (Book ${passenger.bookingClass} / Tkt ${passenger.ticket?.bookingClass || "?"})`
                                 )}
+                              </span>
+                            )}
+                            {classDiscrepancy === "DG" && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700 font-bold text-[10px]">
+                                {pick(
+                                  `DG (Résa ${passenger.bookingClass} / Billet ${passenger.ticket?.bookingClass || "?"})`,
+                                  `DG (Book ${passenger.bookingClass} / Tkt ${passenger.ticket?.bookingClass || "?"})`
+                                )}
+                              </span>
+                            )}
+                            <span>
+                              {(classDiscrepancy === "ETO" ||
+                                (passenger.editCodes.includes("ETO") &&
+                                  classDiscrepancy !== "UP" &&
+                                  classDiscrepancy !== "DG")) &&
+                                pick(
+                                  `Coupon ETO (même cabine : ${passenger.bookingClass} vs ${passenger.ticket?.bookingClass || "?"}) · `,
+                                  `Coupon ETO (same cabin: ${passenger.bookingClass} vs ${passenger.ticket?.bookingClass || "?"}) · `
+                                )}
+                              {passenger.ticket?.isPaperTicket && (
+                                <span className="font-mono font-bold text-rose-600 dark:text-rose-400">
+                                  {pick(
+                                    `Billet papier ${passenger.ticket.paperTicketNumber || passenger.ticket.ticketNumber}`,
+                                    `Paper ticket ${passenger.ticket.paperTicketNumber || passenger.ticket.ticketNumber}`
+                                  )}
+                                </span>
+                              )}
                               {!passenger.ticket &&
                                 pick(
                                   "Aucun billet électronique",
                                   "No electronic ticket"
                                 )}
                             </span>
+                            {passenger.cmRemarks && passenger.cmRemarks.length > 0 && (
+                              <div className="w-full text-[11px] font-mono text-indigo-700 dark:text-indigo-300">
+                                CM: {passenger.cmRemarks.join(" | ")}
+                              </div>
+                            )}
                           </div>
                         )}
                         {category === "LOYALTY" && (
@@ -684,6 +818,7 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
       <PassengerDossierDrawer
         passenger={selectedItem?.passenger || null}
         flight={selectedItem?.flight || null}
+        allFlights={parsedResult.flights}
         emdDetailsMap={emdDetailsMap}
         onClose={() => setSelectedItem(null)}
         hasPrev={drawerIdx > 0}
@@ -696,17 +831,6 @@ export const ManifestAuditView: React.FC<ManifestAuditViewProps> = ({
             setSelectedItem(filteredRows[drawerIdx + 1]);
           }
         }}
-      />
-
-      <EmdAuditWincmdModal
-        isOpen={isEmdAuditModalOpen}
-        onClose={() => setIsEmdAuditModalOpen(false)}
-        flights={dateScopedFlights}
-        initialFlightId={flightFilter !== "ALL" ? flightFilter : undefined}
-        dateLabel={parsedResult.manifestDate}
-        emdDetailsMap={emdDetailsMap}
-        onImportEmdDetails={onImportEmdDetails}
-        onClearEmdDetails={onClearEmdDetails}
       />
     </div>
   );

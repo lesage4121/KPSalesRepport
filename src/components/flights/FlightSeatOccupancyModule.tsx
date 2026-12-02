@@ -8,6 +8,7 @@ import { Armchair, Layers, MoveHorizontal, MoveVertical, Plane } from "lucide-re
 import { SeatOccupancyAnalytics } from "../../utils/flightAnalytics";
 import { useLanguage } from "../../context/LanguageContext";
 import { Donut3DChart, Donut3DSlice } from "../ui/Donut3DChart";
+import { ExpandableChartCard } from "../ui/ExpandableChartCard";
 
 interface FlightSeatOccupancyModuleProps {
   seatOccupancy: SeatOccupancyAnalytics;
@@ -121,9 +122,10 @@ export const FlightSeatOccupancyModule: React.FC<FlightSeatOccupancyModuleProps>
         name: isFr ? p.labelFr : p.labelEn,
         value: cabinFilter === "Y" ? p.eco : cabinFilter === "C" ? p.biz : p.total,
         color: POSITION_COLORS[p.position] || "#64748B",
+        detail: `Y: ${p.eco.toLocaleString(locale)} · C: ${p.biz.toLocaleString(locale)}`,
       }))
       .filter((s) => s.value > 0);
-  }, [seatOccupancy.positionBreakdown, cabinFilter, isFr]);
+  }, [seatOccupancy.positionBreakdown, cabinFilter, isFr, locale]);
 
   const zonePieData = useMemo<Donut3DSlice[]>(() => {
     return seatOccupancy.zoneBreakdown
@@ -131,9 +133,10 @@ export const FlightSeatOccupancyModule: React.FC<FlightSeatOccupancyModuleProps>
         name: isFr ? z.labelFr : z.labelEn,
         value: cabinFilter === "Y" ? z.eco : cabinFilter === "C" ? z.biz : z.total,
         color: ZONE_COLORS[z.zone] || "#6366F1",
+        detail: `${pick("Rangées", "Rows")} ${z.rowRange} · Y: ${z.eco.toLocaleString(locale)} · C: ${z.biz.toLocaleString(locale)}`,
       }))
       .filter((s) => s.value > 0);
-  }, [seatOccupancy.zoneBreakdown, cabinFilter, isFr]);
+  }, [seatOccupancy.zoneBreakdown, cabinFilter, isFr, locale]);
 
   // Build actual aircraft seat columns: A B C | Couloir | J K L (or D E F only if actually present in data)
   const cabinColumns = useMemo(() => {
@@ -383,40 +386,40 @@ export const FlightSeatOccupancyModule: React.FC<FlightSeatOccupancyModuleProps>
 
       {/* 3D Solid Pie Charts: Positions (Window / Aisle / Middle) & Zones (Zone A / Zone B / Zone C) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <h5 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-              {pick("Position sur Rangée", "Seat Position Mix")}
-            </h5>
-            <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {activeTotal.toLocaleString(locale)} {pick("sièges", "seats")}
-            </span>
-          </div>
-          <Donut3DChart
-            variant="pie"
-            data={positionPieData}
-            legendLayout="right"
-            heightClass="min-h-[220px]"
-          />
-        </div>
+        <ExpandableChartCard
+          variant="slate"
+          title={pick("Position sur Rangée", "Seat Position Mix")}
+          expandLabel={pick("Agrandir", "Expand")}
+          closeLabel={pick("Fermer", "Close")}
+        >
+          {(isExpanded) => (
+            <Donut3DChart
+              variant="pie"
+              data={positionPieData}
+              legendLayout="right"
+              isExpanded={isExpanded}
+              heightClass={isExpanded ? "h-full" : "min-h-[220px]"}
+            />
+          )}
+        </ExpandableChartCard>
 
-        <div className="rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4 space-y-2">
-          <div className="flex items-center justify-between">
-            <h5 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-indigo-500" />
-              {pick("Répartition par Zone Cabine", "Cabin Zone Distribution")}
-            </h5>
-            <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {seatOccupancy.rowHeatmap.length} {pick("rangées actives", "active rows")}
-            </span>
-          </div>
-          <Donut3DChart
-            variant="pie"
-            data={zonePieData}
-            legendLayout="right"
-            heightClass="min-h-[220px]"
-          />
-        </div>
+        <ExpandableChartCard
+          variant="slate"
+          icon={<Layers className="w-3.5 h-3.5 text-indigo-500" />}
+          title={pick("Répartition par Zone Cabine", "Cabin Zone Distribution")}
+          expandLabel={pick("Agrandir", "Expand")}
+          closeLabel={pick("Fermer", "Close")}
+        >
+          {(isExpanded) => (
+            <Donut3DChart
+              variant="pie"
+              data={zonePieData}
+              legendLayout="right"
+              isExpanded={isExpanded}
+              heightClass={isExpanded ? "h-full" : "min-h-[220px]"}
+            />
+          )}
+        </ExpandableChartCard>
       </div>
 
       {/* FULL-WIDTH AIRCRAFT CABIN PLAN (ZERO CLIPPING / ALL ROWS ON SCREEN) */}
@@ -436,10 +439,7 @@ export const FlightSeatOccupancyModule: React.FC<FlightSeatOccupancyModuleProps>
             </div>
           ) : (
             <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              {pick(
-                `${cabinColumns.leftCols.join(" ")} | Couloir | ${cabinColumns.rightCols.join(" ")} · Survoler ou cliquer un siège`,
-                `${cabinColumns.leftCols.join(" ")} | Aisle | ${cabinColumns.rightCols.join(" ")} · Hover or click any seat`
-              )}
+              {cabinColumns.leftCols.join(" ")} | {cabinColumns.rightCols.join(" ")}
             </div>
           )}
         </div>
@@ -1017,9 +1017,6 @@ export const FlightSeatOccupancyModule: React.FC<FlightSeatOccupancyModuleProps>
           <h5 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
             {pick("Top Sièges les Plus Occupés", "Most Occupied Seats")}
           </h5>
-          <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-            {pick("Cliquer pour mettre en surbrillance sur l'avion", "Click to highlight on aircraft")}
-          </span>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2">
           {topSeatsFiltered.map((s, idx) => {

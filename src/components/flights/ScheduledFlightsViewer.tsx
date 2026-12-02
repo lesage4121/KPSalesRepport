@@ -12,8 +12,6 @@ import {
   Filter, 
   Plane, 
   RotateCcw, 
-  Copy, 
-  Check, 
   ArrowRight,
   BadgeCheck,
   Calendar,
@@ -26,6 +24,8 @@ import {
   Pencil,
   Database,
   Download,
+  FileSpreadsheet,
+  FileDown,
 } from "lucide-react";
 import {
   FlightScheduleParseResult,
@@ -53,6 +53,7 @@ import {
 } from "../../utils/flightParser";
 import {
   AirportStationRecord,
+  StoredFlightScheduleRecord,
   getAllStationsFromDb,
 } from "../../utils/manifestDb";
 import { WincmdExportModal } from "./WincmdExportModal";
@@ -65,6 +66,10 @@ import {
 } from "./ScheduleImportProgress";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { FilterOptionField, FilterOptionItem } from "./FilterOptionField";
+import {
+  exportScheduledFlightsToExcel,
+  exportScheduledFlightsToPdf,
+} from "../../utils/flightStatsExport";
 import { useLanguage } from "../../context/LanguageContext";
 
 interface ScheduledFlightsViewerProps {
@@ -75,6 +80,9 @@ interface ScheduledFlightsViewerProps {
   onFlightStatusLoaded?: (details: FlightStatusDetail[]) => void;
   onUpsertFlightStatusDetail?: (detail: FlightStatusDetail) => void;
   onRemoveManualFlightStatusDetail?: (id: string) => void;
+  savedSchedules?: StoredFlightScheduleRecord[];
+  onSelectSavedScheduleDate?: (dateKey: string) => void;
+  onDeleteSavedScheduleDate?: (dateKey: string) => void;
 }
 
 export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
@@ -84,7 +92,11 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   onFlightStatusLoaded,
   onUpsertFlightStatusDetail,
   onRemoveManualFlightStatusDetail,
+  savedSchedules: savedSchedulesProp,
+  onSelectSavedScheduleDate,
+  onDeleteSavedScheduleDate,
 }) => {
+  const savedSchedules: StoredFlightScheduleRecord[] = savedSchedulesProp ?? [];
   const { language, pick } = useLanguage();
   const [rawContent, setRawContent] = useState<string>("");
   const [internalParsedData, setInternalParsedData] = useState<FlightScheduleParseResult | null>(null);
@@ -117,6 +129,8 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   };
 
   const [isDragging, setIsDragging] = useState(false);
+  const [isImportMode, setIsImportMode] = useState(false);
+  const [confirmDeleteDateKey, setConfirmDeleteDateKey] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<{
     type: "success" | "error";
@@ -130,6 +144,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
     onComplete: (parsed, text) => {
       setImportError(null);
       setRawContent(text);
+      setIsImportMode(false);
       updateParsedData(parsed);
     },
     onError: (message) => {
@@ -155,9 +170,15 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   const [stations, setStations] = useState<AirportStationRecord[]>([]);
   const [quickPtrgdDate, setQuickPtrgdDate] = useState<string>(() => getTodayDcsDate());
   const [quickPtrgdScope, setQuickPtrgdScope] = useState<"KP_OPERATED" | "ALL">("KP_OPERATED");
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [savedScheduleDateFilter, setSavedScheduleDateFilter] = useState<string>("");
   const [selectedDetailSegment, setSelectedDetailSegment] = useState<FlightSegment | null>(null);
   const [editingEquipmentSegment, setEditingEquipmentSegment] = useState<FlightSegment | null>(null);
+
+  const filteredSavedSchedules = useMemo(() => {
+    const q = savedScheduleDateFilter.trim().toUpperCase();
+    if (!q) return savedSchedules;
+    return savedSchedules.filter((rec) => rec.dateKey.toUpperCase().includes(q));
+  }, [savedSchedules, savedScheduleDateFilter]);
 
   useEffect(() => {
     let active = true;
@@ -421,12 +442,37 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
     };
   }, [parsedData, carrierFilter]);
 
-  // Quick single copy
-  const handleCopyWincmd = (cmd: string, id: string) => {
-    navigator.clipboard.writeText(cmd);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
-  };
+  const activeFilterSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (carrierFilter === "KP") parts.push(pick("Opérateur: KP", "Carrier: KP"));
+    else if (carrierFilter === "CODESHARE") parts.push("Codeshare");
+    if (originFilter !== "ALL") parts.push(`${pick("Orig", "Orig")}: ${originFilter}`);
+    if (destinationFilter !== "ALL") parts.push(`Dest: ${destinationFilter}`);
+    if (registrationFilter !== "ALL") {
+      parts.push(
+        `${pick("Immat", "Reg")}: ${
+          registrationFilter === "MISSING"
+            ? pick("Sans immat.", "Missing")
+            : registrationFilter
+        }`
+      );
+    }
+    if (ptrgStatusFilter !== "ALL") parts.push(`PTRG*: ${ptrgStatusFilter}`);
+    if (statusFilter !== "ALL") parts.push(`${pick("Réel", "Actual")}: ${statusFilter}`);
+    if (segmentFilter !== "ALL") parts.push(`${pick("Tronçons", "Legs")}: ${segmentFilter}`);
+    if (searchTerm.trim()) parts.push(`"${searchTerm.trim()}"`);
+    return parts.join(" · ");
+  }, [
+    carrierFilter,
+    originFilter,
+    destinationFilter,
+    registrationFilter,
+    ptrgStatusFilter,
+    statusFilter,
+    segmentFilter,
+    searchTerm,
+    pick,
+  ]);
 
   // PTRG* Flight Details Export & Import handlers
   const ptrgExportSummary = useMemo(
@@ -543,10 +589,30 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
 
   return (
     <div className="space-y-8">
-      {/* If no data is loaded yet, show the main upload drop area */}
-      {!parsedData ? (
+      {/* If no data is loaded yet or user is importing a new schedule file */}
+      {!parsedData || isImportMode ? (
         <div className="space-y-6">
           <div className="bg-white dark:bg-[#1F1209] rounded-3xl border border-[#E6D7C3] dark:border-[#4C2812] shadow-xl overflow-hidden p-8 md:p-12">
+            {isImportMode && parsedData && (
+              <div className="mb-6 flex items-center justify-between gap-2 pb-4 border-b border-[#E6D7C3] dark:border-[#4C2812]">
+                <button
+                  type="button"
+                  onClick={() => setIsImportMode(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] border border-[#E6D7C3] dark:border-[#5C351B] text-xs font-bold text-[#4C2812] dark:text-[#F7BA42] cursor-pointer transition"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>
+                    {pick(
+                      `Retour au programme du ${parsedData.date}`,
+                      `Back to ${parsedData.date} schedule`
+                    )}
+                  </span>
+                </button>
+                <span className="text-xs font-mono text-[#6E472B] dark:text-[#DECAB1]">
+                  {pick("Import d'une nouvelle date", "Import new schedule date")}
+                </span>
+              </div>
+            )}
             <div className="max-w-2xl mx-auto text-center space-y-6">
               <div className="inline-flex bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] p-4 rounded-3xl text-[#4C2812] dark:text-[#F7BA42] shadow-sm">
                 <Upload className="w-10 h-10 text-[#E89C1D]" />
@@ -625,25 +691,6 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                     )}
                   </span>
                 </div>
-                <h4 className="text-base font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                  {pick(
-                    "Extraction des vols par station (GD* / PTRGD*)",
-                    "Station-by-Station Flight Extraction (GD* / PTRGD*)"
-                  )}
-                </h4>
-                <p className="text-xs text-[#6E472B] dark:text-[#DECAB1] leading-relaxed">
-                  {pick(
-                    "Générez et téléchargez en ANSI le lot de commandes ",
-                    "Generate and download in ANSI the batch of commands "
-                  )}
-                  <code className="font-mono font-semibold text-[#4C2812] dark:text-[#F7BA42]">
-                    WINCMD(&quot;PTRGD*LFW/{isQuickDateValid ? quickNormalizedDate : "21NOV"}/T0000-2359/ALL‡A&quot;)
-                  </code>
-                  {pick(
-                    ` pour l'ensemble des stations enregistrées (${stations.length} stations en base).`,
-                    ` across all stored network stations (${stations.length} stations in DB).`
-                  )}
-                </p>
               </div>
 
               <div className="flex flex-wrap items-end gap-3 shrink-0">
@@ -730,6 +777,124 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
               </div>
             </div>
           </div>
+
+          {savedSchedules.length > 0 && (
+            <div className="bg-white dark:bg-[#1F1209] rounded-3xl border border-[#E6D7C3] dark:border-[#4C2812] p-5 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                  <Database className="w-4 h-4 text-[#8C5214] dark:text-[#F7BA42]" />
+                  <span>
+                    {pick(
+                      `Programmes enregistrés en base (${filteredSavedSchedules.length}/${savedSchedules.length})`,
+                      `Saved schedules in database (${filteredSavedSchedules.length}/${savedSchedules.length})`
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={
+                      /^\d{2}[A-Z]{3}$/.test(savedScheduleDateFilter.trim().toUpperCase())
+                        ? formatDcsDateToIso(savedScheduleDateFilter.trim().toUpperCase())
+                        : ""
+                    }
+                    onChange={(e) => {
+                      const dcs = formatIsoDateToDcs(e.target.value);
+                      if (dcs) setSavedScheduleDateFilter(dcs);
+                    }}
+                    className="px-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[11px] font-semibold text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D] tabular-nums"
+                    title={pick("Sélectionner une date", "Select a date")}
+                  />
+                  <div className="relative">
+                    <Search className="w-3 h-3 text-[#8C5214] dark:text-[#F7BA42] absolute left-2 top-2" />
+                    <input
+                      type="text"
+                      value={savedScheduleDateFilter}
+                      onChange={(e) => setSavedScheduleDateFilter(e.target.value.toUpperCase())}
+                      placeholder={pick("Date (ex: 01DEC)", "Date (e.g. 01DEC)")}
+                      className="w-32 pl-6 pr-2 py-1 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[11px] font-mono font-bold uppercase text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
+                    />
+                  </div>
+                  {savedScheduleDateFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setSavedScheduleDateFilter("")}
+                      className="text-[11px] font-bold text-rose-700 dark:text-rose-400 hover:underline px-1 cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 max-h-[126px] overflow-y-auto pr-1">
+                {filteredSavedSchedules.map((rec) => {
+                  const isActive =
+                    parsedData &&
+                    normalizeDcsScheduleDate(parsedData.date) === rec.dateKey;
+                  const isConfirming = confirmDeleteDateKey === rec.dateKey;
+                  return (
+                    <div
+                      key={rec.dateKey}
+                      className={`p-2.5 rounded-xl border transition flex items-center justify-between gap-2 ${
+                        isActive
+                          ? "bg-[#FDF4E3] dark:bg-[#2E1A0D] border-[#E89C1D]"
+                          : "bg-[#FAF7F2] dark:bg-[#28170C] border-[#E6D7C3] dark:border-[#4C2812]"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectSavedScheduleDate?.(rec.dateKey);
+                          setIsImportMode(false);
+                        }}
+                        className="text-left flex-1 min-w-0 cursor-pointer"
+                      >
+                        <div className="font-mono text-xs font-extrabold text-[#4C2812] dark:text-[#F7BA42]">
+                          {rec.dateKey}
+                        </div>
+                        <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] tabular-nums truncate">
+                          {rec.data.kpOperatedSegmentsCount} KP · {rec.data.segments.length} {pick("tronçons", "legs")}
+                        </div>
+                      </button>
+
+                      {onDeleteSavedScheduleDate && (
+                        !isConfirming ? (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteDateKey(rec.dateKey)}
+                            className="p-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[#8C5214] dark:text-[#DECAB1] hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer shrink-0"
+                            title={pick(`Supprimer le programme du ${rec.dateKey}`, `Delete schedule for ${rec.dateKey}`)}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <div className="inline-flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteSavedScheduleDate(rec.dateKey);
+                                setConfirmDeleteDateKey(null);
+                              }}
+                              className="px-2 py-1 rounded bg-rose-700 text-white text-[10px] font-bold cursor-pointer"
+                            >
+                              OK
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteDateKey(null)}
+                              className="px-2 py-1 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#FAF7F2] text-[10px] font-semibold cursor-pointer"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         /* Data Loaded View */
@@ -754,6 +919,27 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
             defaultOpen={true}
             rightContent={
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {savedSchedules.length > 0 && onSelectSavedScheduleDate && (
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C]">
+                    <Calendar className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#F7BA42] shrink-0" />
+                    <select
+                      value={normalizeDcsScheduleDate(parsedData.date)}
+                      onChange={(e) => onSelectSavedScheduleDate(e.target.value)}
+                      className="bg-transparent text-xs font-mono font-bold text-[#4C2812] dark:text-[#FAF7F2] focus:outline-none cursor-pointer pr-1"
+                      title={pick("Changer la date du programme", "Switch schedule date")}
+                    >
+                      {savedSchedules.map((rec) => (
+                        <option
+                          key={rec.dateKey}
+                          value={rec.dateKey}
+                          className="bg-white dark:bg-[#1F1209] text-[#321B0A] dark:text-[#FAF7F2]"
+                        >
+                          {rec.dateKey} ({rec.data.kpOperatedSegmentsCount} KP)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => setIsStationPtrgdModalOpen(true)}
@@ -771,12 +957,12 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   onClick={() => setIsWincmdModalOpen(true)}
                   className="group inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#4C2812] via-[#3B1E0D] to-[#281408] dark:from-[#E89C1D] dark:via-[#F0A82E] dark:to-[#D48B13] hover:brightness-110 text-[#F7BA42] dark:text-[#1F1209] border border-[#E89C1D]/55 dark:border-[#F7BA42]/70 text-xs font-extrabold shadow-md shadow-amber-950/15 transition-all cursor-pointer shrink-0"
                   title={pick(
-                    "Ouvrir les options Sabre CMD, l'aperçu et les exports (ANSI, Excel, Texte)",
-                    "Open Sabre CMD options, preview & exports (ANSI, Excel, Text)"
+                    "Ouvrir les options Manifest CMD, l'aperçu et les exports (ANSI, Excel, Texte)",
+                    "Open Manifest CMD options, preview & exports (ANSI, Excel, Text)"
                   )}
                 >
                   <Layers className="w-3.5 h-3.5 transition-transform group-hover:scale-110" />
-                  <span>Sabre CMD</span>
+                  <span>Manifest CMD</span>
                   <span className="px-1.5 py-0.5 rounded-md bg-[#E89C1D]/20 dark:bg-[#1F1209]/15 text-[10px] font-mono font-bold tabular-nums">
                     {filteredSegments.length}
                   </span>
@@ -784,13 +970,13 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    updateParsedData(null);
-                    setRawContent("");
+                    setImportError(null);
+                    setIsImportMode(true);
                   }}
-                  className="text-xs text-[#4C2812] dark:text-[#FAF7F2] hover:text-[#321B0A] dark:hover:text-[#F7BA42] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] border border-[#E6D7C3] dark:border-[#5C351B] font-bold px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1.5 shrink-0"
+                  className="text-xs text-[#4C2812] dark:text-[#FAF7F2] hover:text-[#321B0A] dark:hover:text-[#F7BA42] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] border border-[#E6D7C3] dark:border-[#5C351B] font-bold px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1.5 shrink-0 whitespace-nowrap"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  {pick("Changer fichier", "Change file")}
+                  <Upload className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#F7BA42]" />
+                  {pick("Importer / Changer", "Import / Switch")}
                 </button>
               </div>
             }
@@ -915,7 +1101,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   )}
                 >
                   <Terminal className="w-3.5 h-3.5 text-[#E89C1D]" />
-                  <span>Sabre CMD</span>
+                  <span>Détails CMD</span>
                   <span className="font-mono text-[10px] opacity-85">
                     ({ptrgExportSummary.uniqueCount})
                   </span>
@@ -972,6 +1158,54 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
             subtitle={`${filteredSegments.length} / ${parsedData.segments.length} ${pick("tronçons", "legs")}`}
             icon={<Filter className="w-4 h-4 text-[#4C2812] dark:text-[#F7BA42]" />}
             defaultOpen={false}
+            rightContent={
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportScheduledFlightsToPdf(
+                      filteredSegments,
+                      parsedData.date,
+                      statusDetails,
+                      {
+                        totalSegmentsCount: parsedData.segments.length,
+                        language,
+                        filterSummary: activeFilterSummary,
+                      }
+                    )
+                  }
+                  disabled={filteredSegments.length === 0}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#d48b13] disabled:opacity-45 text-[#F7BA42] dark:text-[#1F1209] text-[11px] font-bold transition cursor-pointer shadow-xs"
+                  title={pick(
+                    "Exporter le programme filtré en PDF",
+                    "Export filtered schedule to PDF"
+                  )}
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportScheduledFlightsToExcel(
+                      filteredSegments,
+                      parsedData.date,
+                      statusDetails,
+                      language
+                    )
+                  }
+                  disabled={filteredSegments.length === 0}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 text-white text-[11px] font-bold transition cursor-pointer shadow-xs"
+                  title={pick(
+                    "Exporter le programme filtré en Excel (.xlsx)",
+                    "Export filtered schedule to Excel (.xlsx)"
+                  )}
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Excel</span>
+                </button>
+              </div>
+            }
           >
             <div className="space-y-2.5">
               {/* Top Bar: Free Search + Reset */}
@@ -980,7 +1214,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   <Search className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#F7BA42] absolute left-3 top-2" />
                   <input
                     type="text"
-                    placeholder={pick("Rechercher vol, aéroport, immat., WINCMD...", "Search flight, airport, reg., WINCMD...")}
+                    placeholder={pick("Rechercher vol, aéroport, immat...", "Search flight, airport, reg...")}
                     value={searchTerm}
                     onChange={(e) => setSearchTerm(e.target.value)}
                     className="w-full pl-8 pr-3 py-1.5 bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#5C351B] rounded-lg text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
@@ -1158,14 +1392,13 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                     <th className="py-3.5 px-3">{pick("Statut", "Status")}</th>
                     <th className="py-3.5 px-3">{pick("Estimé", "Sched.")}</th>
                     <th className="py-3.5 px-3">{pick("Réel", "Actual")}</th>
-                    <th className="py-3.5 px-3">WINCMD</th>
                     <th className="py-3.5 px-3 text-center">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E6D7C3]/70 dark:divide-[#4C2812]/70 font-medium text-[#321B0A] dark:text-[#FAF7F2]">
                   {filteredSegments.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="py-12 text-center text-[#6E472B] dark:text-[#DECAB1]">
+                      <td colSpan={9} className="py-12 text-center text-[#6E472B] dark:text-[#DECAB1]">
                         {pick(
                           "Aucun vol ne correspond à vos critères de recherche.",
                           "No flights match your search criteria."
@@ -1450,46 +1683,24 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                             )}
                           </td>
 
-                          {/* WINCMD */}
-                          <td className="py-3 px-3 font-mono text-[11px] text-[#4C2812] dark:text-[#F7BA42] truncate max-w-[200px]">
-                            <span className="bg-[#FAF7F2] dark:bg-[#28170C] px-2 py-1 rounded border border-[#E6D7C3] dark:border-[#5C351B] select-all">
-                              {segment.wincmd}
-                            </span>
-                          </td>
-
                           {/* Action */}
                           <td className="py-3 px-3 text-center whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => setSelectedDetailSegment(segment)}
-                                className={`px-2 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
-                                  detail
-                                    ? "border-[#E89C1D]/60 bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#4C2812] dark:text-[#F7BA42] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
-                                    : "border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A]"
-                                }`}
-                                title={pick(
-                                  "Explorer les détails complets du vol (embarquement, porte, escales, règles DCS)",
-                                  "Explore full flight details (boarding time, gate, itinerary, DCS rules)"
-                                )}
-                              >
-                                <Eye className="w-3 h-3" />
-                                <span>{pick("Détails", "Details")}</span>
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => handleCopyWincmd(segment.wincmd, segment.id)}
-                                className="p-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] hover:bg-[#FAF7F2] dark:hover:bg-[#351F11] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#4C2812] dark:hover:text-[#F7BA42] transition cursor-pointer"
-                                title={pick("Copier la commande WINCMD", "Copy WINCMD command")}
-                              >
-                                {copiedId === segment.id ? (
-                                  <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
-                              </button>
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedDetailSegment(segment)}
+                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
+                                detail
+                                  ? "border-[#E89C1D]/60 bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#4C2812] dark:text-[#F7BA42] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
+                                  : "border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A]"
+                              }`}
+                              title={pick(
+                                "Explorer les détails complets du vol (embarquement, porte, escales, règles DCS)",
+                                "Explore full flight details (boarding time, gate, itinerary, DCS rules)"
+                              )}
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>{pick("Détails", "Details")}</span>
+                            </button>
                           </td>
                         </tr>
                       );

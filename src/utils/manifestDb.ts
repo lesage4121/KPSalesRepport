@@ -3,18 +3,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { ManifestFlight, ManifestParseResult } from "../types";
+import {
+  FlightScheduleParseResult,
+  FlightSegment,
+  ManifestFlight,
+  ManifestParseResult,
+} from "../types";
 import {
   aggregateManifestFlights,
+  buildPriorFlightPaxKeysMap,
   computeTransportedPassengerReport,
   getFlightWebCheckinCount,
   hydrateManifestResult,
 } from "./manifestParser";
 
 const DB_NAME = "kp_manifest_archive_db";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = "daily_manifests";
 const STATIONS_STORE_NAME = "stations";
+const SCHEDULES_STORE_NAME = "flight_schedules";
+const LEGACY_SCHEDULE_KEY = "kp_flight_schedule_data_v1";
+const LEGACY_SCHEDULE_HISTORY_KEY = "kp_flight_schedules_by_date_v1";
 
 export type StationScope = "KP_OPERATED" | "CODESHARE";
 
@@ -109,6 +118,13 @@ export interface StoredManifestDayRecord {
   savedAt: string;
   sourceFileName: string;
   data: ManifestParseResult;
+}
+
+export interface StoredFlightScheduleRecord {
+  dateKey: string;
+  sortOrder: number;
+  savedAt: string;
+  data: FlightScheduleParseResult;
 }
 
 export interface StoredManifestDaySummary {
@@ -229,6 +245,12 @@ function openArchiveDb(): Promise<IDBDatabase> {
           } satisfies AirportStationRecord);
         }
       }
+      if (!db.objectStoreNames.contains(SCHEDULES_STORE_NAME)) {
+        const schedulesStore = db.createObjectStore(SCHEDULES_STORE_NAME, {
+          keyPath: "dateKey",
+        });
+        schedulesStore.createIndex("sortOrder", "sortOrder", { unique: false });
+      }
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () =>
@@ -236,7 +258,10 @@ function openArchiveDb(): Promise<IDBDatabase> {
   });
 }
 
-function toFlightSummary(f: ManifestFlight): StoredFlightSummary {
+function toFlightSummary(
+  f: ManifestFlight,
+  priorLegPaxKeys?: Set<string>
+): StoredFlightSummary {
   return {
     id: f.id,
     airline: f.airline,
@@ -256,12 +281,13 @@ function toFlightSummary(f: ManifestFlight): StoredFlightSummary {
     coveredDeviations: f.baggageCoveredDeviationsCount,
     emdCount: f.emdCount,
     ffTotal: f.ffCount + f.fqtvCount,
-    webCheckinCount: getFlightWebCheckinCount(f),
+    webCheckinCount: getFlightWebCheckinCount(f, priorLegPaxKeys),
   };
 }
 
 function toDaySummary(rec: StoredManifestDayRecord): StoredManifestDaySummary {
-  const transported = computeTransportedPassengerReport(rec.data.flights);
+  const priorKeysMap = buildPriorFlightPaxKeysMap(rec.data.flights);
+  const transported = computeTransportedPassengerReport(rec.data.flights, priorKeysMap);
   return {
     dateKey: rec.dateKey,
     sortOrder: rec.sortOrder,
@@ -274,7 +300,7 @@ function toDaySummary(rec: StoredManifestDayRecord): StoredManifestDaySummary {
     totalBags: rec.data.totalBags,
     totalWeight: rec.data.totalWeight,
     totalUncoveredDeviations: rec.data.totalUncoveredDeviations,
-    flights: rec.data.flights.map(toFlightSummary),
+    flights: rec.data.flights.map((f) => toFlightSummary(f, priorKeysMap.get(f.id))),
   };
 }
 
@@ -761,5 +787,274 @@ export async function resetStationsInDb(): Promise<AirportStationRecord[]> {
   });
 
   return sortStationRecords(seeded);
+}
+
+function buildScheduleResultFromSegments(
+  dateKey: string,
+  segments: FlightSegment[],
+  meta?: Partial<FlightScheduleParseResult>
+): FlightScheduleParseResult {
+  const normDate = normalizeDcsDateKey(dateKey);
+  const normalizedSegments = segments.map((s) => ({
+    ...s,
+    date: normalizeDcsDateKey(s.date || normDate),
+  }));
+  const uniqueFlightNumbers = Array.from(
+    new Set(normalizedSegments.map((s) => s.flightNumber))
+  );
+  const kpSegments = normalizedSegments.filter((s) => s.isKpOperated);
+  const codeshareSegments = normalizedSegments.filter((s) => !s.isKpOperated);
+  const kpUniqueFlightsCount = new Set(
+    kpSegments.map((s) => s.flightNumber)
+  ).size;
+  const codeshareUniqueFlightsCount = new Set(
+    codeshareSegments.map((s) => s.flightNumber)
+  ).size;
+  const origins = Array.from(
+    new Set(normalizedSegments.map((s) => s.origin))
+  ).sort();
+  const destinations = Array.from(
+    new Set(normalizedSegments.map((s) => s.destination))
+  ).sort();
+
+  return {
+    date: normDate,
+    segments: normalizedSegments,
+    uniqueFlightNumbers,
+    uniqueFlightsCount: uniqueFlightNumbers.length,
+    kpOperatedSegmentsCount: kpSegments.length,
+    codeshareSegmentsCount: codeshareSegments.length,
+    kpUniqueFlightsCount,
+    codeshareUniqueFlightsCount,
+    origins,
+    destinations,
+    rawText: meta?.rawText || "",
+    sourceType: meta?.sourceType || "VDS",
+    stationsQueriedCount: meta?.stationsQueriedCount,
+    stationsWithFlightsCount: meta?.stationsWithFlightsCount,
+  };
+}
+
+function sortScheduleRecords(
+  list: StoredFlightScheduleRecord[]
+): StoredFlightScheduleRecord[] {
+  return [...list].sort(
+    (a, b) => b.sortOrder - a.sortOrder || b.savedAt.localeCompare(a.savedAt)
+  );
+}
+
+function readLegacyLocalStorageSchedules(): StoredFlightScheduleRecord[] {
+  if (typeof window === "undefined") return [];
+  const map = new Map<string, StoredFlightScheduleRecord>();
+  const now = new Date().toISOString();
+
+  try {
+    const rawHist = window.localStorage.getItem(LEGACY_SCHEDULE_HISTORY_KEY);
+    if (rawHist) {
+      const parsedHist = JSON.parse(rawHist) as Record<string, FlightSegment[]>;
+      if (parsedHist && typeof parsedHist === "object") {
+        for (const [rawKey, segs] of Object.entries(parsedHist)) {
+          if (!Array.isArray(segs) || segs.length === 0) continue;
+          const dateKey = normalizeDcsDateKey(rawKey);
+          const data = buildScheduleResultFromSegments(dateKey, segs);
+          map.set(dateKey, {
+            dateKey,
+            sortOrder: getDateSortOrder(dateKey),
+            savedAt: now,
+            data,
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore invalid localStorage history
+  }
+
+  try {
+    const rawActive = window.localStorage.getItem(LEGACY_SCHEDULE_KEY);
+    if (rawActive) {
+      const parsedActive = JSON.parse(rawActive) as FlightScheduleParseResult;
+      if (parsedActive && Array.isArray(parsedActive.segments) && parsedActive.segments.length > 0) {
+        const dateKey = normalizeDcsDateKey(parsedActive.date);
+        const data: FlightScheduleParseResult = {
+          ...parsedActive,
+          date: dateKey,
+        };
+        map.set(dateKey, {
+          dateKey,
+          sortOrder: getDateSortOrder(dateKey),
+          savedAt: now,
+          data,
+        });
+      }
+    }
+  } catch {
+    // Ignore invalid active localStorage schedule
+  }
+
+  return sortScheduleRecords(Array.from(map.values()));
+}
+
+export async function getAllSavedFlightSchedules(): Promise<
+  StoredFlightScheduleRecord[]
+> {
+  const legacyRecords = readLegacyLocalStorageSchedules();
+  try {
+    const db = await openArchiveDb();
+    const existing = await new Promise<StoredFlightScheduleRecord[]>(
+      (resolve, reject) => {
+        const tx = db.transaction(SCHEDULES_STORE_NAME, "readonly");
+        const store = tx.objectStore(SCHEDULES_STORE_NAME);
+        const req = store.getAll();
+        req.onsuccess = () =>
+          resolve((req.result as StoredFlightScheduleRecord[]) || []);
+        req.onerror = () =>
+          reject(
+            req.error || new Error("Erreur lecture programmes des vols.")
+          );
+        tx.oncomplete = () => db.close();
+      }
+    );
+
+    const byDate = new Map<string, StoredFlightScheduleRecord>();
+    for (const rec of existing) {
+      if (
+        rec?.dateKey &&
+        rec?.data &&
+        Array.isArray(rec.data.segments) &&
+        rec.data.segments.length > 0
+      ) {
+        byDate.set(normalizeDcsDateKey(rec.dateKey), rec);
+      }
+    }
+
+    const toMigrate: StoredFlightScheduleRecord[] = [];
+    for (const leg of legacyRecords) {
+      if (!byDate.has(leg.dateKey)) {
+        byDate.set(leg.dateKey, leg);
+        toMigrate.push(leg);
+      }
+    }
+
+    if (toMigrate.length > 0) {
+      try {
+        const dbWrite = await openArchiveDb();
+        await new Promise<void>((resolve, reject) => {
+          const tx = dbWrite.transaction(SCHEDULES_STORE_NAME, "readwrite");
+          const store = tx.objectStore(SCHEDULES_STORE_NAME);
+          for (const rec of toMigrate) {
+            store.put(rec);
+          }
+          tx.oncomplete = () => {
+            dbWrite.close();
+            resolve();
+          };
+          tx.onerror = () => {
+            dbWrite.close();
+            reject(tx.error || new Error("Erreur migration programmes."));
+          };
+        });
+      } catch {
+        // Non-blocking migration fallback
+      }
+    }
+
+    return sortScheduleRecords(Array.from(byDate.values()));
+  } catch {
+    return legacyRecords;
+  }
+}
+
+export async function saveFlightScheduleToDb(
+  data: FlightScheduleParseResult
+): Promise<StoredFlightScheduleRecord[]> {
+  if (!data || !Array.isArray(data.segments) || data.segments.length === 0) {
+    return getAllSavedFlightSchedules();
+  }
+  const dateKey = normalizeDcsDateKey(data.date);
+  const normalizedData: FlightScheduleParseResult = {
+    ...data,
+    date: dateKey,
+  };
+  const record: StoredFlightScheduleRecord = {
+    dateKey,
+    sortOrder: getDateSortOrder(dateKey),
+    savedAt: new Date().toISOString(),
+    data: normalizedData,
+  };
+
+  try {
+    const db = await openArchiveDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SCHEDULES_STORE_NAME, "readwrite");
+      tx.objectStore(SCHEDULES_STORE_NAME).put(record);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error || new Error("Erreur sauvegarde programme des vols."));
+      };
+    });
+  } catch {
+    // Fallback handled by localStorage
+  }
+
+  return getAllSavedFlightSchedules();
+}
+
+export async function deleteFlightScheduleFromDb(
+  dateKey: string
+): Promise<StoredFlightScheduleRecord[]> {
+  const normKey = normalizeDcsDateKey(dateKey);
+
+  try {
+    const db = await openArchiveDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SCHEDULES_STORE_NAME, "readwrite");
+      tx.objectStore(SCHEDULES_STORE_NAME).delete(normKey);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error || new Error("Erreur suppression programme."));
+      };
+    });
+  } catch {
+    // Ignore IndexedDB error
+  }
+
+  if (typeof window !== "undefined") {
+    try {
+      const rawHist = window.localStorage.getItem(LEGACY_SCHEDULE_HISTORY_KEY);
+      if (rawHist) {
+        const parsedHist = JSON.parse(rawHist) as Record<string, FlightSegment[]>;
+        if (parsedHist && typeof parsedHist === "object") {
+          delete parsedHist[normKey];
+          window.localStorage.setItem(
+            LEGACY_SCHEDULE_HISTORY_KEY,
+            JSON.stringify(parsedHist)
+          );
+        }
+      }
+      const rawActive = window.localStorage.getItem(LEGACY_SCHEDULE_KEY);
+      if (rawActive) {
+        const parsedActive = JSON.parse(rawActive) as FlightScheduleParseResult;
+        if (
+          parsedActive &&
+          normalizeDcsDateKey(parsedActive.date) === normKey
+        ) {
+          window.localStorage.removeItem(LEGACY_SCHEDULE_KEY);
+        }
+      }
+    } catch {
+      // Ignore localStorage cleanup errors
+    }
+  }
+
+  return getAllSavedFlightSchedules();
 }
 

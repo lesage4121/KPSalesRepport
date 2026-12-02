@@ -1,8 +1,15 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import React, { useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  FileSpreadsheet,
+  FileText,
   Filter,
   Plane,
   Route,
@@ -16,6 +23,10 @@ import {
   TailUtilizationRow,
   formatMinutesAsDuration,
 } from "../../utils/flightAnalytics";
+import {
+  exportBiMatrixToExcel,
+  exportBiMatrixToPDF,
+} from "../../utils/flightStatsExport";
 import { useLanguage } from "../../context/LanguageContext";
 
 interface FlightBiMatricesProps {
@@ -44,7 +55,7 @@ export const FlightBiMatrices: React.FC<FlightBiMatricesProps> = ({
   onSelectAircraft,
   visibleTab,
 }) => {
-  const { locale, pick } = useLanguage();
+  const { language, locale, pick } = useLanguage();
   const [activeTab, setActiveTab] = useState<MatrixTab>(visibleTab || "FLIGHTS");
   const [search, setSearch] = useState("");
   const [sortCol, setSortCol] = useState<string>("traveledTotal");
@@ -230,12 +241,6 @@ export const FlightBiMatrices: React.FC<FlightBiMatricesProps> = ({
                 "Interactive BI Pivot Matrix"
               )}
             </h4>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {pick(
-                "Cliquez sur une ligne pour filtrer tout le tableau de bord · Tri multi-colonnes",
-                "Click any row to cross-filter the entire dashboard · Multi-column sorting"
-              )}
-            </p>
           </div>
         </div>
 
@@ -296,9 +301,79 @@ export const FlightBiMatrices: React.FC<FlightBiMatricesProps> = ({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={pick("Rechercher vol, immat, escale...", "Search flight, tail, sector...")}
-              className="pl-8 pr-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 w-48 sm:w-56"
+              className="pl-8 pr-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 w-44 sm:w-52"
             />
           </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              exportBiMatrixToPDF({
+                mode: effectiveTab,
+                flightsRows: sortedFlights,
+                fleetRows: fleetCombined.map((t) => ({
+                  tailNbr: t.tailNbr,
+                  equipmentType: t.equipmentType,
+                  aircraftConfig: t.aircraftConfig,
+                  segmentsCount: t.segmentsCount,
+                  offeredSeats: t.offeredSeats,
+                  traveledTotal: t.traveledTotal,
+                  emptySeats: t.emptySeats,
+                  loadFactorPct: t.loadFactorPct,
+                  flightTimeLabel:
+                    t.totalFlightMinutes > 0
+                      ? formatMinutesAsDuration(t.totalFlightMinutes)
+                      : "-",
+                  groundTimeLabel:
+                    t.totalTurnaroundMinutes > 0
+                      ? formatMinutesAsDuration(t.totalTurnaroundMinutes)
+                      : "-",
+                  utilizationRatePct: t.utilizationRatePct,
+                })),
+                sectorRows: sortedSectors,
+                language,
+              })
+            }
+            className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+            <span>PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              exportBiMatrixToExcel({
+                mode: effectiveTab,
+                flightsRows: sortedFlights,
+                fleetRows: fleetCombined.map((t) => ({
+                  tailNbr: t.tailNbr,
+                  equipmentType: t.equipmentType,
+                  aircraftConfig: t.aircraftConfig,
+                  segmentsCount: t.segmentsCount,
+                  offeredSeats: t.offeredSeats,
+                  traveledTotal: t.traveledTotal,
+                  emptySeats: t.emptySeats,
+                  loadFactorPct: t.loadFactorPct,
+                  flightTimeLabel:
+                    t.totalFlightMinutes > 0
+                      ? formatMinutesAsDuration(t.totalFlightMinutes)
+                      : "-",
+                  groundTimeLabel:
+                    t.totalTurnaroundMinutes > 0
+                      ? formatMinutesAsDuration(t.totalTurnaroundMinutes)
+                      : "-",
+                  utilizationRatePct: t.utilizationRatePct,
+                })),
+                sectorRows: sortedSectors,
+                language,
+              })
+            }
+            className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            <span>Excel</span>
+          </button>
         </div>
       </div>
 

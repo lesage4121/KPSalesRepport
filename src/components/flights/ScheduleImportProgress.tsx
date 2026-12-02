@@ -102,8 +102,8 @@ export const useSimulatedScheduleImport = ({
         setSimulation(INITIAL_SIMULATION_STATE);
         onError?.(
           pick(
-            "Aucun tronçon de vol valide n'a été détecté dans ce fichier VDS ou GD*.",
-            "No valid flight legs were detected in this VDS or GD* schedule file."
+            "Aucun vol détecté dans ce fichier (ex: 00END(0KP)) — aucune sauvegarde conservée.",
+            "No flights detected in this file (e.g. 00END(0KP)) — nothing saved."
           )
         );
         return;

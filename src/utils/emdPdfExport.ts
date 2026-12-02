@@ -5,6 +5,7 @@
 
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
+import * as XLSX from "xlsx";
 import {
   EmdDocumentDetail,
   ManifestFlight,
@@ -14,17 +15,26 @@ import {
   classifyEmdBaggagePieces,
   convertEmdDetailToCurrency,
   formatCurrencyAmount,
+  formatCurrencyTotals,
   formatEmdMonetaryValue,
   formatEmdMonetaryWithTarget,
-  formatEmdRoute,
+  formatEmdRouteCouponLabel,
   formatFopMethodLabel,
   formatIssuingPointLabel,
   formatTotalsWithTarget,
   getEmdIssuanceInfo,
+  getEmdStatusBadge,
+  isEmdUsed,
   loadDisplayCurrency,
   loadXofRates,
   normalizeEmdNumber,
 } from "./emdAudit";
+import {
+  EmdAgentStatRow,
+  EmdFlightStationRevenueRow,
+  EmdStationStatRow,
+} from "./emdAnalytics";
+import { resolveAgentDisplayName } from "./agentDirectory";
 import { normalizeDcsFlightDate } from "./manifestParser";
 
 /**
@@ -369,7 +379,7 @@ export function exportPassengerEmdAuditToPDF(params: {
         ],
         body: detail.coupons.map((cpn) => [
           cpn.couponNumber,
-          formatEmdRoute(cpn.route),
+          formatEmdRouteCouponLabel(cpn.route, cpn.couponNumber),
           cpn.airline,
           cpn.rfisc,
           cpn.quantity !== undefined ? String(cpn.quantity) : "1",
@@ -547,10 +557,11 @@ export function exportEmdAuditListToPDF(params: {
 
   const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
 
+  const usedDetails = details.filter(isEmdUsed);
   let pieces32 = 0;
   let pieces23 = 0;
   let upgrades = 0;
-  for (const d of details) {
+  for (const d of usedDetails) {
     const c = classifyEmdBaggagePieces(d);
     pieces32 += c.pieces32kg;
     pieces23 += c.pieces23kg;
@@ -560,9 +571,9 @@ export function exportEmdAuditListToPDF(params: {
   drawEmdPdfBanner(
     doc,
     isEn
-      ? "EMD Issuance & Revenue Audit Report"
-      : "Rapport d'Audit & Émissions EMD",
-    `${scopeLabel} · ${details.length} EMD · 32kg: ${pieces32} · 23kg: ${pieces23} · Upgrades: ${upgrades}`,
+      ? "EMD Issuance & Realized Revenue Audit Report"
+      : "Rapport d'Audit & Revenus Réalisés EMD",
+    `${scopeLabel} · ${details.length} EMD (${usedDetails.length} USED) · 32kg: ${pieces32} · 23kg: ${pieces23} · Upgrades: ${upgrades}`,
     `${isEn ? "Generated" : "Généré"}: ${new Date().toLocaleString(locale)}`
   );
 
@@ -572,8 +583,10 @@ export function exportEmdAuditListToPDF(params: {
   doc.text(
     sanitizePdfText(
       `${
-        isEn ? `Total Collected (${target})` : `Montant Total Encaissé (${target})`
-      } : ${formatTotalsWithTarget(details, target, rates, locale)}`
+        isEn
+          ? `Realized Revenue USED (${target})`
+          : `Revenu Réalisé USED (${target})`
+      } : ${formatTotalsWithTarget(usedDetails, target, rates, locale)}`
     ),
     14,
     40
@@ -583,8 +596,8 @@ export function exportEmdAuditListToPDF(params: {
     startY: 44,
     margin: { left: 14, right: 14 },
     styles: {
-      fontSize: 7.2,
-      cellPadding: 1.7,
+      fontSize: 7.0,
+      cellPadding: 1.6,
       textColor: [31, 18, 9],
       overflow: "linebreak",
     },
@@ -599,6 +612,7 @@ export function exportEmdAuditListToPDF(params: {
     head: [
       [
         "EMD #",
+        isEn ? "Status" : "Statut",
         isEn ? "Station (Pt)" : "Station (Pt)",
         "Agent",
         "N° STA",
@@ -609,12 +623,12 @@ export function exportEmdAuditListToPDF(params: {
         "Total",
         isEn ? `Equiv. ${target}` : `Équiv. ${target}`,
         "FOP",
-        "Restrictions",
       ],
     ],
     body: details.map((d) => {
       const iss = getEmdIssuanceInfo(d);
       const cls = classifyEmdBaggagePieces(d);
+      const statusBadge = getEmdStatusBadge(d);
       const convertedVal = convertEmdDetailToCurrency(
         d,
         target,
@@ -624,7 +638,7 @@ export function exportEmdAuditListToPDF(params: {
       const pieceTxt = [
         cls.pieces32kg > 0 ? `${cls.pieces32kg}x32kg` : "",
         cls.pieces23kg > 0 ? `${cls.pieces23kg}x23kg` : "",
-        cls.specialBagPieces > 0 ? `${cls.specialBagPieces}xSpéc` : "",
+        cls.specialBagPieces > 0 ? `${cls.specialBagPieces}xSpec` : "",
         cls.inFlightUpgradeCount > 0 ? `${cls.inFlightUpgradeCount}xUpg` : "",
       ]
         .filter(Boolean)
@@ -632,21 +646,29 @@ export function exportEmdAuditListToPDF(params: {
 
       return [
         d.emdNumber,
+        statusBadge.code,
         iss.issuingStation
           ? `${iss.issuingStation}${
               iss.issuingPointCode ? ` (${iss.issuingPointCode})` : ""
             }`
           : "-",
-        iss.issuingAgent || "-",
+        iss.issuingAgent
+          ? resolveAgentDisplayName({
+              compositeCode: iss.issuingAgent,
+              station: iss.issuingStation,
+              signIn: iss.issuingAgentSignIn,
+            })
+          : "-",
         iss.issuingStationNumber || "-",
         `${d.passengerName || "-"}\n${d.pnr || ""}`,
-        d.coupons.map((c) => formatEmdRoute(c.route)).join("\n") || "-",
+        d.coupons.map((c) => formatEmdRouteCouponLabel(c.route, c.couponNumber)).join("\n") || "-",
         `${d.reasonForIssuance || "-"}${pieceTxt ? `\n${pieceTxt}` : ""}`,
         formatEmdMonetaryValue(d.baseValue, locale),
         formatEmdMonetaryValue(d.totalValue, locale),
-        formatCurrencyAmount(convertedVal, target, locale),
+        statusBadge.isUsed
+          ? formatCurrencyAmount(convertedVal, target, locale)
+          : `${formatCurrencyAmount(convertedVal, target, locale)} (NC)`,
         d.fopSummary || "-",
-        d.endorsementsRestrictions || "-",
       ];
     }),
   });
@@ -728,10 +750,16 @@ export function exportEmdAuditListToCSV(params: {
       d.passengerName || "",
       iss.issuingStation || "",
       iss.issuingPointCode || "",
-      iss.issuingAgent || "",
+      iss.issuingAgent
+        ? resolveAgentDisplayName({
+            compositeCode: iss.issuingAgent,
+            station: iss.issuingStation,
+            signIn: iss.issuingAgentSignIn,
+          })
+        : "",
       iss.issuingStationNumber || "",
       d.reasonForIssuance || "",
-      d.coupons.map((c) => formatEmdRoute(c.route)).join(" | "),
+      d.coupons.map((c) => formatEmdRouteCouponLabel(c.route, c.couponNumber)).join(" | "),
       cls.pieces32kg,
       cls.pieces23kg,
       d.baseValue?.currency || "",
@@ -759,4 +787,355 @@ export function exportEmdAuditListToCSV(params: {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+export function exportEmdAuditListToExcel(params: {
+  details: EmdDocumentDetail[];
+  xofRates?: Record<string, number>;
+  targetCurrency?: string;
+  language?: "fr" | "en";
+}) {
+  const { details, xofRates, targetCurrency, language = "fr" } = params;
+  const rates = xofRates || loadXofRates();
+  const target = (targetCurrency || loadDisplayCurrency()).trim().toUpperCase();
+  const isEn = language === "en";
+  const wb = XLSX.utils.book_new();
+
+  const rows: Record<string, string | number>[] = details.map(
+    (d): Record<string, string | number> => {
+    const iss = getEmdIssuanceInfo(d);
+    const cls = classifyEmdBaggagePieces(d);
+    const st = getEmdStatusBadge(d);
+    const targetVal = convertEmdDetailToCurrency(d, target, rates, "totalValue");
+    const realizedVal = st.isUsed ? targetVal ?? 0 : 0;
+    return isEn
+      ? {
+          EMD: d.emdNumber,
+          Status: st.code,
+          "Issue Date": d.dateOfIssue || "",
+          PNR: d.pnr || "",
+          Passenger: d.passengerName || "",
+          Station: iss.issuingStation || "",
+          Point: iss.issuingPointCode || "",
+          Agent: iss.issuingAgent
+            ? resolveAgentDisplayName({
+                compositeCode: iss.issuingAgent,
+                station: iss.issuingStation,
+                signIn: iss.issuingAgentSignIn,
+              })
+            : "",
+          "STA No.": iss.issuingStationNumber || "",
+          Reason: d.reasonForIssuance || "",
+          Routes: d.coupons.map((c) => formatEmdRouteCouponLabel(c.route, c.couponNumber)).join(" | "),
+          "32kg": cls.pieces32kg,
+          "23kg": cls.pieces23kg,
+          "Local Amount": `${d.totalValue?.currency || ""} ${d.totalValue?.rawAmount || ""}`.trim(),
+          [`Realized Revenue ${target}`]: realizedVal,
+          [`Face Equiv. ${target}`]: targetVal ?? 0,
+          FOP: d.fopSummary || "",
+          Restrictions: d.endorsementsRestrictions || "",
+        }
+      : {
+          EMD: d.emdNumber,
+          Statut: st.code,
+          "Date Émission": d.dateOfIssue || "",
+          PNR: d.pnr || "",
+          Passager: d.passengerName || "",
+          Station: iss.issuingStation || "",
+          Point: iss.issuingPointCode || "",
+          Agent: iss.issuingAgent
+            ? resolveAgentDisplayName({
+                compositeCode: iss.issuingAgent,
+                station: iss.issuingStation,
+                signIn: iss.issuingAgentSignIn,
+              })
+            : "",
+          "N° STA": iss.issuingStationNumber || "",
+          Raison: d.reasonForIssuance || "",
+          Parcours: d.coupons.map((c) => formatEmdRouteCouponLabel(c.route, c.couponNumber)).join(" | "),
+          "32kg": cls.pieces32kg,
+          "23kg": cls.pieces23kg,
+          "Montant Local": `${d.totalValue?.currency || ""} ${d.totalValue?.rawAmount || ""}`.trim(),
+          [`Revenu Réalisé ${target}`]: realizedVal,
+          [`Équiv. Facial ${target}`]: targetVal ?? 0,
+          FOP: d.fopSummary || "",
+          Restrictions: d.endorsementsRestrictions || "",
+        };
+  });
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(rows.length > 0 ? rows : [{ Info: "-" }]),
+    isEn ? "EMD Details" : "Détails EMD"
+  );
+  XLSX.writeFile(
+    wb,
+    `Audit_EMD_${target}_${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
+}
+
+export function exportEmdStationsRankingToPDF(params: {
+  stations: EmdStationStatRow[];
+  scopeLabel: string;
+  targetCurrency?: string;
+  language?: "fr" | "en";
+}) {
+  const { stations, scopeLabel, targetCurrency, language = "fr" } = params;
+  const target = (targetCurrency || loadDisplayCurrency()).trim().toUpperCase();
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const totalTarget = stations.reduce((s, r) => s + r.totalTarget, 0);
+
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+  drawEmdPdfBanner(
+    doc,
+    isEn ? "EMD Revenue Ranking by Station" : "Classement des Recettes EMD par Station",
+    `${scopeLabel} · ${stations.length} stations · Total: ${formatCurrencyAmount(totalTarget, target, locale)}`,
+    `${isEn ? "Generated" : "Généré"}: ${new Date().toLocaleString(locale)}`
+  );
+
+  pdfAutoTable(doc, {
+    startY: 38,
+    margin: { left: 14, right: 14 },
+    theme: "striped",
+    styles: { fontSize: 8, cellPadding: 2, textColor: [31, 18, 9] },
+    headStyles: { fillColor: [76, 40, 18], textColor: [247, 186, 66], fontStyle: "bold" },
+    head: [[
+      "#",
+      "Station",
+      "EMDs",
+      "32kg",
+      "23kg",
+      "Upg",
+      isEn ? "Channels" : "Canaux",
+      "Agents",
+      isEn ? "Local Currency" : "Monnaie Locale",
+      `Total ${target}`,
+      "%",
+    ]],
+    body: stations.map((s, idx) => [
+      idx + 1,
+      s.station,
+      s.emdCount,
+      s.pieces32kg,
+      s.pieces23kg,
+      s.upgradesCount,
+      s.pointCodes.join(", ") || "-",
+      s.agents.length,
+      formatCurrencyTotals(s.totalsByCurrency, locale),
+      formatCurrencyAmount(s.totalTarget, target, locale),
+      totalTarget > 0 ? `${((s.totalTarget / totalTarget) * 100).toFixed(1)}%` : "0.0%",
+    ]),
+  });
+
+  addEmdPdfFooters(doc, "ASKY Airlines · Classement Stations EMD");
+  doc.save(`ASKY_EMD_Stations_${target}_${new Date().toISOString().slice(0, 10)}.pdf`);
+}
+
+export function exportEmdStationsRankingToExcel(params: {
+  stations: EmdStationStatRow[];
+  targetCurrency?: string;
+  language?: "fr" | "en";
+}) {
+  const { stations, targetCurrency, language = "fr" } = params;
+  const target = (targetCurrency || loadDisplayCurrency()).trim().toUpperCase();
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const totalTarget = stations.reduce((s, r) => s + r.totalTarget, 0);
+  const wb = XLSX.utils.book_new();
+
+  const rows = stations.map((s, idx) => ({
+    "#": idx + 1,
+    Station: s.station,
+    EMDs: s.emdCount,
+    "32kg": s.pieces32kg,
+    "23kg": s.pieces23kg,
+    Upg: s.upgradesCount,
+    [isEn ? "Channels" : "Canaux"]: s.pointCodes.join(", ") || "-",
+    Agents: s.agents.length,
+    [isEn ? "Local Currency" : "Monnaie Locale"]: formatCurrencyTotals(s.totalsByCurrency, locale),
+    [`Total ${target}`]: s.totalTarget,
+    "%": totalTarget > 0 ? Number(((s.totalTarget / totalTarget) * 100).toFixed(1)) : 0,
+  }));
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(rows.length > 0 ? rows : [{ Info: "-" }]),
+    isEn ? "Stations Ranking" : "Classement Stations"
+  );
+  XLSX.writeFile(wb, `ASKY_EMD_Stations_${target}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+export function exportEmdFlightStationToPDF(params: {
+  rows: EmdFlightStationRevenueRow[];
+  scopeLabel: string;
+  targetCurrency?: string;
+  language?: "fr" | "en";
+}) {
+  const { rows, scopeLabel, targetCurrency, language = "fr" } = params;
+  const target = (targetCurrency || loadDisplayCurrency()).trim().toUpperCase();
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+
+  drawEmdPdfBanner(
+    doc,
+    isEn ? "EMD Revenue by Flight & Departure Station" : "Recettes EMD par Vol & Station de Départ",
+    `${scopeLabel} · ${rows.length} ${isEn ? "flight(s)" : "vol(s)"}`,
+    `${isEn ? "Generated" : "Généré"}: ${new Date().toLocaleString(locale)}`
+  );
+
+  pdfAutoTable(doc, {
+    startY: 38,
+    margin: { left: 14, right: 14 },
+    theme: "striped",
+    styles: { fontSize: 8, cellPadding: 2, textColor: [31, 18, 9] },
+    headStyles: { fillColor: [76, 40, 18], textColor: [247, 186, 66], fontStyle: "bold" },
+    head: [[
+      "Date",
+      isEn ? "Flight" : "Vol",
+      isEn ? "Dep. Station" : "Station Départ",
+      isEn ? "Station Issued" : "Émis Station",
+      isEn ? "Foreign" : "Hors Station",
+      "32kg",
+      "23kg",
+      isEn ? "Local Currency" : "Monnaie Locale",
+      isEn ? `Equiv. ${target}` : `Équiv. ${target}`,
+    ]],
+    body: rows.map((r) => [
+      r.date,
+      `${r.flightLabel} -> ${r.primaryDestination}`,
+      r.origin,
+      `${r.stationIssuedCount} / ${r.totalFlightEmds}`,
+      r.transitExcludedCount,
+      r.pieces32kg,
+      r.pieces23kg,
+      formatCurrencyTotals(r.stationTotalsByCurrency, locale),
+      formatCurrencyAmount(r.stationTotalTarget, target, locale),
+    ]),
+  });
+
+  addEmdPdfFooters(doc, "ASKY Airlines · EMD par Vol & Station");
+  doc.save(`ASKY_EMD_Vol_Station_${target}_${new Date().toISOString().slice(0, 10)}.pdf`);
+}
+
+export function exportEmdFlightStationToExcel(params: {
+  rows: EmdFlightStationRevenueRow[];
+  targetCurrency?: string;
+  language?: "fr" | "en";
+}) {
+  const { rows, targetCurrency, language = "fr" } = params;
+  const target = (targetCurrency || loadDisplayCurrency()).trim().toUpperCase();
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const wb = XLSX.utils.book_new();
+
+  const sheetRows = rows.map((r) => ({
+    Date: r.date,
+    [isEn ? "Flight" : "Vol"]: `${r.flightLabel} -> ${r.primaryDestination}`,
+    [isEn ? "Dep. Station" : "Station Départ"]: r.origin,
+    [isEn ? "Station Issued" : "Émis Station"]: `${r.stationIssuedCount}/${r.totalFlightEmds}`,
+    [isEn ? "Foreign" : "Hors Station"]: r.transitExcludedCount,
+    "32kg": r.pieces32kg,
+    "23kg": r.pieces23kg,
+    [isEn ? "Local Currency" : "Monnaie Locale"]: formatCurrencyTotals(r.stationTotalsByCurrency, locale),
+    [`Total ${target}`]: r.stationTotalTarget,
+  }));
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(sheetRows.length > 0 ? sheetRows : [{ Info: "-" }]),
+    isEn ? "Flight Station EMD" : "EMD Vol Station"
+  );
+  XLSX.writeFile(wb, `ASKY_EMD_Vol_Station_${target}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+export function exportEmdAgentStatsToPDF(params: {
+  rows: EmdAgentStatRow[];
+  scopeLabel: string;
+  targetCurrency?: string;
+  language?: "fr" | "en";
+}) {
+  const { rows, scopeLabel, targetCurrency, language = "fr" } = params;
+  const target = (targetCurrency || loadDisplayCurrency()).trim().toUpperCase();
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+
+  drawEmdPdfBanner(
+    doc,
+    isEn ? "EMD Revenue by Station, Agent & STA" : "Recettes EMD par Station, Agent & STA",
+    `${scopeLabel} · ${rows.length} ${isEn ? "entries" : "lignes"}`,
+    `${isEn ? "Generated" : "Généré"}: ${new Date().toLocaleString(locale)}`
+  );
+
+  pdfAutoTable(doc, {
+    startY: 38,
+    margin: { left: 14, right: 14 },
+    theme: "striped",
+    styles: { fontSize: 8, cellPadding: 2, textColor: [31, 18, 9] },
+    headStyles: { fillColor: [76, 40, 18], textColor: [247, 186, 66], fontStyle: "bold" },
+    head: [[
+      "Station",
+      "Point",
+      "Agent",
+      "STA",
+      "EMDs",
+      "32kg",
+      "23kg",
+      "Upg",
+      "FOP",
+      isEn ? "Local Currency" : "Monnaie Locale",
+      `Total ${target}`,
+    ]],
+    body: rows.map((r) => [
+      r.station,
+      r.pointCode,
+      r.agentName || resolveAgentDisplayName({ compositeCode: r.agent, station: r.station }),
+      r.stationNumber,
+      r.emdCount,
+      r.pieces32kg,
+      r.pieces23kg,
+      r.upgradesCount,
+      r.primaryFop,
+      formatCurrencyTotals(r.totalsByCurrency, locale),
+      formatCurrencyAmount(r.totalTarget, target, locale),
+    ]),
+  });
+
+  addEmdPdfFooters(doc, "ASKY Airlines · EMD Stations & Agents");
+  doc.save(`ASKY_EMD_Agents_${target}_${new Date().toISOString().slice(0, 10)}.pdf`);
+}
+
+export function exportEmdAgentStatsToExcel(params: {
+  rows: EmdAgentStatRow[];
+  targetCurrency?: string;
+  language?: "fr" | "en";
+}) {
+  const { rows, targetCurrency, language = "fr" } = params;
+  const target = (targetCurrency || loadDisplayCurrency()).trim().toUpperCase();
+  const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+  const wb = XLSX.utils.book_new();
+
+  const sheetRows = rows.map((r) => ({
+    Station: r.station,
+    Point: r.pointCode,
+    Agent: r.agentName || resolveAgentDisplayName({ compositeCode: r.agent, station: r.station }),
+    "N° STA": r.stationNumber,
+    EMDs: r.emdCount,
+    "32kg": r.pieces32kg,
+    "23kg": r.pieces23kg,
+    Upg: r.upgradesCount,
+    FOP: r.primaryFop,
+    [isEn ? "Local Currency" : "Monnaie Locale"]: formatCurrencyTotals(r.totalsByCurrency, locale),
+    [`Total ${target}`]: r.totalTarget,
+  }));
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(sheetRows.length > 0 ? sheetRows : [{ Info: "-" }]),
+    isEn ? "Agents & STA" : "Agents & STA"
+  );
+  XLSX.writeFile(wb, `ASKY_EMD_Agents_${target}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }

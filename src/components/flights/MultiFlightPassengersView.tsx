@@ -1,3 +1,8 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -23,16 +28,27 @@ import {
   ManifestPassenger,
 } from "../../types";
 import {
+  buildCleanStationChain,
   buildPriorFlightPaxKeysMap,
+  evaluateClassDiscrepancy,
+  extractCmSectorAdjustments,
   extractInfantFromRawLines,
+  extractPnrFromRawLines,
+  evaluateUpgradeCompliance,
   getDcsFlightDateSortOrder,
   getEditCodeLabel,
   getPassengerDepartureType,
+  getSectorUgDgBadges,
+  isPassengerDowngrade,
+  isPassengerEto,
   isPassengerNoShow,
   isPassengerNoTicket,
   isPassengerPaperTicket,
+  isPassengerUpgrade,
+  isPassengerUpgradeNonCompliant,
   isPassengerWebCheckin,
   isPassengerWithSeat,
+  isUpgradeAncillary,
   normalizeDcsFlightDate,
   PassengerDepartureType,
 } from "../../utils/manifestParser";
@@ -50,6 +66,12 @@ import { WebCheckinBadge } from "../ui/WebCheckinBadge";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { FilterOptionField, MultiFilterOptionField } from "./FilterOptionField";
 import { useLanguage } from "../../context/LanguageContext";
+import {
+  compareChronologicalPointsUtc,
+  localDateTimeToUtcEpochMinutes,
+  localMinutesToUtcDayMinutes,
+  parseDcsTimeMinutes,
+} from "../../utils/airportTimezones";
 
 interface MultiFlightPassengersViewProps {
   parsedResult: ManifestParseResult;
@@ -83,17 +105,23 @@ type BaggageFilter =
   | "COUVERT_EMD";
 type SpecialFilter =
   | "ALL"
+  | "UPGRADE"
+  | "UP_NON_COMPLIANT"
+  | "DOWNGRADE"
+  | "ETO"
+  | "HAS_CM"
   | "HAS_EMD"
   | "HAS_FF"
   | "NO_TICKET"
   | "PAPER_TKT"
   | "HAS_CONNECTION";
-type SortMode = "FLIGHT_ALPHA" | "ALPHA" | "WEIGHT_DESC";
+type SortMode = "FLIGHT_ALPHA" | "DEP_ASC" | "ALPHA" | "WEIGHT_DESC";
 type EditCodeMatchMode = "ANY" | "ALL";
 
 interface CrossFlightEntry {
   flight: ManifestFlight;
   legFlights: ManifestFlight[];
+  legEntries?: { flight: ManifestFlight; passenger: ManifestPassenger }[];
   passenger: ManifestPassenger;
   normDate: string;
   dateSortOrder: number;
@@ -111,10 +139,19 @@ function normFlightNumToken(value?: string): string {
   return (value || "").trim().toUpperCase().replace(/^0+(?=\d)/, "");
 }
 
-function padDcsTimeToken(time?: string): string {
-  const digits = (time || "").replace(/\D/g, "");
-  if (!digits) return "";
-  return digits.padStart(4, "0").slice(-4);
+function compareSectorChain(
+  aOrigin: string,
+  aDest: string,
+  bOrigin: string,
+  bDest: string
+): number {
+  const aO = aOrigin.trim().toUpperCase();
+  const aD = aDest.trim().toUpperCase();
+  const bO = bOrigin.trim().toUpperCase();
+  const bD = bDest.trim().toUpperCase();
+  if (aD && bO && aD === bO && bD !== aO) return -1;
+  if (bD && aO && bD === aO && aD !== bO) return 1;
+  return 0;
 }
 
 function getCrossEntryKey(entry: CrossFlightEntry): string {
@@ -131,27 +168,96 @@ interface RawLegEntry {
 
 function sortLegsChronologically(legs: RawLegEntry[]): RawLegEntry[] {
   if (legs.length <= 1) return legs;
-  const allHaveTimes = legs.every((l) => padDcsTimeToken(l.flight.departureTime) !== "");
+  const getUtcSortValue = (leg: RawLegEntry): number | null => {
+    const epoch = localDateTimeToUtcEpochMinutes(
+      leg.normDate,
+      leg.flight.departureTime,
+      leg.flight.origin,
+      leg.flight.extractedYear
+    );
+    if (epoch !== null) return epoch;
+    const mins = parseDcsTimeMinutes(leg.flight.departureTime);
+    if (mins !== null) {
+      return localMinutesToUtcDayMinutes(
+        mins,
+        leg.flight.origin,
+        leg.normDate,
+        leg.flight.extractedYear
+      );
+    }
+    return null;
+  };
+
+  const allHaveTimes = legs.every(
+    (l) => parseDcsTimeMinutes(l.flight.departureTime) !== null
+  );
   if (allHaveTimes) {
     return [...legs].sort((a, b) => {
-      const ta = padDcsTimeToken(a.flight.departureTime);
-      const tb = padDcsTimeToken(b.flight.departureTime);
-      if (ta !== tb) return ta.localeCompare(tb);
+      const utcCmp = compareChronologicalPointsUtc(
+        {
+          date: a.normDate,
+          dateSortOrder: a.dateSortOrder,
+          time: a.flight.departureTime,
+          airportCode: a.flight.origin,
+          extractedYear: a.flight.extractedYear,
+        },
+        {
+          date: b.normDate,
+          dateSortOrder: b.dateSortOrder,
+          time: b.flight.departureTime,
+          airportCode: b.flight.origin,
+          extractedYear: b.flight.extractedYear,
+        }
+      );
+      if (utcCmp !== 0) return utcCmp;
+      const chain = compareSectorChain(
+        a.flight.origin,
+        a.passenger.destination || a.flight.primaryDestination,
+        b.flight.origin,
+        b.passenger.destination || b.flight.primaryDestination
+      );
+      if (chain !== 0) return chain;
+      const aIsTransit = a.depType === "TRANSIT" || a.passenger.isTransitMarker ? 1 : 0;
+      const bIsTransit = b.depType === "TRANSIT" || b.passenger.isTransitMarker ? 1 : 0;
+      if (aIsTransit !== bIsTransit) return aIsTransit - bIsTransit;
       return a.flight.origin.localeCompare(b.flight.origin);
     });
   }
 
   // Chain legs when some departure times are unavailable
+  const allLegDests = new Set(
+    legs
+      .flatMap((l) => [l.flight.primaryDestination, l.passenger.destination])
+      .map((s) => (s || "").trim().toUpperCase())
+      .filter(Boolean)
+  );
   const remaining = [...legs];
   const ordered: RawLegEntry[] = [];
-  // Pick initial leg: prefer non-TRANSIT, then earliest departure time, then leg not listed as another's primaryDestination
+  // Pick initial leg: prefer one whose origin is not another leg's stop/destination, then non-TRANSIT, then earliest UTC departure time
   remaining.sort((a, b) => {
+    const aOriginTargeted = allLegDests.has((a.flight.origin || "").trim().toUpperCase()) ? 1 : 0;
+    const bOriginTargeted = allLegDests.has((b.flight.origin || "").trim().toUpperCase()) ? 1 : 0;
+    if (aOriginTargeted !== bOriginTargeted) return aOriginTargeted - bOriginTargeted;
     const aIsTransit = a.depType === "TRANSIT" ? 1 : 0;
     const bIsTransit = b.depType === "TRANSIT" ? 1 : 0;
     if (aIsTransit !== bIsTransit) return aIsTransit - bIsTransit;
-    const ta = padDcsTimeToken(a.flight.departureTime);
-    const tb = padDcsTimeToken(b.flight.departureTime);
-    if (ta && tb && ta !== tb) return ta.localeCompare(tb);
+    const utcCmp = compareChronologicalPointsUtc(
+      {
+        date: a.normDate,
+        dateSortOrder: a.dateSortOrder,
+        time: a.flight.departureTime,
+        airportCode: a.flight.origin,
+        extractedYear: a.flight.extractedYear,
+      },
+      {
+        date: b.normDate,
+        dateSortOrder: b.dateSortOrder,
+        time: b.flight.departureTime,
+        airportCode: b.flight.origin,
+        extractedYear: b.flight.extractedYear,
+      }
+    );
+    if (utcCmp !== 0) return utcCmp;
     return a.flight.origin.localeCompare(b.flight.origin);
   });
   ordered.push(remaining.shift()!);
@@ -159,20 +265,20 @@ function sortLegsChronologically(legs: RawLegEntry[]): RawLegEntry[] {
   while (remaining.length > 0) {
     const prev = ordered[ordered.length - 1];
     const prevPrimaryDest = (prev.flight.primaryDestination || "").trim().toUpperCase();
-    const prevTime = padDcsTimeToken(prev.flight.departureTime);
-    let nextIdx = remaining.findIndex(
-      (cand) =>
-        prevPrimaryDest &&
-        (cand.flight.origin || "").trim().toUpperCase() === prevPrimaryDest
-    );
-    if (nextIdx === -1 && prevTime) {
+    const prevPaxDest = (prev.passenger.destination || "").trim().toUpperCase();
+    const prevUtc = getUtcSortValue(prev);
+    let nextIdx = remaining.findIndex((cand) => {
+      const candOrig = (cand.flight.origin || "").trim().toUpperCase();
+      return Boolean(candOrig && (candOrig === prevPrimaryDest || candOrig === prevPaxDest));
+    });
+    if (nextIdx === -1 && prevUtc !== null) {
       let bestIdx = -1;
-      let bestTime = "";
+      let bestUtc = 0;
       remaining.forEach((cand, idx) => {
-        const ct = padDcsTimeToken(cand.flight.departureTime);
-        if (ct && ct >= prevTime && (bestIdx === -1 || ct < bestTime)) {
+        const candUtc = getUtcSortValue(cand);
+        if (candUtc !== null && candUtc >= prevUtc && (bestIdx === -1 || candUtc < bestUtc)) {
           bestIdx = idx;
-          bestTime = ct;
+          bestUtc = candUtc;
         }
       });
       nextIdx = bestIdx;
@@ -189,13 +295,36 @@ function consolidateMultiLegEntries(legs: RawLegEntry[]): CrossFlightEntry {
   const firstLeg = sorted[0];
   const lastLeg = sorted[sorted.length - 1];
 
-  const sectorStations: string[] = [];
-  for (const leg of sorted) {
-    const orig = (leg.flight.origin || "").trim().toUpperCase();
-    if (orig && sectorStations[sectorStations.length - 1] !== orig) {
-      sectorStations.push(orig);
-    }
-  }
+  const chainSegments = sorted.map((leg) => ({
+    origin: (leg.flight.origin || "").trim().toUpperCase(),
+    destination: (
+      leg.passenger.destination ||
+      leg.flight.primaryDestination ||
+      ""
+    )
+      .trim()
+      .toUpperCase(),
+    flightLabel: `${leg.flight.airline} ${leg.flight.flightNumber}`,
+    date: leg.normDate,
+    time: leg.flight.departureTime,
+    extractedYear: leg.flight.extractedYear,
+    isTransit: Boolean(leg.passenger.isTransitMarker || leg.depType === "TRANSIT"),
+  }));
+  const cleanChain = buildCleanStationChain(chainSegments);
+  const sectorStations =
+    cleanChain.length >= 2
+      ? cleanChain
+      : Array.from(
+          new Set(
+            [
+              ...sorted.map((leg) => (leg.flight.origin || "").trim().toUpperCase()),
+              (lastLeg.passenger.destination || firstLeg.passenger.destination || "")
+                .trim()
+                .toUpperCase(),
+            ].filter(Boolean)
+          )
+        );
+
   const finalDest = (
     lastLeg.passenger.destination ||
     firstLeg.passenger.destination ||
@@ -203,10 +332,6 @@ function consolidateMultiLegEntries(legs: RawLegEntry[]): CrossFlightEntry {
   )
     .trim()
     .toUpperCase();
-  if (finalDest && sectorStations[sectorStations.length - 1] !== finalDest) {
-    sectorStations.push(finalDest);
-  }
-
   const sectorLabel = sectorStations.join(" → ");
   const transitStops =
     sectorStations.length >= 3 ? sectorStations.slice(1, -1) : [];
@@ -215,6 +340,7 @@ function consolidateMultiLegEntries(legs: RawLegEntry[]): CrossFlightEntry {
     return {
       flight: firstLeg.flight,
       legFlights: [firstLeg.flight],
+      legEntries: [{ flight: firstLeg.flight, passenger: firstLeg.passenger }],
       passenger: firstLeg.passenger,
       normDate: firstLeg.normDate,
       dateSortOrder: firstLeg.dateSortOrder,
@@ -249,10 +375,64 @@ function consolidateMultiLegEntries(legs: RawLegEntry[]): CrossFlightEntry {
   const mergedEmdNumbers = Array.from(
     new Set(sorted.flatMap((l) => l.passenger.emdNumbers))
   );
+  const mergedCmRemarks = Array.from(
+    new Set(sorted.flatMap((l) => l.passenger.cmRemarks || []))
+  );
+  const mergedOthsRemarks = Array.from(
+    new Set(sorted.flatMap((l) => l.passenger.othsRemarks || []))
+  );
+  const mergedRawLines = Array.from(
+    new Set(sorted.flatMap((l) => l.passenger.rawLines || []))
+  );
+  const mergedAncillariesMap = new Map<string, ManifestPassenger["ancillaries"][number]>();
+  for (const leg of sorted) {
+    for (const anc of leg.passenger.ancillaries || []) {
+      const key = `${anc.flightCode}|${anc.route}|${anc.serviceType}|${anc.emdNumber || ""}|${anc.description || ""}`;
+      if (!mergedAncillariesMap.has(key)) {
+        mergedAncillariesMap.set(key, anc);
+      }
+    }
+  }
+  const mergedAncillaries =
+    mergedAncillariesMap.size > 0
+      ? Array.from(mergedAncillariesMap.values())
+      : bagSourcePax.ancillaries;
+
   const firstSeat =
     firstLeg.passenger.seat ||
     sorted.find((l) => l.passenger.seat)?.passenger.seat ||
     "";
+  const resolvedPnr =
+    firstLeg.passenger.pnr ||
+    sorted.find((l) => l.passenger.pnr)?.passenger.pnr ||
+    extractPnrFromRawLines(mergedRawLines);
+  const resolvedTicket =
+    firstLeg.passenger.ticket ||
+    sorted.find((l) => l.passenger.ticket)?.passenger.ticket;
+  const resolvedClassDiscrepancy =
+    firstLeg.passenger.classDiscrepancy ||
+    sorted.find((l) => l.passenger.classDiscrepancy)?.passenger.classDiscrepancy ||
+    evaluateClassDiscrepancy(firstLeg.passenger.bookingClass, resolvedTicket?.bookingClass);
+  const cmAdjustments = extractCmSectorAdjustments(mergedCmRemarks);
+  const mergedCmSectorFlags = Array.from(
+    new Set([
+      ...cmAdjustments.flags,
+      ...sorted.flatMap((l) => l.passenger.cmSectorFlags || []),
+    ])
+  ) as ("UG" | "DG")[];
+  const mergedCmSectorDestinations = Array.from(
+    new Set([
+      ...cmAdjustments.mentionedStations,
+      ...sorted.flatMap((l) => l.passenger.cmSectorDestinations || []),
+    ])
+  );
+
+  const mergedUpgradeEval = evaluateUpgradeCompliance({
+    classDiscrepancy: resolvedClassDiscrepancy,
+    cmSectorFlags: mergedCmSectorFlags,
+    ancillaries: mergedAncillaries,
+    emdNumbers: mergedEmdNumbers,
+  });
 
   const mergedPassenger: ManifestPassenger = {
     ...firstLeg.passenger,
@@ -262,9 +442,23 @@ function consolidateMultiLegEntries(legs: RawLegEntry[]): CrossFlightEntry {
       firstLeg.passenger.baggageDestination,
     seat: firstSeat,
     isOffloadedOrNoSeat: sorted.every((l) => l.passenger.isOffloadedOrNoSeat),
-    ticket:
-      firstLeg.passenger.ticket ||
-      sorted.find((l) => l.passenger.ticket)?.passenger.ticket,
+    pnr: resolvedPnr,
+    ticket: resolvedTicket,
+    classDiscrepancy: resolvedClassDiscrepancy,
+    upgradeCompliance: mergedUpgradeEval.upgradeCompliance,
+    upgradeEmdNumbers:
+      mergedUpgradeEval.upgradeEmdNumbers.length > 0
+        ? mergedUpgradeEval.upgradeEmdNumbers
+        : undefined,
+    upgradeNonComplianceReason: mergedUpgradeEval.upgradeNonComplianceReason,
+    cmRemarks: mergedCmRemarks,
+    othsRemarks: mergedOthsRemarks,
+    cmSectorFlags: mergedCmSectorFlags.length > 0 ? mergedCmSectorFlags : undefined,
+    cmSectorDestinations:
+      mergedCmSectorDestinations.length > 0
+        ? mergedCmSectorDestinations
+        : undefined,
+    rawLines: mergedRawLines,
     inboundFlight: firstLeg.passenger.inboundFlight,
     outboundFlight: lastLeg.passenger.outboundFlight,
     editCodes: mergedEditCodes,
@@ -289,10 +483,7 @@ function consolidateMultiLegEntries(legs: RawLegEntry[]): CrossFlightEntry {
     bagsTotalDeclaredLine: bagSourcePax.bagsTotalDeclaredLine,
     hasMissingBaggageWeight: bagSourcePax.hasMissingBaggageWeight,
     baggageCompliance: bagSourcePax.baggageCompliance,
-    ancillaries:
-      bagSourcePax.ancillaries.length > 0
-        ? bagSourcePax.ancillaries
-        : firstLeg.passenger.ancillaries,
+    ancillaries: mergedAncillaries,
     isNoBagDeclared: bagSourcePax.isNoBagDeclared,
     baggageDeviations: bagSourcePax.baggageDeviations,
     allowedWeightPerBag: bagSourcePax.allowedWeightPerBag,
@@ -303,6 +494,7 @@ function consolidateMultiLegEntries(legs: RawLegEntry[]): CrossFlightEntry {
   return {
     flight: firstLeg.flight,
     legFlights: sorted.map((l) => l.flight),
+    legEntries: sorted.map((l) => ({ flight: l.flight, passenger: l.passenger })),
     passenger: mergedPassenger,
     normDate: firstLeg.normDate,
     dateSortOrder: firstLeg.dateSortOrder,
@@ -501,6 +693,7 @@ export const MultiFlightPassengersView: React.FC<
           out.push({
             flight: f,
             legFlights: [f],
+            legEntries: [{ flight: f, passenger: p }],
             passenger: p,
             normDate,
             dateSortOrder,
@@ -577,7 +770,7 @@ export const MultiFlightPassengersView: React.FC<
       }
     }
 
-    // Default deterministic order: most recent date -> flight number -> origin -> cabin C/Y -> alphabetical
+    // Default deterministic order: most recent date -> flight number -> chronological departure/chain -> cabin C/Y -> alphabetical
     out.sort((a, b) => {
       if (b.dateSortOrder !== a.dateSortOrder) {
         return b.dateSortOrder - a.dateSortOrder;
@@ -588,6 +781,30 @@ export const MultiFlightPassengersView: React.FC<
       if (a.flight.flightNumber !== b.flight.flightNumber) {
         return a.flight.flightNumber.localeCompare(b.flight.flightNumber);
       }
+      const utcCmp = compareChronologicalPointsUtc(
+        {
+          date: a.normDate,
+          dateSortOrder: a.dateSortOrder,
+          time: a.flight.departureTime,
+          airportCode: a.flight.origin,
+          extractedYear: a.flight.extractedYear,
+        },
+        {
+          date: b.normDate,
+          dateSortOrder: b.dateSortOrder,
+          time: b.flight.departureTime,
+          airportCode: b.flight.origin,
+          extractedYear: b.flight.extractedYear,
+        }
+      );
+      if (utcCmp !== 0) return utcCmp;
+      const chainCmp = compareSectorChain(
+        a.flight.origin,
+        a.passenger.destination || a.flight.primaryDestination,
+        b.flight.origin,
+        b.passenger.destination || b.flight.primaryDestination
+      );
+      if (chainCmp !== 0) return chainCmp;
       if (a.flight.origin !== b.flight.origin) {
         return a.flight.origin.localeCompare(b.flight.origin);
       }
@@ -626,6 +843,11 @@ export const MultiFlightPassengersView: React.FC<
       DEP_LOCAL: 0,
       DEP_TRANSIT: 0,
       DEP_CONNECTION: 0,
+      UPGRADE: 0,
+      UP_NON_COMPLIANT: 0,
+      DOWNGRADE: 0,
+      ETO: 0,
+      HAS_CM: 0,
     };
 
     for (const { passenger: p, depType, transitStops } of scopedEntries) {
@@ -655,6 +877,21 @@ export const MultiFlightPassengersView: React.FC<
       if (p.hasMissingBaggageWeight) counts.MISSING_WEIGHT++;
       if (p.baggageCompliance === "ECART_NON_COUVERT") counts.ECART_NON_COUVERT++;
       if (p.baggageCompliance === "COUVERT_EMD") counts.COUVERT_EMD++;
+      if (isPassengerUpgrade(p)) counts.UPGRADE++;
+      const upStatus =
+        p.upgradeCompliance ??
+        evaluateUpgradeCompliance({
+          classDiscrepancy:
+            p.classDiscrepancy ??
+            evaluateClassDiscrepancy(p.bookingClass, p.ticket?.bookingClass),
+          cmSectorFlags: p.cmSectorFlags,
+          ancillaries: p.ancillaries || [],
+          emdNumbers: p.emdNumbers || [],
+        }).upgradeCompliance;
+      if (upStatus === "NON_CONFORME") counts.UP_NON_COMPLIANT++;
+      if (isPassengerDowngrade(p)) counts.DOWNGRADE++;
+      if (isPassengerEto(p)) counts.ETO++;
+      if ((p.cmRemarks?.length || 0) > 0) counts.HAS_CM++;
 
       if (p.bookingClass) {
         classCounts[p.bookingClass] = (classCounts[p.bookingClass] || 0) + 1;
@@ -795,7 +1032,33 @@ export const MultiFlightPassengersView: React.FC<
         return false;
       }
 
-      // 7. Special criteria (EMD, Loyalty, Ticket, Connections)
+      // 7. Special criteria (UP/DG/ETO, CM, EMD, Loyalty, Ticket, Connections)
+      if (specialFilter === "UPGRADE" && !isPassengerUpgrade(pax)) {
+        return false;
+      }
+      if (
+        specialFilter === "UP_NON_COMPLIANT" &&
+        !isPassengerUpgradeNonCompliant(pax) &&
+        evaluateUpgradeCompliance({
+          classDiscrepancy:
+            pax.classDiscrepancy ??
+            evaluateClassDiscrepancy(pax.bookingClass, pax.ticket?.bookingClass),
+          cmSectorFlags: pax.cmSectorFlags,
+          ancillaries: pax.ancillaries || [],
+          emdNumbers: pax.emdNumbers || [],
+        }).upgradeCompliance !== "NON_CONFORME"
+      ) {
+        return false;
+      }
+      if (specialFilter === "DOWNGRADE" && !isPassengerDowngrade(pax)) {
+        return false;
+      }
+      if (specialFilter === "ETO" && !isPassengerEto(pax)) {
+        return false;
+      }
+      if (specialFilter === "HAS_CM" && (pax.cmRemarks?.length || 0) === 0) {
+        return false;
+      }
       if (
         specialFilter === "HAS_EMD" &&
         pax.emdNumbers.length === 0 &&
@@ -833,6 +1096,7 @@ export const MultiFlightPassengersView: React.FC<
           bookingClass: pax.bookingClass,
           route: `${flight.origin}${pax.destination}`,
         });
+      const resolvedPnr = pax.pnr || extractPnrFromRawLines(pax.rawLines) || "";
       const haystack = [
         normDate,
         flight.airline,
@@ -848,6 +1112,12 @@ export const MultiFlightPassengersView: React.FC<
         pax.destination,
         pax.baggageDestination,
         pax.bookingClass,
+        pax.ticket?.bookingClass || "",
+        isPassengerUpgrade(pax) ? "up upgrade ug" : "",
+        isPassengerDowngrade(pax) ? "dg downgrade" : "",
+        isPassengerEto(pax) ? "eto" : "",
+        resolvedPnr,
+        pax.ticket?.paperTicketNumber || "",
         pax.ticket?.ticketNumber || "",
         infantFallback?.fullNameDisplay || "",
         infantFallback?.birthDate || "",
@@ -857,11 +1127,60 @@ export const MultiFlightPassengersView: React.FC<
         ...pax.bags.map((b) => b.tag),
         ...pax.emdNumbers,
         ...pax.editCodes,
+        ...(pax.cmRemarks || []),
+        ...(pax.othsRemarks || []),
       ]
         .join(" ")
         .toLowerCase();
       return haystack.includes(q);
     });
+
+    if (sortMode === "DEP_ASC") {
+      return [...matched].sort((a, b) => {
+        if (a.dateSortOrder !== b.dateSortOrder) {
+          return a.dateSortOrder - b.dateSortOrder;
+        }
+        const utcCmp = compareChronologicalPointsUtc(
+          {
+            date: a.normDate,
+            dateSortOrder: a.dateSortOrder,
+            time: a.flight.departureTime,
+            airportCode: a.flight.origin,
+            extractedYear: a.flight.extractedYear,
+          },
+          {
+            date: b.normDate,
+            dateSortOrder: b.dateSortOrder,
+            time: b.flight.departureTime,
+            airportCode: b.flight.origin,
+            extractedYear: b.flight.extractedYear,
+          }
+        );
+        if (utcCmp !== 0) return utcCmp;
+        const chainCmp = compareSectorChain(
+          a.flight.origin,
+          a.passenger.destination || a.flight.primaryDestination,
+          b.flight.origin,
+          b.passenger.destination || b.flight.primaryDestination
+        );
+        if (chainCmp !== 0) return chainCmp;
+        const fa = parseInt(a.flight.flightNumber, 10);
+        const fb = parseInt(b.flight.flightNumber, 10);
+        if (!Number.isNaN(fa) && !Number.isNaN(fb) && fa !== fb) return fa - fb;
+        if (a.flight.flightNumber !== b.flight.flightNumber) {
+          return a.flight.flightNumber.localeCompare(b.flight.flightNumber);
+        }
+        if (a.flight.origin !== b.flight.origin) {
+          return a.flight.origin.localeCompare(b.flight.origin);
+        }
+        if (a.passenger.cabinClass !== b.passenger.cabinClass) {
+          return a.passenger.cabinClass === "C" ? -1 : 1;
+        }
+        const nameCmp = a.passenger.lastName.localeCompare(b.passenger.lastName);
+        if (nameCmp !== 0) return nameCmp;
+        return a.passenger.firstName.localeCompare(b.passenger.firstName);
+      });
+    }
 
     if (sortMode === "ALPHA") {
       return [...matched].sort((a, b) => {
@@ -873,7 +1192,32 @@ export const MultiFlightPassengersView: React.FC<
           b.passenger.firstName
         );
         if (firstCmp !== 0) return firstCmp;
-        return b.dateSortOrder - a.dateSortOrder;
+        if (a.dateSortOrder !== b.dateSortOrder) {
+          return a.dateSortOrder - b.dateSortOrder;
+        }
+        const utcCmp = compareChronologicalPointsUtc(
+          {
+            date: a.normDate,
+            dateSortOrder: a.dateSortOrder,
+            time: a.flight.departureTime,
+            airportCode: a.flight.origin,
+            extractedYear: a.flight.extractedYear,
+          },
+          {
+            date: b.normDate,
+            dateSortOrder: b.dateSortOrder,
+            time: b.flight.departureTime,
+            airportCode: b.flight.origin,
+            extractedYear: b.flight.extractedYear,
+          }
+        );
+        if (utcCmp !== 0) return utcCmp;
+        return compareSectorChain(
+          a.flight.origin,
+          a.passenger.destination || a.flight.primaryDestination,
+          b.flight.origin,
+          b.passenger.destination || b.flight.primaryDestination
+        );
       });
     }
 
@@ -914,13 +1258,14 @@ export const MultiFlightPassengersView: React.FC<
     let bags = 0;
     let weight = 0;
     let webCheckin = 0;
+    let localSeated = 0;
     let noEt = 0;
     let tkt = 0;
     let noShow = 0;
     const emdSet = new Set<string>();
     const flightIds = new Set<string>();
 
-    for (const { legFlights, passenger: p } of filteredEntries) {
+    for (const { legFlights, passenger: p, depType } of filteredEntries) {
       legFlights.forEach((lf) => flightIds.add(lf.id));
       if (p.cabinClass === "C") business++;
       else economy++;
@@ -930,11 +1275,23 @@ export const MultiFlightPassengersView: React.FC<
       else if (p.isChild) child++;
 
       if (p.hasInfant) infant++;
-      if (isPassengerWebCheckin(p)) webCheckin++;
+      if (isPassengerWithSeat(p) && depType === "LOCAL") {
+        localSeated++;
+        if (isPassengerWebCheckin(p)) webCheckin++;
+      }
       if (isPassengerNoTicket(p)) noEt++;
       if (isPassengerPaperTicket(p)) tkt++;
       if (isPassengerNoShow(p)) noShow++;
-      p.emdNumbers.forEach((e) => emdSet.add(e));
+      for (const e of p.emdNumbers || []) {
+        const clean = normalizeEmdNumber(e);
+        if (clean) emdSet.add(clean);
+      }
+      for (const anc of p.ancillaries || []) {
+        if (anc.emdNumber) {
+          const clean = normalizeEmdNumber(anc.emdNumber);
+          if (clean) emdSet.add(clean);
+        }
+      }
 
       const actualBags = Math.max(
         p.bags.length,
@@ -954,6 +1311,7 @@ export const MultiFlightPassengersView: React.FC<
       child,
       infant,
       webCheckin,
+      localSeated,
       bags,
       weight,
       noEt,
@@ -1099,6 +1457,7 @@ export const MultiFlightPassengersView: React.FC<
       "Edit_Codes",
       "EMD",
       "Loyalty",
+      "PNR",
       "Ticket",
     ];
     const escapeCsv = (val: string | number) => {
@@ -1156,7 +1515,8 @@ export const MultiFlightPassengersView: React.FC<
           p.editCodes.join(" "),
           p.emdNumbers.join(";"),
           p.kpFrequentFlyer?.number || p.partnerFrequentFlyer?.number || "",
-          p.ticket?.ticketNumber || "",
+          p.pnr || "",
+          p.ticket?.paperTicketNumber || p.ticket?.ticketNumber || "",
         ]
           .map(escapeCsv)
           .join(",")
@@ -1300,8 +1660,8 @@ export const MultiFlightPassengersView: React.FC<
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder={pick(
-                  "Rechercher : nom, billet, tag, EMD, FF, vol...",
-                  "Search: name, ticket, tag, EMD, FF, flight..."
+                  "Rechercher : nom, PNR, billet, tag, EMD, FF, vol...",
+                  "Search: name, PNR, ticket, tag, EMD, FF, flight..."
                 )}
                 className="w-full pl-8 pr-3 py-1.5 bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#5C351B] rounded-lg text-xs font-medium text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
               />
@@ -1318,6 +1678,12 @@ export const MultiFlightPassengersView: React.FC<
                   {pick(
                     "Tri : Date & Vol → Cabine → A-Z",
                     "Sort: Date & Flight → Cabin → A-Z"
+                  )}
+                </option>
+                <option value="DEP_ASC">
+                  {pick(
+                    "Tri : Départ croissant (ancien → récent)",
+                    "Sort: Departure ascending (oldest → newest)"
                   )}
                 </option>
                 <option value="ALPHA">
@@ -1595,10 +1961,40 @@ export const MultiFlightPassengersView: React.FC<
             <FilterOptionField
               value={specialFilter}
               onChange={(v) => setSpecialFilter(v as SpecialFilter)}
-              prefixLabel={pick("Billet / EMD", "Ticket / EMD")}
+              prefixLabel={pick("Audit / Billet", "Audit / Ticket")}
               allLabel={pick("Tous", "All")}
-              placeholder={pick("EMD, FF, Billet...", "EMD, FF, Ticket...")}
+              placeholder={pick("UP, DG, ETO, CM, EMD, Billet...", "UP, DG, ETO, CM, EMD, Ticket...")}
               options={[
+                {
+                  value: "UPGRADE",
+                  label: pick("Surclassement (UP / UG)", "Upgrade (UP / UG)"),
+                  count: filterMeta.counts.UPGRADE,
+                  keywords: "up upgrade ug surclassement",
+                },
+                {
+                  value: "UP_NON_COMPLIANT",
+                  label: pick("Non-compliance UP (sans EMD)", "Non-compliant UP (no EMD)"),
+                  count: filterMeta.counts.UP_NON_COMPLIANT,
+                  keywords: "non compliance up upgrade sans emd",
+                },
+                {
+                  value: "DOWNGRADE",
+                  label: pick("Déclassement (DG)", "Downgrade (DG)"),
+                  count: filterMeta.counts.DOWNGRADE,
+                  keywords: "dg downgrade declassement",
+                },
+                {
+                  value: "ETO",
+                  label: pick("Coupon ETO (même cabine)", "ETO Coupon (same cabin)"),
+                  count: filterMeta.counts.ETO,
+                  keywords: "eto out of sync",
+                },
+                {
+                  value: "HAS_CM",
+                  label: pick("Avec commentaires (CM)", "With agent comments (CM)"),
+                  count: filterMeta.counts.HAS_CM,
+                  keywords: "cm commentaire remark",
+                },
                 {
                   value: "HAS_EMD",
                   label: pick("Avec EMD / Ancillary", "With EMD / Ancillary"),
@@ -1743,8 +2139,8 @@ export const MultiFlightPassengersView: React.FC<
             <WebCheckinBadge />
             <span>
               WB: {filteredSummary.webCheckin}
-              {filteredSummary.total > 0
-                ? ` (${((filteredSummary.webCheckin / filteredSummary.total) * 100).toFixed(0)}%)`
+              {filteredSummary.localSeated > 0
+                ? ` (${((filteredSummary.webCheckin / filteredSummary.localSeated) * 100).toFixed(0)}%)`
                 : ""}
             </span>
           </span>
@@ -1896,6 +2292,7 @@ export const MultiFlightPassengersView: React.FC<
                     {pick("Cabine", "Cabin")}
                   </th>
                   <th className="py-3 px-3">{pick("Passager", "Passenger")}</th>
+                  <th className="py-3 px-3">PNR</th>
                   <th className="py-3 px-3">
                     <span className="inline-flex items-center gap-1.5">
                       <span>{pick("Résa / Siège", "Booking / Seat")}</span>
@@ -1927,6 +2324,7 @@ export const MultiFlightPassengersView: React.FC<
                     sectorLabel,
                     depType,
                     transitStops,
+                    legEntries,
                   } = entry;
                   const entryKey = getCrossEntryKey(entry);
                   const infantInfo =
@@ -1942,9 +2340,46 @@ export const MultiFlightPassengersView: React.FC<
                     pax.bagsDeclaredCount || 0,
                     pax.bagsTotalDeclaredLine?.count || 0
                   );
+                  const resolvedPnr =
+                    pax.pnr || extractPnrFromRawLines(pax.rawLines) || "";
+                  const classDiscrepancy =
+                    pax.classDiscrepancy ??
+                    evaluateClassDiscrepancy(
+                      pax.bookingClass,
+                      pax.ticket?.bookingClass
+                    );
+                  const legUgDgBadges =
+                    legEntries && legEntries.length > 0
+                      ? Array.from(
+                          new Set(
+                            legEntries.flatMap((le) =>
+                              getSectorUgDgBadges(
+                                le.passenger,
+                                le.flight.origin,
+                                le.passenger.destination
+                              )
+                            )
+                          )
+                        )
+                      : getSectorUgDgBadges(pax, flight.origin, pax.destination);
+
+                  const upgradeEval = evaluateUpgradeCompliance({
+                    classDiscrepancy,
+                    cmSectorFlags: pax.cmSectorFlags,
+                    ancillaries: pax.ancillaries || [],
+                    emdNumbers: pax.emdNumbers || [],
+                  });
+                  const isUpNonCompliant =
+                    upgradeEval.upgradeCompliance === "NON_CONFORME";
+                  const isUpCovered =
+                    upgradeEval.upgradeCompliance === "COUVERT_EMD";
+                  const upAncillaries = (pax.ancillaries || []).filter(
+                    isUpgradeAncillary
+                  );
 
                   const rowThemeClass =
-                    pax.baggageCompliance === "ECART_NON_COUVERT"
+                    pax.baggageCompliance === "ECART_NON_COUVERT" ||
+                    isUpNonCompliant
                       ? rowIndex % 2 === 0
                         ? "bg-rose-50/75 dark:bg-rose-950/35 hover:bg-rose-100/75 dark:hover:bg-rose-950/55 border-l-4 border-l-rose-500"
                         : "bg-rose-100/45 dark:bg-rose-950/50 hover:bg-rose-100/80 dark:hover:bg-rose-950/65 border-l-4 border-l-rose-500"
@@ -1980,6 +2415,18 @@ export const MultiFlightPassengersView: React.FC<
                           <span className="font-semibold text-[#4C2812] dark:text-[#FAF7F2]">
                             {sectorLabel}
                           </span>
+                          {legUgDgBadges.map((flag) => (
+                            <span
+                              key={flag}
+                              className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-bold uppercase ${
+                                flag === "UG"
+                                  ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700"
+                                  : "bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700"
+                              }`}
+                            >
+                              {flag}
+                            </span>
+                          ))}
                           <span
                             className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-bold ${
                               depType === "TRANSIT"
@@ -2078,12 +2525,65 @@ export const MultiFlightPassengersView: React.FC<
                             <span className="font-semibold"> · Codeshare</span>
                           )}
                         </div>
+                        {pax.cmRemarks && pax.cmRemarks.length > 0 && (
+                          <div
+                            className="text-[10px] font-mono text-indigo-700 dark:text-indigo-300 mt-0.5 truncate max-w-[240px]"
+                            title={pax.cmRemarks.join(" | ")}
+                          >
+                            CM ({pax.cmRemarks.length}): {pax.cmRemarks[0]}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* PNR (without PNR prefix) */}
+                      <td className="py-3 px-3 font-mono whitespace-nowrap">
+                        {resolvedPnr ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[11px] font-bold tracking-wider">
+                            {resolvedPnr}
+                          </span>
+                        ) : (
+                          <span className="text-[#8C5214]/50 dark:text-[#DECAB1]/40">—</span>
+                        )}
                       </td>
 
                       {/* Booking / Seat */}
                       <td className="py-3 px-3 font-mono whitespace-nowrap">
-                        <div className="font-semibold text-[#321B0A] dark:text-[#FAF7F2] tabular-nums flex items-center gap-1.5">
-                          <span>{pax.bookingClass} ·</span>
+                        <div className="font-semibold text-[#321B0A] dark:text-[#FAF7F2] tabular-nums flex items-center gap-1.5 flex-wrap">
+                          <span>{pax.bookingClass}</span>
+                          {classDiscrepancy === "UP" && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 font-sans text-[10px] font-bold uppercase"
+                              title={pick(
+                                `Upgrade : Résa ${pax.bookingClass} (Biz) vs Billet ${pax.ticket?.bookingClass || "?"} (Éco)`,
+                                `Upgrade: Booking ${pax.bookingClass} (Biz) vs Ticket ${pax.ticket?.bookingClass || "?"} (Eco)`
+                              )}
+                            >
+                              UP{pax.ticket?.bookingClass ? ` (${pax.ticket.bookingClass})` : ""}
+                            </span>
+                          )}
+                          {classDiscrepancy === "DG" && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-300 dark:border-rose-700 font-sans text-[10px] font-bold uppercase"
+                              title={pick(
+                                `Downgrade : Résa ${pax.bookingClass} (Éco) vs Billet ${pax.ticket?.bookingClass || "?"} (Biz)`,
+                                `Downgrade: Booking ${pax.bookingClass} (Eco) vs Ticket ${pax.ticket?.bookingClass || "?"} (Biz)`
+                              )}
+                            >
+                              DG{pax.ticket?.bookingClass ? ` (${pax.ticket.bookingClass})` : ""}
+                            </span>
+                          )}
+                          {classDiscrepancy === "ETO" && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 font-sans text-[10px] font-bold uppercase"
+                              title={pick(
+                                `ETO (même cabine) : Résa ${pax.bookingClass} vs Billet ${pax.ticket?.bookingClass || "?"}`,
+                                `ETO (same cabin): Booking ${pax.bookingClass} vs Ticket ${pax.ticket?.bookingClass || "?"}`
+                              )}
+                            >
+                              ETO{pax.ticket?.bookingClass ? ` (${pax.ticket.bookingClass})` : ""}
+                            </span>
+                          )}
+                          <span>·</span>
                           {isPassengerWebCheckin(pax) && <WebCheckinBadge />}
                           <span>{pax.seat || pick("Sans siège", "No seat")}</span>
                           {isPassengerNoShow(pax) && (
@@ -2142,6 +2642,21 @@ export const MultiFlightPassengersView: React.FC<
                               {pick("Écart sans EMD", "Excess (No EMD)")}
                             </span>
                           )}
+                          {isUpNonCompliant && (
+                            <span
+                              className="inline-flex items-center gap-1 text-[11px] text-rose-700 dark:text-rose-400 font-bold"
+                              title={upgradeEval.upgradeNonComplianceReason}
+                            >
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                              {pick("Non-compliance UP (Sans EMD)", "Non-compliant UP (No EMD)")}
+                            </span>
+                          )}
+                          {isUpCovered && (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-indigo-700 dark:text-indigo-300 font-semibold">
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              {pick("UP couvert EMD", "UP EMD Covered")}
+                            </span>
+                          )}
                         </div>
                       </td>
 
@@ -2176,6 +2691,22 @@ export const MultiFlightPassengersView: React.FC<
                             </span>
                           )}
                         </div>
+                        {upAncillaries.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {upAncillaries.map((anc, idx) => (
+                              <span
+                                key={`up-ae-${idx}`}
+                                className={`px-1.5 py-0.5 rounded font-sans text-[10px] font-bold uppercase ${
+                                  anc.emdNumber
+                                    ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700"
+                                    : "bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-700"
+                                }`}
+                              >
+                                AE UP · {anc.route}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                         {(pax.emdNumbers.length > 0 ||
                           pax.kpFrequentFlyer ||
                           pax.partnerFrequentFlyer) && (
@@ -2225,13 +2756,17 @@ export const MultiFlightPassengersView: React.FC<
                       {/* Ticket & Onward */}
                       <td className="py-3 px-3 font-mono text-[11px]">
                         {pax.ticket ? (
-                          <div className="text-[#321B0A] dark:text-[#FAF7F2] tabular-nums">
-                            {pax.ticket.isPaperTicket
-                              ? `TKT ${pax.ticket.paperTicketNumber || pax.ticket.ticketNumber || ""}`.trim()
-                              : `${pax.ticket.ticketNumber} · ${pax.ticket.couponNumber}`}
-                          </div>
+                          isPassengerPaperTicket(pax) ? (
+                            <div className="text-rose-600 dark:text-rose-400 font-bold tabular-nums">
+                              {`TKT ${pax.ticket.paperTicketNumber || pax.ticket.ticketNumber || ""}`.trim()}
+                            </div>
+                          ) : (
+                            <div className="text-[#321B0A] dark:text-[#FAF7F2] tabular-nums">
+                              {`${pax.ticket.ticketNumber} · ${pax.ticket.couponNumber}`}
+                            </div>
+                          )
                         ) : isPassengerPaperTicket(pax) ? (
-                          <span className="text-[#8C5214] dark:text-[#F7BA42] font-semibold">
+                          <span className="text-rose-600 dark:text-rose-400 font-bold">
                             TKT ({pick("Papier", "Paper")})
                           </span>
                         ) : (
@@ -2333,6 +2868,7 @@ export const MultiFlightPassengersView: React.FC<
       <PassengerDossierDrawer
         passenger={activeDrawerItem?.passenger || null}
         flight={activeDrawerItem?.flight || null}
+        allFlights={parsedResult.flights}
         emdDetailsMap={emdDetailsMap}
         onClose={() => setDrawerKey(null)}
         hasPrev={drawerIndex > 0}

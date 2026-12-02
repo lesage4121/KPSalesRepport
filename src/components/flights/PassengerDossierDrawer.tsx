@@ -13,7 +13,6 @@ import {
   Award,
   Plane,
   Ticket,
-  Terminal,
   AlertTriangle,
   CheckCircle2,
   CreditCard,
@@ -26,12 +25,24 @@ import {
   ManifestPassenger,
 } from "../../types";
 import {
+  evaluateClassDiscrepancy,
+  evaluateUpgradeCompliance,
+  extractCmRemarksFromRawLines,
   extractInfantFromRawLines,
+  extractPnrFromRawLines,
   formatDcsBirthDate,
+  getDcsFlightDateSortOrder,
   getEditCodeLabel,
+  getSectorUgDgBadges,
+  isPassengerDowngrade,
+  isPassengerPaperTicket,
+  isPassengerUpgrade,
   isPassengerWebCheckin,
+  isUpgradeAncillary,
   translateBaggageDeviation,
   translateMissingBaggageDetail,
+  buildCleanStationChain,
+  normalizeChainedJourneySegments,
 } from "../../utils/manifestParser";
 import {
   classifyEmdBaggagePieces,
@@ -39,22 +50,27 @@ import {
   convertEmdDetailToCurrency,
   formatCurrencyAmount,
   formatEmdMonetaryValue,
-  formatEmdRoute,
+  formatEmdRouteCouponLabel,
   formatFopMethodLabel,
   formatIssuingPointLabel,
   getEmdIssuanceInfo,
+  getEmdRouteCouponPairs,
   loadDisplayCurrency,
   loadXofRates,
+  normalizeCouponCode,
   normalizeEmdNumber,
 } from "../../utils/emdAudit";
 import { exportPassengerEmdAuditToPDF } from "../../utils/emdPdfExport";
 import { useLanguage } from "../../context/LanguageContext";
 import { BabyBottleIcon } from "./BabyBottleIcon";
 import { WebCheckinBadge } from "../ui/WebCheckinBadge";
+import { useAgentDirectory } from "../../utils/agentDirectory";
+import { compareChronologicalPointsUtc } from "../../utils/airportTimezones";
 
 interface PassengerDossierDrawerProps {
   passenger: ManifestPassenger | null;
   flight: ManifestFlight | null;
+  allFlights?: ManifestFlight[];
   emdDetailsMap?: Record<string, EmdDocumentDetail>;
   onClose: () => void;
   onPrev?: () => void;
@@ -63,9 +79,29 @@ interface PassengerDossierDrawerProps {
   hasNext?: boolean;
 }
 
+interface JourneySegmentItem {
+  key: string;
+  kind: "INBOUND" | "MANIFEST" | "OUTBOUND";
+  flightLabel: string;
+  origin: string;
+  destination: string;
+  date: string;
+  time?: string;
+  timeAirport?: string;
+  extractedYear?: string;
+  bookingClass?: string;
+  isCurrent?: boolean;
+  isTransit?: boolean;
+  sectorBadges: ("UG" | "DG")[];
+  classDiff?: "UP" | "DG" | "ETO";
+}
+
+
+
 export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
   passenger,
   flight,
+  allFlights = [],
   emdDetailsMap = {},
   onClose,
   onPrev,
@@ -73,12 +109,12 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
   hasPrev = false,
   hasNext = false,
 }) => {
-  const [showRaw, setShowRaw] = useState(false);
   const [xofRates, setXofRates] = useState<Record<string, number>>(() => loadXofRates());
   const [displayCurrency, setDisplayCurrency] = useState<string>(() =>
     loadDisplayCurrency()
   );
   const { language, pick } = useLanguage();
+  const { resolveAgentName } = useAgentDirectory();
 
   useEffect(() => {
     const syncRates = () => setXofRates(loadXofRates());
@@ -93,11 +129,167 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
 
   if (!passenger || !flight) return null;
 
+  const resolvedInfant =
+    passenger.infant ||
+    extractInfantFromRawLines(passenger.rawLines, {
+      date: flight.date,
+      bookingClass: passenger.bookingClass,
+      route: `${flight.origin}${passenger.destination}`,
+    });
+  const hasInfant = passenger.hasInfant || Boolean(resolvedInfant);
+
+  const resolvedPnr =
+    passenger.pnr || extractPnrFromRawLines(passenger.rawLines) || "";
+
+  const resolvedCmRemarks =
+    passenger.cmRemarks && passenger.cmRemarks.length > 0
+      ? passenger.cmRemarks
+      : extractCmRemarksFromRawLines(passenger.rawLines);
+
+  const resolvedClassDiff =
+    passenger.classDiscrepancy ||
+    evaluateClassDiscrepancy(
+      passenger.bookingClass,
+      passenger.ticket &&
+        !(passenger.ticket.isPaperTicket && passenger.ticket.couponNumber === "PPR")
+        ? passenger.ticket.bookingClass
+        : undefined
+    );
+
+  // Gather all matching manifest flight legs for this passenger across allFlights
+  const matchedManifestLegs = (() => {
+    const sourceFlights = allFlights.length > 0 ? allFlights : [flight];
+    const normLast = (passenger.lastName || "").trim().toUpperCase();
+    const normFirst = (passenger.firstName || "").trim().toUpperCase();
+    const tktNum = (
+      passenger.ticket?.paperTicketNumber ||
+      passenger.ticket?.ticketNumber ||
+      ""
+    )
+      .trim()
+      .toUpperCase();
+
+    const matches: { f: ManifestFlight; p: ManifestPassenger }[] = [];
+    const seenFlightIds = new Set<string>();
+
+    for (const f of sourceFlights) {
+      for (const p of f.passengers) {
+        const pPnr = (p.pnr || "").trim().toUpperCase();
+        const pTkt = (
+          p.ticket?.paperTicketNumber ||
+          p.ticket?.ticketNumber ||
+          ""
+        )
+          .trim()
+          .toUpperCase();
+        const samePnr = Boolean(resolvedPnr && pPnr && resolvedPnr === pPnr);
+        const sameTkt = Boolean(tktNum && pTkt && tktNum === pTkt);
+        const sameName =
+          (p.lastName || "").trim().toUpperCase() === normLast &&
+          (p.firstName || "").trim().toUpperCase() === normFirst;
+
+        if (samePnr || sameTkt || (f.id === flight.id && p.id === passenger.id) || (sameName && !resolvedPnr && !tktNum)) {
+          if (!seenFlightIds.has(f.id)) {
+            seenFlightIds.add(f.id);
+            matches.push({ f, p });
+          }
+          break;
+        }
+      }
+    }
+
+    if (!seenFlightIds.has(flight.id)) {
+      matches.push({ f: flight, p: passenger });
+    }
+
+    const dedupedMatches: { f: ManifestFlight; p: ManifestPassenger }[] = [];
+    const seenFlightSignatures = new Set<string>();
+    for (const m of matches) {
+      const sig = `${m.f.airline}|${(m.f.flightNumber || "").replace(/^0+(?=\d)/, "")}|${m.f.date}|${(m.f.origin || "").toUpperCase()}|${(m.p.destination || "").toUpperCase()}`;
+      if (!seenFlightSignatures.has(sig)) {
+        seenFlightSignatures.add(sig);
+        dedupedMatches.push(m);
+      }
+    }
+
+    // Sort chronologically in UTC (date + local departure time converted via origin airport timezone -> chain -> transit stop)
+    dedupedMatches.sort((a, b) => {
+      const da = getDcsFlightDateSortOrder(a.f.date, a.f.extractedYear);
+      const db = getDcsFlightDateSortOrder(b.f.date, b.f.extractedYear);
+      const utcCmp = compareChronologicalPointsUtc(
+        {
+          date: a.f.date,
+          dateSortOrder: da,
+          time: a.f.departureTime,
+          airportCode: a.f.origin,
+          extractedYear: a.f.extractedYear,
+        },
+        {
+          date: b.f.date,
+          dateSortOrder: db,
+          time: b.f.departureTime,
+          airportCode: b.f.origin,
+          extractedYear: b.f.extractedYear,
+        }
+      );
+      if (utcCmp !== 0) return utcCmp;
+      const aOrig = (a.f.origin || "").toUpperCase();
+      const aDest = (a.p.destination || "").toUpperCase();
+      const bOrig = (b.f.origin || "").toUpperCase();
+      const bDest = (b.p.destination || "").toUpperCase();
+      if (aDest && bOrig && aDest === bOrig && bDest !== aOrig) return -1;
+      if (bDest && aOrig && bDest === aOrig && aDest !== bOrig) return 1;
+      if (aDest && bDest && aDest === bDest && aOrig !== bOrig) {
+        if (!a.p.isTransitMarker && b.p.isTransitMarker) return -1;
+        if (a.p.isTransitMarker && !b.p.isTransitMarker) return 1;
+      }
+      return aOrig.localeCompare(bOrig);
+    });
+
+    return dedupedMatches;
+  })();
+
+  const allLegAncillaries = (() => {
+    const list: (ManifestPassenger["ancillaries"][number] & {
+      legDate?: string;
+      legOrigin?: string;
+    })[] = [];
+    const seenKeys = new Set<string>();
+    const pushAnc = (
+      anc: ManifestPassenger["ancillaries"][number],
+      legDate?: string,
+      legOrigin?: string
+    ) => {
+      const key = [
+        (anc.flightCode || "").trim().toUpperCase(),
+        (anc.route || "").trim().toUpperCase(),
+        (anc.serviceType || "").trim().toUpperCase(),
+        normalizeEmdNumber(anc.emdNumber || ""),
+        normalizeCouponCode(anc.emdCoupon || ""),
+        (anc.rawHeader || "").trim().toUpperCase(),
+      ].join("|");
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      list.push({ ...anc, legDate, legOrigin });
+    };
+
+    for (const anc of passenger.ancillaries || []) {
+      pushAnc(anc, flight.date, flight.origin);
+    }
+    for (const { f, p } of matchedManifestLegs) {
+      for (const anc of p.ancillaries || []) {
+        pushAnc(anc, f.date, f.origin);
+      }
+    }
+    return list;
+  })();
+
   const uniqueEmdNumbers = Array.from(
     new Set(
       [
         ...(passenger.emdNumbers || []),
-        ...(passenger.ancillaries || [])
+        ...matchedManifestLegs.flatMap(({ p }) => p.emdNumbers || []),
+        ...allLegAncillaries
           .map((a) => a.emdNumber)
           .filter((v): v is string => Boolean(v)),
       ]
@@ -108,25 +300,160 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
   const auditedEmdDetails = uniqueEmdNumbers
     .map((num) => emdDetailsMap[num])
     .filter((d): d is EmdDocumentDetail => Boolean(d));
-  const unauditedAncillaries = passenger.ancillaries.filter(
-    (anc) => !anc.emdNumber || !emdDetailsMap[normalizeEmdNumber(anc.emdNumber)]
+  const manifestOnlyEmdNumbers = uniqueEmdNumbers.filter(
+    (num) => !emdDetailsMap[num]
   );
-  const unauditedEmdNumbers = uniqueEmdNumbers.filter(
-    (num) =>
-      !emdDetailsMap[num] &&
-      !passenger.ancillaries.some(
-        (a) => a.emdNumber && normalizeEmdNumber(a.emdNumber) === num
-      )
+  const standaloneAeWithoutEmd = allLegAncillaries.filter(
+    (anc) => !anc.emdNumber || !normalizeEmdNumber(anc.emdNumber)
   );
 
-  const resolvedInfant =
-    passenger.infant ||
-    extractInfantFromRawLines(passenger.rawLines, {
-      date: flight.date,
-      bookingClass: passenger.bookingClass,
-      route: `${flight.origin}${passenger.destination}`,
-    });
-  const hasInfant = passenger.hasInfant || Boolean(resolvedInfant);
+  const upgradeEval = evaluateUpgradeCompliance({
+    classDiscrepancy: resolvedClassDiff,
+    cmSectorFlags: passenger.cmSectorFlags,
+    ancillaries: allLegAncillaries,
+    emdNumbers: uniqueEmdNumbers,
+  });
+
+  // Build complete passenger journey timeline (Inbound -> Manifest legs -> Outbound)
+  const completeJourney: JourneySegmentItem[] = (() => {
+    const rawItems: (JourneySegmentItem & { sourcePax: ManifestPassenger })[] = [];
+    const firstLeg = matchedManifestLegs[0];
+    const lastLeg = matchedManifestLegs[matchedManifestLegs.length - 1];
+    const hasLegPair = (orig: string, dest: string) =>
+      matchedManifestLegs.some(
+        (m) =>
+          (m.f.origin || "").toUpperCase() === orig.toUpperCase() &&
+          (m.p.destination || "").toUpperCase() === dest.toUpperCase()
+      );
+
+    const inbound = firstLeg?.p.inboundFlight || passenger.inboundFlight;
+    if (inbound && inbound.origin && firstLeg) {
+      const inOrig = inbound.origin.toUpperCase();
+      const inDest = (firstLeg.f.origin || "").toUpperCase();
+      if (inOrig && inDest && inOrig !== inDest && !hasLegPair(inOrig, inDest)) {
+        rawItems.push({
+          key: `in-${inbound.carrier}${inbound.flightNumber}-${inOrig}`,
+          kind: "INBOUND",
+          flightLabel: `${inbound.carrier} ${inbound.flightNumber.replace(/^0+/, "") || inbound.flightNumber}`,
+          origin: inOrig,
+          destination: inDest,
+          date: inbound.date,
+          time: inbound.time ? `${inbound.timeType} ${inbound.time}` : undefined,
+          timeAirport: inDest, // ETA/SKD inbound time is in arrival station local time
+          extractedYear: firstLeg.f.extractedYear,
+          bookingClass: inbound.bookingClass,
+          sectorBadges: getSectorUgDgBadges(passenger, inOrig, inDest),
+          sourcePax: passenger,
+        });
+      }
+    }
+
+    for (const { f, p } of matchedManifestLegs) {
+      const orig = (f.origin || "").toUpperCase();
+      const dest = (p.destination || "").toUpperCase();
+      const legClassDiff =
+        p.classDiscrepancy ||
+        evaluateClassDiscrepancy(
+          p.bookingClass,
+          p.ticket && !(p.ticket.isPaperTicket && p.ticket.couponNumber === "PPR")
+            ? p.ticket.bookingClass
+            : undefined
+        );
+      rawItems.push({
+        key: `leg-${f.id}-${p.id}`,
+        kind: "MANIFEST",
+        flightLabel: `${f.airline} ${f.flightNumber}`,
+        origin: orig,
+        destination: dest,
+        date: f.date,
+        time: f.departureTimeFormatted || undefined,
+        timeAirport: orig,
+        extractedYear: f.extractedYear,
+        bookingClass: p.bookingClass,
+        isCurrent: f.id === flight.id,
+        isTransit: Boolean(p.isTransitMarker),
+        sectorBadges: getSectorUgDgBadges(p, orig, dest),
+        classDiff: legClassDiff,
+        sourcePax: p,
+      });
+    }
+
+    const outbound = lastLeg?.p.outboundFlight || passenger.outboundFlight;
+    if (outbound && outbound.destination && lastLeg) {
+      const lastLegDest = (lastLeg.p.destination || "").toUpperCase();
+      const lastLegOrig = (lastLeg.f.origin || "").toUpperCase();
+      const rawOutOrig = (outbound.origin || lastLegDest || "").toUpperCase();
+      const outOrig =
+        rawOutOrig === lastLegOrig && lastLegDest && lastLegDest !== outbound.destination.toUpperCase()
+          ? lastLegDest
+          : rawOutOrig;
+      const outDest = outbound.destination.toUpperCase();
+      if (outOrig && outDest && outOrig !== outDest && !hasLegPair(outOrig, outDest)) {
+        rawItems.push({
+          key: `out-${outbound.carrier}${outbound.flightNumber}-${outDest}`,
+          kind: "OUTBOUND",
+          flightLabel: `${outbound.carrier} ${outbound.flightNumber.replace(/^0+/, "") || outbound.flightNumber}`,
+          origin: outOrig,
+          destination: outDest,
+          date: outbound.date,
+          time: outbound.time ? `${outbound.timeType} ${outbound.time}` : undefined,
+          timeAirport: outOrig, // ETD outbound time is in departure station local time
+          extractedYear: lastLeg.f.extractedYear,
+          bookingClass: outbound.bookingClass,
+          sectorBadges: getSectorUgDgBadges(passenger, outOrig, outDest),
+          sourcePax: passenger,
+        });
+      }
+    }
+
+    const chained = normalizeChainedJourneySegments(rawItems);
+    return chained.map(({ sourcePax, ...seg }) => ({
+      ...seg,
+      sectorBadges: getSectorUgDgBadges(sourcePax, seg.origin, seg.destination),
+    }));
+  })();
+
+  const journeyStationsChain = buildCleanStationChain(
+    completeJourney.map((s) => ({
+      origin: s.origin,
+      destination: s.destination,
+      flightLabel: s.flightLabel,
+      date: s.date,
+      time: s.time,
+      timeAirport: s.timeAirport,
+      extractedYear: s.extractedYear,
+      isTransit: s.isTransit,
+    }))
+  );
+
+  // allLegAncillaries already computed & deduplicated above
+
+  // Collect exact EMD route + coupon pairs (e.g. "ABJLFW C01", "LFWNDJ C02")
+  const getCompleteEmdRouteInfo = (emdNum: string, detail?: EmdDocumentDetail) => {
+    const cleanEmd = normalizeEmdNumber(emdNum);
+    const routeCouponPairs = getEmdRouteCouponPairs(detail, allLegAncillaries, cleanEmd);
+    const formattedRoutePairs = routeCouponPairs.map((p) => p.label).join(" · ");
+
+    const rawRoutes = routeCouponPairs
+      .map((p) => p.route)
+      .filter((r) => /^[A-Z]{6}$/.test(r));
+    const fallbackRoute = `${flight.origin}${passenger.destination}`.toUpperCase();
+    const routeSegments = (
+      rawRoutes.length > 0
+        ? rawRoutes
+        : /^[A-Z]{6}$/.test(fallbackRoute)
+        ? [fallbackRoute]
+        : []
+    ).map((r) => ({ origin: r.slice(0, 3), destination: r.slice(3, 6) }));
+    const stations = buildCleanStationChain(routeSegments);
+
+    return {
+      stations,
+      formattedChain: stations.join(" → "),
+      routeCouponPairs,
+      formattedRoutePairs,
+    };
+  };
 
   const actualBags = Math.max(
     passenger.bags.length,
@@ -134,15 +461,37 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
     passenger.bagsTotalDeclaredLine?.count || 0
   );
 
+  const currentSectorBadges = getSectorUgDgBadges(
+    passenger,
+    flight.origin,
+    passenger.destination
+  );
+
   return (
     <div className="fixed inset-0 z-50 bg-[#321B0A]/50 dark:bg-black/70 backdrop-blur-xs flex justify-end">
       <div className="bg-white dark:bg-[#1F1209] w-full max-w-xl h-full border-l border-[#E6D7C3] dark:border-[#4C2812] shadow-2xl flex flex-col overflow-hidden">
         {/* Top Drawer Header */}
         <div className="px-6 py-4 border-b border-[#E6D7C3] dark:border-[#4C2812] bg-[#FAF7F2] dark:bg-[#28170C] flex items-center justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs font-mono text-[#6E472B] dark:text-[#DECAB1]">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center flex-wrap gap-2 text-xs font-mono text-[#6E472B] dark:text-[#DECAB1]">
               <span className="font-bold text-[#4C2812] dark:text-[#F7BA42]">
                 {flight.airline} {flight.flightNumber} · {flight.origin} → {passenger.destination}
+                {currentSectorBadges.length > 0 && (
+                  <span className="ml-1.5 inline-flex items-center gap-1">
+                    {currentSectorBadges.map((b) => (
+                      <span
+                        key={b}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                          b === "UG"
+                            ? "bg-emerald-600 text-white"
+                            : "bg-rose-600 text-white"
+                        }`}
+                      >
+                        {b}
+                      </span>
+                    ))}
+                  </span>
+                )}
               </span>
               <span>·</span>
               <span>
@@ -150,17 +499,29 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
                 {passenger.isTransitMarker ? " (Transit #)" : ""}
               </span>
             </div>
-            <h3 className="text-lg font-bold text-[#321B0A] dark:text-[#FAF7F2] truncate mt-0.5 flex items-center gap-2">
-              {hasInfant && (
-                <BabyBottleIcon
-                  className="w-5 h-5"
-                  title={pick("Passager accompagné d'un bébé (INF)", "Passenger traveling with an infant (INF)")}
-                />
+
+            <div className="flex flex-wrap items-baseline justify-between gap-3 mt-1">
+              <h3 className="text-lg font-bold text-[#321B0A] dark:text-[#FAF7F2] truncate flex items-center gap-2 min-w-0">
+                {hasInfant && (
+                  <BabyBottleIcon
+                    className="w-5 h-5"
+                    title={pick("Passager accompagné d'un bébé (INF)", "Passenger traveling with an infant (INF)")}
+                  />
+                )}
+                <span className="truncate">
+                  {passenger.lastName} {passenger.firstName}
+                </span>
+              </h3>
+
+              {resolvedPnr && (
+                <span
+                  className="font-mono text-2xl sm:text-3xl font-black tracking-[0.18em] text-[#4C2812] dark:text-[#F7BA42] select-all shrink-0 leading-none"
+                  title={resolvedPnr}
+                >
+                  {resolvedPnr}
+                </span>
               )}
-              <span className="truncate">
-                {passenger.lastName} {passenger.firstName}
-              </span>
-            </h3>
+            </div>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -195,14 +556,87 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6 text-xs">
+          {/* Upgrade (UP) EMD Compliance Alert */}
+          {upgradeEval.upgradeCompliance === "NON_CONFORME" && (
+            <div className="p-3.5 rounded-xl border-2 border-rose-400 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/50 text-rose-950 dark:text-rose-100 flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-bold text-xs uppercase tracking-wide">
+                  {pick(
+                    "Non-compliance : Upgrade (UP) sans EMD émis",
+                    "Non-compliance: Upgrade (UP) without issued EMD"
+                  )}
+                </div>
+                <div className="text-[11px] text-rose-800 dark:text-rose-200">
+                  {upgradeEval.upgradeNonComplianceReason ||
+                    pick(
+                      "Le passager présente un surclassement (UP / UG) sans EMD justificatif émis pour l'upgrade.",
+                      "Passenger has an upgrade (UP / UG) with no supporting EMD issued for the upgrade."
+                    )}
+                </div>
+              </div>
+            </div>
+          )}
+          {upgradeEval.upgradeCompliance === "COUVERT_EMD" && (
+            <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700/70 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-950 dark:text-indigo-100 flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-bold text-xs">
+                  {pick(
+                    "Upgrade (UP) conforme — Couvert par EMD",
+                    "Upgrade (UP) compliant — Covered by EMD"
+                  )}
+                </div>
+                <div className="font-mono text-[11px] text-indigo-800 dark:text-indigo-200">
+                  EMD : {upgradeEval.upgradeEmdNumbers.join(", ")}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Identity & Cabin Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] rounded-xl p-3.5 font-mono tabular-nums">
             <div>
               <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
                 {pick("Cabine / Résa", "Cabin / Class")}
               </div>
-              <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2] mt-0.5">
-                {passenger.cabinClass === "C" ? "Business (C)" : pick("Éco (Y)", "Eco (Y)")} · {passenger.bookingClass}
+              <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2] mt-0.5 flex flex-wrap items-center gap-1.5">
+                <span>
+                  {passenger.cabinClass === "C" ? "Business (C)" : pick("Éco (Y)", "Eco (Y)")} · {passenger.bookingClass}
+                </span>
+                {resolvedClassDiff === "UP" && (
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold text-[10px]"
+                    title={pick(
+                      `Upgrade : Résa ${passenger.bookingClass} (Business) / Billet ${passenger.ticket?.bookingClass} (Éco)`,
+                      `Upgrade: Res ${passenger.bookingClass} (Business) / Ticket ${passenger.ticket?.bookingClass} (Eco)`
+                    )}
+                  >
+                    UP
+                  </span>
+                )}
+                {resolvedClassDiff === "DG" && (
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-bold text-[10px]"
+                    title={pick(
+                      `Downgrade : Résa ${passenger.bookingClass} (Éco) / Billet ${passenger.ticket?.bookingClass} (Business)`,
+                      `Downgrade: Res ${passenger.bookingClass} (Eco) / Ticket ${passenger.ticket?.bookingClass} (Business)`
+                    )}
+                  >
+                    DG
+                  </span>
+                )}
+                {resolvedClassDiff === "ETO" && (
+                  <span
+                    className="px-1.5 py-0.5 rounded bg-amber-500 text-[#1F1209] font-bold text-[10px]"
+                    title={pick(
+                      `ETO : Résa ${passenger.bookingClass} ≠ Billet ${passenger.ticket?.bookingClass} (même cabine)`,
+                      `ETO: Res ${passenger.bookingClass} ≠ Ticket ${passenger.ticket?.bookingClass} (same cabin)`
+                    )}
+                  >
+                    ETO
+                  </span>
+                )}
               </div>
             </div>
             <div>
@@ -242,6 +676,133 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Parcours Complet du Passager */}
+          {completeJourney.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-bold text-[#321B0A] dark:text-[#FAF7F2] uppercase tracking-wider text-[11px]">
+                  <Plane className="w-3.5 h-3.5 text-[#4C2812] dark:text-[#F7BA42]" />
+                  {pick("Parcours Complet du Passager", "Complete Passenger Journey")}
+                </div>
+                {journeyStationsChain.length >= 2 && (
+                  <span className="px-2 py-0.5 rounded bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] font-mono font-bold text-[11px]">
+                    {journeyStationsChain.join(" → ")}
+                  </span>
+                )}
+              </div>
+              <div className="border border-[#E6D7C3] dark:border-[#4C2812] bg-white dark:bg-[#28170C] rounded-xl divide-y divide-[#E6D7C3]/60 dark:divide-[#4C2812]/70">
+                {completeJourney.map((seg) => (
+                  <div
+                    key={seg.key}
+                    className={`px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] ${
+                      seg.isCurrent ? "bg-[#FDF4E3]/70 dark:bg-[#351F11]" : ""
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-sans font-bold uppercase ${
+                          seg.kind === "INBOUND"
+                            ? "bg-sky-100 dark:bg-sky-950/70 text-sky-800 dark:text-sky-300"
+                            : seg.kind === "OUTBOUND"
+                            ? "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300"
+                            : "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209]"
+                        }`}
+                      >
+                        {seg.kind === "INBOUND"
+                          ? pick("Entrant", "Inbound")
+                          : seg.kind === "OUTBOUND"
+                          ? pick("Suite", "Onward")
+                          : pick("Vol", "Flight")}
+                      </span>
+                      <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                        {seg.flightLabel}
+                      </span>
+                      <span className="font-bold text-[#8C5214] dark:text-[#F7BA42]">
+                        {seg.origin} → {seg.destination}
+                      </span>
+                      {seg.sectorBadges.map((b) => (
+                        <span
+                          key={b}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            b === "UG"
+                              ? "bg-emerald-600 text-white"
+                              : "bg-rose-600 text-white"
+                          }`}
+                        >
+                          {b}
+                        </span>
+                      ))}
+                      {seg.classDiff && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            seg.classDiff === "UP"
+                              ? "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-400"
+                              : seg.classDiff === "DG"
+                              ? "bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 border border-rose-400"
+                              : "bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-400"
+                          }`}
+                        >
+                          {seg.classDiff}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[#6E472B] dark:text-[#DECAB1] tabular-nums">
+                      {[
+                        seg.date,
+                        seg.time,
+                        seg.bookingClass ? `${pick("Cls", "Cls")} ${seg.bookingClass}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Commentaires CM & Remarques (affichés directement dans le dossier) */}
+          {(resolvedCmRemarks.length > 0 || passenger.othsRemarks.length > 0 || isPassengerUpgrade(passenger) || isPassengerDowngrade(passenger)) && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-bold text-[#321B0A] dark:text-[#FAF7F2] uppercase tracking-wider text-[11px]">
+                  <MessageSquareText className="w-3.5 h-3.5 text-[#E89C1D]" />
+                  {pick("Commentaires Agent (CM) & Remarques", "Agent Comments (CM) & Remarks")}
+                  {resolvedCmRemarks.length > 0 && (
+                    <span className="font-mono text-[#8C5214] dark:text-[#F7BA42]">
+                      ({resolvedCmRemarks.length})
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="border border-[#E89C1D]/50 dark:border-[#5C351B] bg-[#FDF4E3]/60 dark:bg-[#28170C] rounded-xl p-3 font-mono text-[#321B0A] dark:text-[#FAF7F2] space-y-1.5">
+                {resolvedCmRemarks.map((r, i) => {
+                  const hasUg = /\b(?:UG|UPG|UPGRADE)\b/i.test(r);
+                  const hasDg = /\b(?:DG|DOWNGRADE)\b/i.test(r);
+                  return (
+                    <div key={`c-${i}`} className="flex items-start justify-between gap-2">
+                      <div className="break-words">{r}</div>
+                      {(hasUg || hasDg) && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                            hasUg ? "bg-emerald-600 text-white" : "bg-rose-600 text-white"
+                          }`}
+                        >
+                          {hasUg ? "UG" : "DG"}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+                {passenger.othsRemarks.map((r, i) => (
+                  <div key={`o-${i}`} className="text-[#6E472B] dark:text-[#DECAB1]">
+                    {r}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Section Bébé Accompagné (INF / IFET) */}
           {hasInfant && (
@@ -343,7 +904,7 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
               </div>
               <span className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1]">
                 {pick("Franchise", "Allowance")} : {passenger.allowedBagsCount} pcs max · {passenger.allowedTotalWeight} kg {pick("cumulés", "total")}
-                {isPassengerWebCheckin(passenger) ? " (+5 kg WB)" : ""}
+                {isPassengerWebCheckin(passenger) ? pick(" (+1 sac / +5 kg WB)", " (+1 bag / +5 kg WB)") : ""}
               </span>
             </div>
 
@@ -495,33 +1056,227 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
               )}
             </div>
 
-            {passenger.ancillaries.length > 0 || uniqueEmdNumbers.length > 0 ? (
+            {allLegAncillaries.length > 0 || uniqueEmdNumbers.length > 0 ? (
               <div className="space-y-2.5">
-                {(unauditedAncillaries.length > 0 || unauditedEmdNumbers.length > 0) && (
-                  <div className="border border-[#E6D7C3] dark:border-[#4C2812] rounded-xl divide-y divide-[#E6D7C3]/60 dark:divide-[#4C2812]/70 bg-white dark:bg-[#28170C]">
-                    {unauditedAncillaries.map((anc, idx) => (
-                      <div key={idx} className="px-3.5 py-2.5 space-y-0.5">
-                        <div className="font-mono font-semibold text-[#321B0A] dark:text-[#FAF7F2]">
-                          {anc.rawHeader}
-                          {anc.emdNumber ? (
-                            <span className="ml-2 font-bold text-[#8C5214] dark:text-[#F7BA42]">
-                              · EMD {anc.emdNumber}
-                              {anc.emdCoupon ? ` (${anc.emdCoupon})` : ""}
+                {/* Structured Manifest EMD Cards (shown when WEMD* details are not imported) */}
+                {manifestOnlyEmdNumbers.map((emdNum) => {
+                  const emdRouteInfo = getCompleteEmdRouteInfo(emdNum);
+                  const matchingAncs = allLegAncillaries.filter(
+                    (a) => a.emdNumber && normalizeEmdNumber(a.emdNumber) === emdNum
+                  );
+                  const totalQty = matchingAncs.reduce(
+                    (sum, a) => sum + (a.quantity && a.quantity > 0 ? a.quantity : 1),
+                    0
+                  );
+                  const serviceCodes = Array.from(
+                    new Set(
+                      matchingAncs
+                        .map((a) => (a.serviceType || "").trim().toUpperCase())
+                        .filter(Boolean)
+                    )
+                  );
+                  const hasUpgradeService = matchingAncs.some((a) =>
+                    isUpgradeAncillary(a)
+                  );
+                  const weightHint = matchingAncs
+                    .map((a) => a.description || "")
+                    .join(" ");
+                  const weightBadge = /32\s*KG|70\s*LB/i.test(weightHint)
+                    ? "32kg"
+                    : /23\s*KG|50\s*LB/i.test(weightHint)
+                    ? "23kg"
+                    : "";
+                  const manifestDates = Array.from(
+                    new Set(
+                      matchingAncs
+                        .map((a) => a.legDate)
+                        .filter((v): v is string => Boolean(v))
+                    )
+                  );
+                  const linkedTicket =
+                    passenger.ticket?.paperTicketNumber ||
+                    passenger.ticket?.ticketNumber;
+
+                  return (
+                    <div
+                      key={`manifest-emd-${emdNum}`}
+                      className="border border-[#E6D7C3] dark:border-[#5C351B] rounded-xl bg-white dark:bg-[#28170C] divide-y divide-[#E6D7C3]/70 dark:divide-[#4C2812]"
+                    >
+                      {/* Manifest EMD Header */}
+                      <div className="px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2 bg-[#FDF4E3]/70 dark:bg-[#2E1A0D]">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="font-mono font-bold text-[#4C2812] dark:text-[#F7BA42] flex flex-wrap items-center gap-1.5">
+                            <span>EMD {emdNum}</span>
+                            {emdRouteInfo.routeCouponPairs.length > 0 ? (
+                              <span className="px-2 py-0.5 rounded bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] text-[10px] font-bold">
+                                {pick("Parcours", "Routes")} :{" "}
+                                {emdRouteInfo.formattedRoutePairs}
+                              </span>
+                            ) : emdRouteInfo.formattedChain ? (
+                              <span className="px-2 py-0.5 rounded bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] text-[10px] font-bold">
+                                {pick("Parcours", "Routes")} :{" "}
+                                {emdRouteInfo.formattedChain}
+                              </span>
+                            ) : null}
+                            {resolvedPnr && (
+                              <span className="text-[11px] font-semibold text-[#6E472B] dark:text-[#DECAB1]">
+                                · {resolvedPnr}
+                              </span>
+                            )}
+                            <span className="text-[11px] font-normal text-[#6E472B] dark:text-[#DECAB1]">
+                              · {manifestDates.join(", ") || flight.date}
                             </span>
-                          ) : null}
-                        </div>
-                        {anc.description && (
-                          <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                            {anc.description}
                           </div>
-                        )}
+
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 font-semibold">
+                              {pick(
+                                "Détails du manifeste (WEMD* non importé)",
+                                "Manifest details (WEMD* not imported)"
+                              )}
+                            </span>
+                            {linkedTicket && (
+                              <span className="font-mono text-[#6E472B] dark:text-[#DECAB1]">
+                                · {pick("Billet", "Ticket")} {linkedTicket}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div className="font-mono font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                            {serviceCodes.length > 0
+                              ? serviceCodes.join(" / ")
+                              : "EMD"}
+                          </div>
+                          {matchingAncs.length > 0 && (
+                            <div className="font-mono text-[10px] font-semibold text-[#8C5214] dark:text-[#F7BA42]">
+                              {totalQty}×
+                              {weightBadge
+                                ? weightBadge
+                                : hasUpgradeService
+                                ? "Upgrade"
+                                : pick("Service AE", "AE Service")}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    ))}
-                    {unauditedEmdNumbers.length > 0 && (
-                      <div className="px-3.5 py-2.5 font-mono font-bold text-[#8C5214] dark:text-[#F7BA42]">
-                        EMD : {unauditedEmdNumbers.join(" · ")}
-                      </div>
-                    )}
+
+                      {/* Coupon / Segment details derived from manifest AE lines */}
+                      {matchingAncs.length > 0 ? (
+                        <div className="divide-y divide-[#F0E6D6] dark:divide-[#3A2212]">
+                          {matchingAncs.map((anc, ancIdx) => {
+                            const isUpAnc = isUpgradeAncillary(anc);
+                            const routeLabel =
+                              formatEmdRouteCouponLabel(
+                                anc.route,
+                                anc.emdCoupon
+                              ) ||
+                              anc.route ||
+                              `${flight.origin}${passenger.destination}`;
+                            const aeStatus =
+                              anc.rawHeader.match(/\/([A-Z]{2})\/\d+/)?.[1] ||
+                              "HI";
+                            return (
+                              <div
+                                key={`${emdNum}-${ancIdx}`}
+                                className="px-3.5 py-2 space-y-1 font-mono text-[11px]"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {isUpAnc && (
+                                      <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white font-sans text-[10px] font-bold uppercase">
+                                        UPGRADE
+                                      </span>
+                                    )}
+                                    <span className="font-bold text-[#8C5214] dark:text-[#F7BA42]">
+                                      {routeLabel}
+                                    </span>
+                                    <span className="text-[#6E472B] dark:text-[#DECAB1]">
+                                      · {anc.flightCode || `${flight.airline} ${flight.flightNumber}`} ·{" "}
+                                      {anc.serviceType}
+                                      {` · Qté ${anc.quantity && anc.quantity > 0 ? anc.quantity : 1}`}
+                                    </span>
+                                  </div>
+                                  <span className="px-1.5 py-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] font-bold text-[10px]">
+                                    {aeStatus}
+                                  </span>
+                                </div>
+                                {anc.description && (
+                                  <div className="text-[#321B0A] dark:text-[#FAF7F2]">
+                                    {anc.description}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
+                          <span>
+                            {flight.airline} {flight.flightNumber} ·{" "}
+                            {emdRouteInfo.formattedChain ||
+                              `${flight.origin} → ${passenger.destination}`}
+                          </span>
+                          <span className="font-sans text-[10px] italic">
+                            {pick(
+                              "Importez WEMD* pour le détail complet des coupons et montants",
+                              "Import WEMD* for full coupon & amount details"
+                            )}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Standalone AE lines with NO EMD number (e.g. UPGRADE without EMD) */}
+                {standaloneAeWithoutEmd.length > 0 && (
+                  <div className="border border-[#E6D7C3] dark:border-[#4C2812] rounded-xl divide-y divide-[#E6D7C3]/60 dark:divide-[#4C2812]/70 bg-white dark:bg-[#28170C]">
+                    {standaloneAeWithoutEmd.map((anc, idx) => {
+                      const isUpAnc = isUpgradeAncillary(anc);
+                      const formattedAncRoute = formatEmdRouteCouponLabel(
+                        anc.route,
+                        anc.emdCoupon
+                      );
+                      return (
+                        <div
+                          key={`no-emd-${idx}`}
+                          className={`px-3.5 py-2.5 space-y-1 ${
+                            isUpAnc ? "bg-rose-50/70 dark:bg-rose-950/30" : ""
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-mono font-semibold text-[#321B0A] dark:text-[#FAF7F2]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {isUpAnc && (
+                                <span className="px-1.5 py-0.5 rounded font-sans text-[10px] font-bold uppercase bg-rose-600 text-white">
+                                  UPGRADE ({anc.serviceType})
+                                </span>
+                              )}
+                              <span>
+                                {anc.flightCode} · {anc.serviceType}
+                                {anc.quantity ? ` · Qté ${anc.quantity}` : ""}
+                              </span>
+                              {isUpAnc && (
+                                <span className="ml-1 px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-700 font-sans text-[10px] font-bold">
+                                  {pick("Non-compliance : Aucun EMD émis", "Non-compliant: No EMD issued")}
+                                </span>
+                              )}
+                            </div>
+                            {formattedAncRoute && (
+                              <span className="px-2 py-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[11px] font-bold">
+                                {formattedAncRoute}
+                              </span>
+                            )}
+                          </div>
+                          {anc.description && (
+                            <div className="text-[#6E472B] dark:text-[#DECAB1]">
+                              {anc.description}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -530,6 +1285,7 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
                   const iss = getEmdIssuanceInfo(detail);
                   const ptLabel = formatIssuingPointLabel(iss.issuingPointCode, language);
                   const cls = classifyEmdBaggagePieces(detail);
+                  const emdRouteInfo = getCompleteEmdRouteInfo(detail.emdNumber, detail);
                   const pieceParts = [
                     cls.pieces32kg > 0 ? `${cls.pieces32kg}×32kg` : "",
                     cls.pieces23kg > 0 ? `${cls.pieces23kg}×23kg` : "",
@@ -558,9 +1314,14 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
                         <div className="space-y-0.5 min-w-0">
                           <div className="font-mono font-bold text-[#4C2812] dark:text-[#F7BA42] flex flex-wrap items-center gap-1.5">
                             <span>EMD {detail.emdNumber}</span>
+                            {(emdRouteInfo.formattedRoutePairs || emdRouteInfo.formattedChain) && (
+                              <span className="px-2 py-0.5 rounded bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] text-[10px] font-bold">
+                                {pick("Parcours", "Routes")} : {emdRouteInfo.formattedRoutePairs || emdRouteInfo.formattedChain}
+                              </span>
+                            )}
                             {detail.pnr && (
                               <span className="text-[11px] font-semibold text-[#6E472B] dark:text-[#DECAB1]">
-                                · PNR {detail.pnr}
+                                · {detail.pnr}
                               </span>
                             )}
                             {detail.dateOfIssue && (
@@ -580,7 +1341,16 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
                                 </span>
                               ) : null}
                               {iss.issuingAgent ? (
-                                <span> · Agent <strong>{iss.issuingAgent}</strong></span>
+                                <span title={iss.issuingAgent}>
+                                  {" "}· Agent{" "}
+                                  <strong>
+                                    {resolveAgentName({
+                                      compositeCode: iss.issuingAgent,
+                                      station: iss.issuingStation,
+                                      signIn: iss.issuingAgentSignIn,
+                                    })}
+                                  </strong>
+                                </span>
                               ) : null}
                               {iss.issuingStationNumber ? (
                                 <span> · STA-<strong>{iss.issuingStationNumber}</strong></span>
@@ -634,10 +1404,7 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
                             >
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-bold text-[#8C5214] dark:text-[#F7BA42]">
-                                  CPN {cpn.couponNumber}
-                                </span>
-                                <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                                  {formatEmdRoute(cpn.route)}
+                                  {formatEmdRouteCouponLabel(cpn.route, cpn.couponNumber)}
                                 </span>
                                 <span className="text-[#6E472B] dark:text-[#DECAB1]">
                                   · {cpn.airline} · {cpn.rfisc}
@@ -773,20 +1540,43 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
               <div className="border border-[#E6D7C3] dark:border-[#4C2812] bg-white dark:bg-[#28170C] rounded-xl p-3 font-mono space-y-1">
                 {passenger.ticket ? (
                   <>
-                    <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                      {passenger.ticket.isPaperTicket
-                        ? `${pick("Billet Papier", "Paper Ticket")} : ${passenger.ticket.ticketNumber}`
+                    <div
+                      className={`font-bold ${
+                        isPassengerPaperTicket(passenger)
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-[#321B0A] dark:text-[#FAF7F2]"
+                      }`}
+                    >
+                      {isPassengerPaperTicket(passenger)
+                        ? `${pick("Billet Papier", "Paper Ticket")} : ${passenger.ticket.paperTicketNumber || passenger.ticket.ticketNumber}`
                         : passenger.ticket.ticketNumber}
                     </div>
-                    <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                      Coupon {passenger.ticket.couponNumber} · {passenger.ticket.date} · {pick("Classe", "Class")}{" "}
-                      {passenger.ticket.bookingClass}
+                    <div className="text-[#6E472B] dark:text-[#DECAB1] flex flex-wrap items-center gap-1.5">
+                      <span>
+                        Coupon {passenger.ticket.couponNumber} · {passenger.ticket.date} · {pick("Classe", "Class")}{" "}
+                        {passenger.ticket.bookingClass}
+                      </span>
+                      {resolvedClassDiff === "UP" && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold text-[10px]">
+                          UP ({passenger.bookingClass}/{passenger.ticket.bookingClass})
+                        </span>
+                      )}
+                      {resolvedClassDiff === "DG" && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-bold text-[10px]">
+                          DG ({passenger.bookingClass}/{passenger.ticket.bookingClass})
+                        </span>
+                      )}
+                      {resolvedClassDiff === "ETO" && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500 text-[#1F1209] font-bold text-[10px]">
+                          ETO ({passenger.bookingClass}/{passenger.ticket.bookingClass})
+                        </span>
+                      )}
                     </div>
                     <div className="text-[#6E472B] dark:text-[#DECAB1]">
                       {pick("Parcours", "Route")} {passenger.ticket.route} ·{" "}
                       <span
                         className={`font-bold ${
-                          passenger.editCodes.includes("ETO")
+                          passenger.editCodes.includes("ETO") || isPassengerPaperTicket(passenger)
                             ? "text-rose-700 dark:text-rose-400"
                             : "text-emerald-700 dark:text-emerald-400"
                         }`}
@@ -856,39 +1646,12 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
             </div>
           )}
 
-          {/* Remarques OTHS / CM */}
-          {(passenger.othsRemarks.length > 0 || passenger.cmRemarks.length > 0) && (
-            <div className="space-y-2">
-              <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2] uppercase tracking-wider text-[11px]">
-                {pick("Remarques Comptoir & SSR", "Counter Remarks & SSR")}
-              </div>
-              <div className="border border-[#E6D7C3] dark:border-[#4C2812] bg-white dark:bg-[#28170C] rounded-xl p-3 font-mono text-[#6E472B] dark:text-[#DECAB1] space-y-1">
-                {passenger.othsRemarks.map((r, i) => (
-                  <div key={`o-${i}`}>{r}</div>
-                ))}
-                {passenger.cmRemarks.map((r, i) => (
-                  <div key={`c-${i}`}>CM · {r}</div>
-                ))}
-              </div>
-            </div>
-          )}
-
           {/* Edit Codes décodés */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2] uppercase tracking-wider text-[11px]">
                 {pick("Edit Codes Décodés", "Decoded Edit Codes")} ({passenger.editCodes.length})
               </span>
-              <button
-                type="button"
-                onClick={() => setShowRaw((v) => !v)}
-                className="text-[11px] font-semibold text-[#4C2812] dark:text-[#F7BA42] hover:text-[#E89C1D] flex items-center gap-1 cursor-pointer transition-colors"
-              >
-                <Terminal className="w-3 h-3" />
-                {showRaw
-                  ? pick("Masquer source DCS", "Hide DCS raw block")
-                  : pick("Voir bloc brut DCS", "View DCS raw block")}
-              </button>
             </div>
 
             <div className="border border-[#E6D7C3] dark:border-[#4C2812] bg-white dark:bg-[#28170C] rounded-xl p-3 space-y-1.5">
@@ -903,12 +1666,6 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
                 </div>
               ))}
             </div>
-
-            {showRaw && (
-              <pre className="bg-[#231206] border border-transparent dark:border-[#4C2812] text-[#FAF7F2] font-mono text-[10px] p-3.5 rounded-xl overflow-x-auto leading-relaxed">
-                {passenger.rawLines.join("\n")}
-              </pre>
-            )}
           </div>
         </div>
       </div>
