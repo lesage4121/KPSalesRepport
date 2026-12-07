@@ -1,3 +1,8 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -101,7 +106,8 @@ type BagStatusFilter =
   | "PRIORITY"
   | "EXCESS_BAG"
   | "HAS_PNR_BT"
-  | "NO_PNR_BT";
+  | "NO_PNR_BT"
+  | "MISSING_WEIGHT";
 type BagPieDimension = "STATUS" | "COMPLIANCE";
 
 interface FlightEntryMeta {
@@ -559,6 +565,12 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         }
         if (bagStatusFilter === "HAS_PNR_BT" && !b.fromPnrBt) return false;
         if (bagStatusFilter === "NO_PNR_BT" && b.fromPnrBt) return false;
+        if (
+          bagStatusFilter === "MISSING_WEIGHT" &&
+          !(b.hasMissingWeight || b.weight <= 0)
+        ) {
+          return false;
+        }
 
         if (
           complianceFilter === "EXCESS_PAX" &&
@@ -1559,6 +1571,9 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
               <option value="HAS_PNR_BT">*PNR*BT</option>
               <option value="NO_PNR_BT">
                 {pick("Manifeste seul", "Manifest Only")}
+              </option>
+              <option value="MISSING_WEIGHT">
+                {pick("Poids non mentionné", "Missing Weight")}
               </option>
             </select>
 

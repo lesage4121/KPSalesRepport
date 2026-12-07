@@ -72,6 +72,13 @@ import {
   localMinutesToUtcDayMinutes,
   parseDcsTimeMinutes,
 } from "../../utils/airportTimezones";
+import {
+  AirlineConnectionDirectionFilter,
+  getFilteredConnectionAirlineOptions,
+  matchesAirlineConnectionFilter,
+  resolveCodeshareEquivalence,
+  summarizePassengerConnections,
+} from "../../utils/codeshareMapping";
 
 interface MultiFlightPassengersViewProps {
   parsedResult: ManifestParseResult;
@@ -539,6 +546,9 @@ export const MultiFlightPassengersView: React.FC<
   const [baggageFilter, setBaggageFilter] = useState<BaggageFilter>("ALL");
   const [destFilter, setDestFilter] = useState<string>("ALL");
   const [specialFilter, setSpecialFilter] = useState<SpecialFilter>("ALL");
+  const [connDirectionFilter, setConnDirectionFilter] =
+    useState<AirlineConnectionDirectionFilter>("ALL");
+  const [connAirlineFilter, setConnAirlineFilter] = useState<string>("ALL");
   const [searchTerm, setSearchTerm] = useState<string>("");
   const [sortMode, setSortMode] = useState<SortMode>("FLIGHT_ALPHA");
 
@@ -600,7 +610,15 @@ export const MultiFlightPassengersView: React.FC<
   const availableOrigins = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const f of flightsMatchingDate) {
-      if (f.origin) counts[f.origin] = (counts[f.origin] || 0) + 1;
+      const flightOrigins = new Set<string>();
+      if (f.origin) flightOrigins.add(f.origin.trim().toUpperCase());
+      for (const p of f.passengers) {
+        const ibOrig = (p.inboundFlight?.origin || "").trim().toUpperCase();
+        if (ibOrig) flightOrigins.add(ibOrig);
+      }
+      for (const origCode of flightOrigins) {
+        counts[origCode] = (counts[origCode] || 0) + 1;
+      }
     }
     return Object.entries(counts)
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -619,7 +637,16 @@ export const MultiFlightPassengersView: React.FC<
       }
     >();
     for (const f of flightsMatchingDate) {
-      if (originFilter !== "ALL" && f.origin !== originFilter) continue;
+      if (originFilter !== "ALL") {
+        const matchesOrigin =
+          f.origin === originFilter ||
+          f.passengers.some(
+            (p) =>
+              (p.inboundFlight?.origin || "").trim().toUpperCase() ===
+              originFilter
+          );
+        if (!matchesOrigin) continue;
+      }
       const num = f.flightNumber;
       const entry = map.get(num) || {
         flightNumber: num,
@@ -655,7 +682,16 @@ export const MultiFlightPassengersView: React.FC<
   // Scoped flights
   const scopedFlights = useMemo(() => {
     return flightsMatchingDate.filter((f) => {
-      if (originFilter !== "ALL" && f.origin !== originFilter) return false;
+      if (originFilter !== "ALL") {
+        const matchesOrigin =
+          f.origin === originFilter ||
+          f.passengers.some(
+            (p) =>
+              (p.inboundFlight?.origin || "").trim().toUpperCase() ===
+              originFilter
+          );
+        if (!matchesOrigin) return false;
+      }
       if (
         effectiveSelectedFlightNumbers.length > 0 &&
         !effectiveSelectedFlightNumbers.includes(f.flightNumber)
@@ -677,13 +713,20 @@ export const MultiFlightPassengersView: React.FC<
     const out: CrossFlightEntry[] = [];
 
     if (originFilter !== "ALL") {
-      // Station-specific view: keep only departures from the selected station without cross-station consolidation
+      // Origin-specific view: include all departures when f.origin === originFilter, plus IB passengers arriving from originFilter
       for (const f of scopedFlights) {
         const normDate = normalizeDcsFlightDate(f.date);
         const dateSortOrder = getDcsFlightDateSortOrder(normDate, f.extractedYear);
         const priorKeys = priorLegPaxKeysMap.get(f.id);
+        const isStationDep = f.origin === originFilter;
         const orderedPax = [...f.businessPassengers, ...f.economyPassengers];
         for (const p of orderedPax) {
+          if (
+            !isStationDep &&
+            (p.inboundFlight?.origin || "").trim().toUpperCase() !== originFilter
+          ) {
+            continue;
+          }
           const orig = (f.origin || "").trim().toUpperCase();
           const dest = (p.destination || "").trim().toUpperCase();
           const sectorStations =
@@ -896,8 +939,12 @@ export const MultiFlightPassengersView: React.FC<
       if (p.bookingClass) {
         classCounts[p.bookingClass] = (classCounts[p.bookingClass] || 0) + 1;
       }
-      if (p.destination) {
-        destCounts[p.destination] = (destCounts[p.destination] || 0) + 1;
+      const paxDestSet = new Set<string>();
+      if (p.destination) paxDestSet.add(p.destination.trim().toUpperCase());
+      const obDest = (p.outboundFlight?.destination || "").trim().toUpperCase();
+      if (obDest) paxDestSet.add(obDest);
+      for (const destCode of paxDestSet) {
+        destCounts[destCode] = (destCounts[destCode] || 0) + 1;
       }
       for (const ec of p.editCodes) {
         editCodeCounts[ec] = (editCodeCounts[ec] || 0) + 1;
@@ -915,8 +962,21 @@ export const MultiFlightPassengersView: React.FC<
       destinations: Object.entries(destCounts)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([code, count]) => ({ code, count })),
+      connections: summarizePassengerConnections(
+        scopedEntries.map((entry) => entry.passenger)
+      ),
     };
   }, [scopedEntries]);
+
+  const filteredConnAirlines = useMemo(
+    () =>
+      getFilteredConnectionAirlineOptions(
+        filterMeta.connections.airlines,
+        connDirectionFilter,
+        connAirlineFilter
+      ),
+    [filterMeta.connections.airlines, connDirectionFilter, connAirlineFilter]
+  );
 
   // Filtered + Sorted passenger list
   const filteredEntries = useMemo(() => {
@@ -994,8 +1054,23 @@ export const MultiFlightPassengersView: React.FC<
         }
       }
 
-      // 5. Destination
-      if (destFilter !== "ALL" && pax.destination !== destFilter) {
+      // 5. Destination (inclut destinations OB hors réseau KP)
+      if (destFilter !== "ALL") {
+        const segDest = (pax.destination || "").trim().toUpperCase();
+        const obDest = (pax.outboundFlight?.destination || "").trim().toUpperCase();
+        if (segDest !== destFilter && obDest !== destFilter) {
+          return false;
+        }
+      }
+
+      // 5b. Airline Connection direction & carrier filter (IB/OB OAL + ET, AW...)
+      if (
+        !matchesAirlineConnectionFilter(
+          pax,
+          connDirectionFilter,
+          connAirlineFilter
+        )
+      ) {
         return false;
       }
 
@@ -1097,12 +1172,31 @@ export const MultiFlightPassengersView: React.FC<
           route: `${flight.origin}${pax.destination}`,
         });
       const resolvedPnr = pax.pnr || extractPnrFromRawLines(pax.rawLines) || "";
+      const flightCodeshareTokens = resolveCodeshareEquivalence(
+        flight.airline,
+        flight.flightNumber
+      ).searchTokens;
+      const inboundCodeshareTokens = pax.inboundFlight
+        ? resolveCodeshareEquivalence(
+            pax.inboundFlight.carrier,
+            pax.inboundFlight.flightNumber
+          ).searchTokens
+        : [];
+      const outboundCodeshareTokens = pax.outboundFlight
+        ? resolveCodeshareEquivalence(
+            pax.outboundFlight.carrier,
+            pax.outboundFlight.flightNumber
+          ).searchTokens
+        : [];
       const haystack = [
         normDate,
         flight.airline,
         flight.flightNumber,
         `${flight.airline}${flight.flightNumber}`,
         `${flight.airline} ${flight.flightNumber}`,
+        ...flightCodeshareTokens,
+        ...inboundCodeshareTokens,
+        ...outboundCodeshareTokens,
         flight.origin,
         entry.sectorLabel,
         ...entry.sectorStations,
@@ -1111,6 +1205,10 @@ export const MultiFlightPassengersView: React.FC<
         pax.seat,
         pax.destination,
         pax.baggageDestination,
+        pax.inboundFlight?.origin || "",
+        pax.inboundFlight?.destination || "",
+        pax.outboundFlight?.origin || "",
+        pax.outboundFlight?.destination || "",
         pax.bookingClass,
         pax.ticket?.bookingClass || "",
         isPassengerUpgrade(pax) ? "up upgrade ug" : "",
@@ -1241,6 +1339,8 @@ export const MultiFlightPassengersView: React.FC<
     selectedEditCodes,
     editCodeMatchMode,
     destFilter,
+    connDirectionFilter,
+    connAirlineFilter,
     baggageFilter,
     specialFilter,
     searchTerm,
@@ -1339,6 +1439,8 @@ export const MultiFlightPassengersView: React.FC<
     baggageFilter,
     destFilter,
     specialFilter,
+    connDirectionFilter,
+    connAirlineFilter,
     searchTerm,
     sortMode,
     pageSize,
@@ -1374,6 +1476,8 @@ export const MultiFlightPassengersView: React.FC<
     baggageFilter !== "ALL" ||
     destFilter !== "ALL" ||
     specialFilter !== "ALL" ||
+    connDirectionFilter !== "ALL" ||
+    connAirlineFilter !== "ALL" ||
     searchTerm.trim() !== "";
 
   const toggleEditCodeFilter = (code: string) => {
@@ -1399,12 +1503,14 @@ export const MultiFlightPassengersView: React.FC<
     setBaggageFilter("ALL");
     setDestFilter("ALL");
     setSpecialFilter("ALL");
+    setConnDirectionFilter("ALL");
+    setConnAirlineFilter("ALL");
     setSearchTerm("");
   };
 
   const activeFilterSummary = useMemo(() => {
     const parts: string[] = [];
-    if (originFilter !== "ALL") parts.push(`${pick("Station", "Station")}: ${originFilter}`);
+    if (originFilter !== "ALL") parts.push(`${pick("Origine", "Origin")}: ${originFilter}`);
     if (cabinFilter !== "BOTH") parts.push(`${pick("Cabine", "Cabin")}: ${cabinFilter}`);
     if (seatStatusFilter !== "ALL") parts.push(seatStatusFilter);
     if (departureTypeFilter !== "ALL") parts.push(departureTypeFilter);
@@ -1414,6 +1520,17 @@ export const MultiFlightPassengersView: React.FC<
     if (baggageFilter !== "ALL") parts.push(baggageFilter);
     if (destFilter !== "ALL") parts.push(`Dest: ${destFilter}`);
     if (specialFilter !== "ALL") parts.push(specialFilter);
+    if (connDirectionFilter !== "ALL") {
+      const dirLabels: Record<Exclude<AirlineConnectionDirectionFilter, "ALL">, string> = {
+        FROM_OAL: pick("Vient autre cie (IB ≠ KP)", "From OAL (IB ≠ KP)"),
+        TO_OAL: pick("Part autre cie (OB ≠ KP)", "Onward OAL (OB ≠ KP)"),
+        ANY_OAL: pick("Corresp. autre cie", "OAL connection"),
+        ANY_IB: pick("Arrivée corresp. (IB)", "Inbound conn. (IB)"),
+        ANY_OB: pick("Continuation (OB)", "Outbound conn. (OB)"),
+      };
+      parts.push(dirLabels[connDirectionFilter]);
+    }
+    if (connAirlineFilter !== "ALL") parts.push(`${pick("Cie", "Airline")}: ${connAirlineFilter}`);
     if (searchTerm.trim()) parts.push(`"${searchTerm.trim()}"`);
     return parts.join(" · ");
   }, [
@@ -1427,6 +1544,8 @@ export const MultiFlightPassengersView: React.FC<
     baggageFilter,
     destFilter,
     specialFilter,
+    connDirectionFilter,
+    connAirlineFilter,
     searchTerm,
     pick,
   ]);
@@ -1441,6 +1560,8 @@ export const MultiFlightPassengersView: React.FC<
       "Departure_Type",
       "Transit_Stops",
       "Destination",
+      "Inbound_Routing",
+      "Outbound_Routing",
       "Cabin",
       "LastName",
       "FirstName",
@@ -1488,6 +1609,12 @@ export const MultiFlightPassengersView: React.FC<
         p.bagsDeclaredCount || 0,
         p.bagsTotalDeclaredLine?.count || 0
       );
+      const ibRoutingStr = p.inboundFlight
+        ? `${p.inboundFlight.carrier}${p.inboundFlight.flightNumber} ${p.inboundFlight.origin || "?"}->${p.inboundFlight.destination || flight.origin}`
+        : "";
+      const obRoutingStr = p.outboundFlight
+        ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber} ${p.outboundFlight.origin || p.destination}->${p.outboundFlight.destination || "?"}`
+        : "";
       lines.push(
         [
           normDate,
@@ -1497,6 +1624,8 @@ export const MultiFlightPassengersView: React.FC<
           depType,
           transitStops.join(";"),
           p.destination,
+          ibRoutingStr,
+          obRoutingStr,
           p.cabinClass,
           p.lastName,
           p.firstName,
@@ -1614,19 +1743,19 @@ export const MultiFlightPassengersView: React.FC<
             <FilterOptionField
               value={originFilter}
               onChange={setOriginFilter}
-              prefixLabel={pick("Station départ", "Dep. station")}
+              prefixLabel={pick("Origine", "Origin")}
               allLabel={pick(
                 `Toutes (${availableOrigins.length})`,
                 `All (${availableOrigins.length})`
               )}
-              placeholder={pick("Saisir ou choisir station...", "Type or select station...")}
+              placeholder={pick("Saisir ou choisir origine...", "Type or select origin...")}
               options={availableOrigins.map((o) => ({
                 value: o.code,
                 label: o.code,
                 count: `${o.count} ${pick("vol(s)", "fl.")}`,
                 keywords: o.code,
               }))}
-              title={pick("Filtrer par station de départ", "Filter by departure station")}
+              title={pick("Filtrer par origine (départ KP ou correspondance IB)", "Filter by origin (KP departure or IB connection)")}
             />
 
             <MultiFilterOptionField
@@ -2022,6 +2151,73 @@ export const MultiFlightPassengersView: React.FC<
                 },
               ]}
             />
+
+            <FilterOptionField
+              value={connDirectionFilter}
+              onChange={(v) =>
+                setConnDirectionFilter(v as AirlineConnectionDirectionFilter)
+              }
+              prefixLabel={pick("Corresp. Cie", "Airline Conn.")}
+              allLabel={pick("Toutes", "All")}
+              placeholder={pick("Sens correspondance...", "Connection direction...")}
+              title={pick(
+                "Filtrer les passagers en correspondance depuis ou vers une autre compagnie (hors KP) ou toute correspondance",
+                "Filter passengers connecting from or onward to another airline (OAL) or any connection"
+              )}
+              options={[
+                {
+                  value: "FROM_OAL",
+                  label: pick("Vient d'une autre cie (IB ≠ KP)", "From other airline (IB ≠ KP)"),
+                  count: filterMeta.connections.directionCounts.FROM_OAL,
+                  keywords: "vient arrivee autre compagnie oal ib inbound from",
+                },
+                {
+                  value: "TO_OAL",
+                  label: pick("Part sur une autre cie (OB ≠ KP)", "Onward on other airline (OB ≠ KP)"),
+                  count: filterMeta.connections.directionCounts.TO_OAL,
+                  keywords: "part continuation autre compagnie oal ob outbound onward",
+                },
+                {
+                  value: "ANY_OAL",
+                  label: pick("Toute corresp. autre cie", "Any OAL connection"),
+                  count: filterMeta.connections.directionCounts.ANY_OAL,
+                  keywords: "toute correspondance autre compagnie oal ib ob",
+                },
+                {
+                  value: "ANY_IB",
+                  label: pick("Toute arrivée corresp. (IB)", "Any inbound conn. (IB)"),
+                  count: filterMeta.connections.directionCounts.ANY_IB,
+                  keywords: "arrivee inbound ib correspondance kp",
+                },
+                {
+                  value: "ANY_OB",
+                  label: pick("Toute continuation (OB)", "Any outbound conn. (OB)"),
+                  count: filterMeta.connections.directionCounts.ANY_OB,
+                  keywords: "continuation outbound ob correspondance kp",
+                },
+              ]}
+            />
+
+            <FilterOptionField
+              value={connAirlineFilter}
+              onChange={setConnAirlineFilter}
+              prefixLabel={pick("Compagnie", "Airline")}
+              allLabel={pick(
+                `Toutes (${filteredConnAirlines.length})`,
+                `All (${filteredConnAirlines.length})`
+              )}
+              placeholder={pick("Cie (ET, AW, AF...)...", "Airline (ET, AW, AF...)...")}
+              title={pick(
+                "Choisir la compagnie de provenance ou de continuation (ex: ET, AW, AF...)",
+                "Select inbound or outbound connecting airline (e.g. ET, AW, AF...)"
+              )}
+              options={filteredConnAirlines.map((a) => ({
+                value: a.code,
+                label: a.label,
+                count: a.count,
+                keywords: `${a.code} ${a.label}`,
+              }))}
+            />
           </div>
 
           {/* Active Edit Codes chips bar */}
@@ -2407,7 +2603,25 @@ export const MultiFlightPassengersView: React.FC<
                           <span className="px-1.5 py-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[10px] font-bold">
                             {normDate}
                           </span>
-                          <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                          <span
+                            className="font-bold text-[#321B0A] dark:text-[#FAF7F2]"
+                            title={(() => {
+                              const eq = resolveCodeshareEquivalence(
+                                flight.airline,
+                                flight.flightNumber
+                              );
+                              if (eq.operatedEntry) {
+                                return pick(
+                                  `Opéré par ${eq.operatedEntry.operated}`,
+                                  `Operated by ${eq.operatedEntry.operated}`
+                                );
+                              }
+                              if (eq.marketedEntries.length > 0) {
+                                return `Codeshare : ${eq.marketedEntries.map((m) => m.marketed).join(" · ")}`;
+                              }
+                              return undefined;
+                            })()}
+                          >
                             {flight.airline} {flight.flightNumber}
                           </span>
                         </div>
@@ -2415,6 +2629,20 @@ export const MultiFlightPassengersView: React.FC<
                           <span className="font-semibold text-[#4C2812] dark:text-[#FAF7F2]">
                             {sectorLabel}
                           </span>
+                          {(pax.inboundFlight?.origin || pax.outboundFlight?.destination) && (
+                            <span className="text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                              (
+                              {[
+                                pax.inboundFlight?.origin,
+                                ...entry.sectorStations,
+                                pax.outboundFlight?.destination,
+                              ]
+                                .filter((st): st is string => Boolean(st))
+                                .filter((st, idx, arr) => idx === 0 || st !== arr[idx - 1])
+                                .join(" → ")}
+                              )
+                            </span>
+                          )}
                           {legUgDgBadges.map((flag) => (
                             <span
                               key={flag}
@@ -2782,22 +3010,85 @@ export const MultiFlightPassengersView: React.FC<
                               : ""}
                           </div>
                         )}
-                        {pax.outboundFlight && (
-                          <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                            {pick("Suite :", "Onward:")}{" "}
-                            {pax.outboundFlight.carrier}
-                            {pax.outboundFlight.flightNumber} →{" "}
-                            {pax.outboundFlight.destination}
-                          </div>
-                        )}
-                        {pax.inboundFlight && (
-                          <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                            {pick("Arrivée :", "Inbound:")}{" "}
-                            {pax.inboundFlight.carrier}
-                            {pax.inboundFlight.flightNumber} (
-                            {pax.inboundFlight.origin})
-                          </div>
-                        )}
+                        {pax.outboundFlight && (() => {
+                          const lastLegDest =
+                            (legEntries && legEntries.length > 0
+                              ? legEntries[legEntries.length - 1].passenger.destination
+                              : pax.destination) || "";
+                          const obOrig = (
+                            pax.outboundFlight.origin ||
+                            lastLegDest ||
+                            pax.destination ||
+                            ""
+                          )
+                            .trim()
+                            .toUpperCase();
+                          const obDest = (pax.outboundFlight.destination || "")
+                            .trim()
+                            .toUpperCase();
+                          const obEq = resolveCodeshareEquivalence(
+                            pax.outboundFlight.carrier,
+                            pax.outboundFlight.flightNumber
+                          );
+                          const obMeta = [
+                            pax.outboundFlight.bookingClass,
+                            pax.outboundFlight.date,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return (
+                            <div className="text-[#6E472B] dark:text-[#DECAB1]">
+                              {pick("Suite :", "Onward:")}{" "}
+                              {pax.outboundFlight.carrier}
+                              {pax.outboundFlight.flightNumber} · {obOrig || "?"} →{" "}
+                              {obDest || "?"}
+                              {obMeta ? ` · ${obMeta}` : ""}
+                              {obEq.operatedEntry && (
+                                <span className="text-sky-700 dark:text-sky-300 font-semibold">
+                                  {" "}
+                                  ({pick("op.", "op.")} {obEq.operatedEntry.operated})
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                        {pax.inboundFlight && (() => {
+                          const ibOrig = (pax.inboundFlight.origin || "")
+                            .trim()
+                            .toUpperCase();
+                          const ibDest = (
+                            pax.inboundFlight.destination ||
+                            flight.origin ||
+                            ""
+                          )
+                            .trim()
+                            .toUpperCase();
+                          const ibEq = resolveCodeshareEquivalence(
+                            pax.inboundFlight.carrier,
+                            pax.inboundFlight.flightNumber
+                          );
+                          const ibMeta = [
+                            pax.inboundFlight.bookingClass,
+                            pax.inboundFlight.date,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return (
+                            <div className="text-[#6E472B] dark:text-[#DECAB1]">
+                              {pick("Arrivée :", "Inbound:")}{" "}
+                              {pax.inboundFlight.carrier}
+                              {pax.inboundFlight.flightNumber} · {ibOrig || "?"} →{" "}
+                              {ibDest || "?"}
+                              {ibMeta ? ` · ${ibMeta}` : ""}
+                              {ibEq.operatedEntry && (
+                                <span className="text-sky-700 dark:text-sky-300 font-semibold">
+                                  {" "}
+                                  ({pick("op.", "op.")} {ibEq.operatedEntry.operated})
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
 
                       {/* Record Action */}

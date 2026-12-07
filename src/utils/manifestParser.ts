@@ -1630,14 +1630,284 @@ export function extractPaperTicketFromRawLines(
   return undefined;
 }
 
+export interface ConnectionLineContext {
+  editCodes?: string[];
+  flightOrigin?: string;
+  paxDestination?: string;
+  hasInboundAlready?: boolean;
+  hasOutboundAlready?: boolean;
+}
+
+const DCS_MONTH_PATTERN =
+  "(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)";
+
+export function parseConnectionFlightLine(
+  trimmed: string,
+  context?: ConnectionLineContext
+): ManifestConnectionFlight | null {
+  if (!trimmed) return null;
+  const upper = trimmed.trim().toUpperCase();
+  const normalizeTimeDigits = (raw?: string): string => {
+    if (!raw) return "";
+    return raw.replace(/:/g, "");
+  };
+
+  const resolveEditCodeDirection = (
+    rawTag?: string,
+    orig?: string,
+    dest?: string,
+    isTwoAirport = false
+  ): "INBOUND" | "OUTBOUND" => {
+    const flightOrig = (context?.flightOrigin || "").trim().toUpperCase();
+    const paxDest = (context?.paxDestination || "").trim().toUpperCase();
+    const codes = (context?.editCodes || []).map((c) => c.toUpperCase());
+    const hasOb = codes.includes("OB") || codes.includes("EOB");
+    const hasIb = codes.includes("IB") || codes.includes("EIB");
+
+    if (isTwoAirport) {
+      if (flightOrig && dest === flightOrig && orig !== paxDest) {
+        return "INBOUND";
+      }
+      if (paxDest && orig === paxDest && dest !== flightOrig) {
+        return "OUTBOUND";
+      }
+      if (hasIb && !hasOb) return "INBOUND";
+      if (hasOb && !hasIb) return "OUTBOUND";
+      if (rawTag === "ETA" || rawTag === "STA" || rawTag === "ATA") {
+        return !flightOrig || dest === flightOrig ? "INBOUND" : "OUTBOUND";
+      }
+      if (rawTag === "ETD" || rawTag === "STD" || rawTag === "ATD") {
+        return "OUTBOUND";
+      }
+      if (hasIb && hasOb) {
+        return !context?.hasInboundAlready ? "INBOUND" : "OUTBOUND";
+      }
+      if (context?.hasInboundAlready && !context?.hasOutboundAlready) {
+        return "OUTBOUND";
+      }
+      return "OUTBOUND";
+    }
+
+    if (hasOb && !hasIb) return "OUTBOUND";
+    if (hasIb && !hasOb) return "INBOUND";
+    if (rawTag === "ETA" || rawTag === "STA" || rawTag === "ATA") {
+      return "INBOUND";
+    }
+    if (rawTag === "ETD" || rawTag === "STD" || rawTag === "ATD") {
+      return "OUTBOUND";
+    }
+    if (context?.hasInboundAlready && !context?.hasOutboundAlready) {
+      return "OUTBOUND";
+    }
+    return "INBOUND";
+  };
+
+  // Format A: 2 airports (class optional before or after airports)
+  // e.g. "KP 34 H LFW BGF 11NOV ETD1320 1", "ET 920 ACC ADD H 04DEC26", "ET 948 H LFWADD 11NOV SKD1415", "AF 860 Y LFW/CDG 11NOV"
+  const twoAirportRegex = new RegExp(
+    `^((?=[A-Z0-9]*[A-Z])[A-Z0-9]{2})\\s*(\\d{1,4})[A-Z]?(?:\\s+|\\/)(?:([A-Z*-]{1,2})\\s+)?([A-Z]{3})(?:\\s+|[/\\-]|)([A-Z]{3})(?:[\\s/]+([A-Z*-]{1,2}))?[\\s/]+(\\d{1,2}${DCS_MONTH_PATTERN})(?:\\d{2,4})?(?:[\\s/]+(?:(ETD|STD|ATD|ETA|STA|ATA|SKD)\\s*(\\d{2}:?\\d{2})|(\\d{2}:?\\d{2})))?(?:[\\s/+*.-].*)?$`
+  );
+  const twoAirportMatch = upper.match(twoAirportRegex);
+  if (twoAirportMatch) {
+    const orig = twoAirportMatch[4];
+    const dest = twoAirportMatch[5];
+    const bookingClass = twoAirportMatch[3] || twoAirportMatch[6] || "";
+    const rawDate = twoAirportMatch[7];
+    const rawTag = twoAirportMatch[8];
+    const timeVal = normalizeTimeDigits(twoAirportMatch[9] || twoAirportMatch[10]);
+    const direction = resolveEditCodeDirection(rawTag, orig, dest, true);
+    const normDate = rawDate.length === 4 ? `0${rawDate}` : rawDate;
+
+    if (direction === "INBOUND") {
+      return {
+        direction: "INBOUND",
+        carrier: twoAirportMatch[1],
+        flightNumber: twoAirportMatch[2],
+        bookingClass,
+        origin: orig,
+        destination: dest,
+        date: normDate,
+        timeType: rawTag === "SKD" ? "SKD" : "ETA",
+        time: timeVal,
+        rawLine: trimmed,
+      };
+    }
+    return {
+      direction: "OUTBOUND",
+      carrier: twoAirportMatch[1],
+      flightNumber: twoAirportMatch[2],
+      bookingClass,
+      origin: orig,
+      destination: dest,
+      date: normDate,
+      timeType: rawTag === "SKD" ? "SKD" : "ETD",
+      time: timeVal,
+      rawLine: trimmed,
+    };
+  }
+
+  // Format B: 1 airport (class optional before or after airport)
+  // e.g. "ET 949 U ADD 10NOV SKD0100", "AF 860 Y CDG 11NOV SKD2245", "ET 920 ADD H 04DEC26"
+  const oneAirportRegex = new RegExp(
+    `^((?=[A-Z0-9]*[A-Z])[A-Z0-9]{2})\\s*(\\d{1,4})[A-Z]?(?:\\s+|\\/)(?:([A-Z*-]{1,2})\\s+)?([A-Z]{3})(?:[\\s/]+([A-Z*-]{1,2}))?[\\s/]+(\\d{1,2}${DCS_MONTH_PATTERN})(?:\\d{2,4})?(?:[\\s/]+(?:(ETA|STA|ATA|ETD|STD|ATD|SKD)\\s*(\\d{2}:?\\d{2})|(\\d{2}:?\\d{2})))?(?:[\\s/+*.-].*)?$`
+  );
+  const oneAirportMatch = upper.match(oneAirportRegex);
+  if (oneAirportMatch) {
+    const apt = oneAirportMatch[4];
+    const bookingClass = oneAirportMatch[3] || oneAirportMatch[5] || "";
+    const rawDate = oneAirportMatch[6];
+    const rawTag = oneAirportMatch[7];
+    const timeVal = normalizeTimeDigits(oneAirportMatch[8] || oneAirportMatch[9]);
+    const direction = resolveEditCodeDirection(rawTag, apt, apt, false);
+    const normDate = rawDate.length === 4 ? `0${rawDate}` : rawDate;
+
+    if (direction === "OUTBOUND") {
+      const outOrig = (
+        context?.paxDestination ||
+        context?.flightOrigin ||
+        ""
+      )
+        .trim()
+        .toUpperCase();
+      return {
+        direction: "OUTBOUND",
+        carrier: oneAirportMatch[1],
+        flightNumber: oneAirportMatch[2],
+        bookingClass,
+        origin: outOrig || undefined,
+        destination: apt,
+        date: normDate,
+        timeType: rawTag === "SKD" ? "SKD" : "ETD",
+        time: timeVal,
+        rawLine: trimmed,
+      };
+    }
+
+    const inDest = (context?.flightOrigin || "").trim().toUpperCase();
+    return {
+      direction: "INBOUND",
+      carrier: oneAirportMatch[1],
+      flightNumber: oneAirportMatch[2],
+      bookingClass,
+      origin: apt,
+      destination: inDest || undefined,
+      date: normDate,
+      timeType: rawTag === "SKD" ? "SKD" : "ETA",
+      time: timeVal,
+      rawLine: trimmed,
+    };
+  }
+
+  // Format C: Continuation lines omitting the date but carrying explicit ETD/ETA/SKD + time
+  const noDateTwoAptMatch = upper.match(
+    /^((?=[A-Z0-9]*[A-Z])[A-Z0-9]{2})\s*(\d{1,4})[A-Z]?(?:\s+|\/)(?:([A-Z*-]{1,2})\s+)?([A-Z]{3})(?:\s+|[/\-]|)([A-Z]{3})(?:[\s/]+([A-Z*-]{1,2}))?[\s/]+(ETD|STD|ATD|ETA|STA|ATA|SKD)\s*(\d{2}:?\d{2})(?:[\s/+*.-].*)?$/
+  );
+  if (noDateTwoAptMatch) {
+    const orig = noDateTwoAptMatch[4];
+    const dest = noDateTwoAptMatch[5];
+    const bookingClass = noDateTwoAptMatch[3] || noDateTwoAptMatch[6] || "";
+    const rawTag = noDateTwoAptMatch[7];
+    const timeVal = normalizeTimeDigits(noDateTwoAptMatch[8]);
+    const direction = resolveEditCodeDirection(rawTag, orig, dest, true);
+    return {
+      direction,
+      carrier: noDateTwoAptMatch[1],
+      flightNumber: noDateTwoAptMatch[2],
+      bookingClass,
+      origin: orig,
+      destination: dest,
+      date: "",
+      timeType: rawTag === "SKD" ? "SKD" : direction === "INBOUND" ? "ETA" : "ETD",
+      time: timeVal,
+      rawLine: trimmed,
+    };
+  }
+
+  const noDateOneAptMatch = upper.match(
+    /^((?=[A-Z0-9]*[A-Z])[A-Z0-9]{2})\s*(\d{1,4})[A-Z]?(?:\s+|\/)(?:([A-Z*-]{1,2})\s+)?([A-Z]{3})(?:[\s/]+([A-Z*-]{1,2}))?[\s/]+(ETA|STA|ATA|ETD|STD|ATD|SKD)\s*(\d{2}:?\d{2})(?:[\s/+*.-].*)?$/
+  );
+  if (noDateOneAptMatch) {
+    const apt = noDateOneAptMatch[4];
+    const bookingClass = noDateOneAptMatch[3] || noDateOneAptMatch[5] || "";
+    const rawTag = noDateOneAptMatch[6];
+    const timeVal = normalizeTimeDigits(noDateOneAptMatch[7]);
+    const direction = resolveEditCodeDirection(rawTag, apt, apt, false);
+    if (direction === "OUTBOUND") {
+      const outOrig = (
+        context?.paxDestination ||
+        context?.flightOrigin ||
+        ""
+      )
+        .trim()
+        .toUpperCase();
+      return {
+        direction: "OUTBOUND",
+        carrier: noDateOneAptMatch[1],
+        flightNumber: noDateOneAptMatch[2],
+        bookingClass,
+        origin: outOrig || undefined,
+        destination: apt,
+        date: "",
+        timeType: rawTag === "SKD" ? "SKD" : "ETD",
+        time: timeVal,
+        rawLine: trimmed,
+      };
+    }
+    const inDest = (context?.flightOrigin || "").trim().toUpperCase();
+    return {
+      direction: "INBOUND",
+      carrier: noDateOneAptMatch[1],
+      flightNumber: noDateOneAptMatch[2],
+      bookingClass,
+      origin: apt,
+      destination: inDest || undefined,
+      date: "",
+      timeType: rawTag === "SKD" ? "SKD" : "ETA",
+      time: timeVal,
+      rawLine: trimmed,
+    };
+  }
+
+  return null;
+}
+
+export function extractConnectionsFromRawLines(
+  rawLines?: string[],
+  context?: ConnectionLineContext
+): {
+  inboundFlight?: ManifestConnectionFlight;
+  outboundFlight?: ManifestConnectionFlight;
+} {
+  if (!Array.isArray(rawLines) || rawLines.length <= 1) return {};
+  let inboundFlight: ManifestConnectionFlight | undefined;
+  let outboundFlight: ManifestConnectionFlight | undefined;
+  for (let i = 1; i < rawLines.length; i++) {
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) continue;
+    const parsed = parseConnectionFlightLine(trimmed, {
+      ...context,
+      hasInboundAlready: Boolean(inboundFlight),
+      hasOutboundAlready: Boolean(outboundFlight),
+    });
+    if (!parsed) continue;
+    if (parsed.direction === "INBOUND" && !inboundFlight) {
+      inboundFlight = parsed;
+    } else if (parsed.direction === "OUTBOUND" && !outboundFlight) {
+      outboundFlight = parsed;
+    }
+  }
+  return { inboundFlight, outboundFlight };
+}
+
 function isValidCmRemarkText(trimmed: string): boolean {
   if (!/^[1-9]\d?\s+\S+/.test(trimmed)) return false;
   if (parsePaperTicketLine(trimmed)) return false;
   if (parseBaggageTotalLine(trimmed)) return false;
   if (parseBaggageTagLine(trimmed)) return false;
   if (parseIfetTicketLine(trimmed)) return false;
+  if (parseConnectionFlightLine(trimmed)) return false;
   if (/^\d{10,15}\s+C\d{1,2}\b/i.test(trimmed)) return false;
-  if (/^[A-Z0-9]{2}\s+\d+\s+[A-Z]\s+[A-Z]{3}\b/.test(trimmed)) return false;
+  if (/^[A-Z0-9]{2}\s*\d+\s+[A-Z]\s+[A-Z]{3}\b/.test(trimmed)) return false;
   if (/^(?:AE-|EMD-|OTHS|PAPER\s+TKT\s+NBR\s*:)/i.test(trimmed)) return false;
   return true;
 }
@@ -1891,6 +2161,17 @@ function finalizePassenger(
 
   if (!pax.pnr) {
     pax.pnr = extractPnrFromRawLines(pax.rawLines);
+  }
+
+  // Re-evaluate inbound/outbound continuation lines with the full passenger editCodes (including wrapped 5m codes)
+  const resolvedConns = extractConnectionsFromRawLines(pax.rawLines, {
+    editCodes: pax.editCodes,
+    flightOrigin,
+    paxDestination: pax.destination,
+  });
+  if (resolvedConns.inboundFlight || resolvedConns.outboundFlight) {
+    pax.inboundFlight = resolvedConns.inboundFlight;
+    pax.outboundFlight = resolvedConns.outboundFlight;
   }
 
   pax.hasInfant =
@@ -2477,7 +2758,14 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
       !/^[A-Z0-9]{2}\s+[A-Z]{3}\s+\d{7,}/.test(trimmed) &&
       !/^\d+\s*\/\s*(?:\d*\s*KG|-\s*KG|-\s*|)$/i.test(trimmed) &&
       !/^(?:\d+\s+)?PAPER\s+TKT\s+NBR\s*:/i.test(trimmed) &&
-      !parsePnrCandidateLine(rawLine, trimmed)
+      !parsePnrCandidateLine(rawLine, trimmed) &&
+      !parseConnectionFlightLine(trimmed, {
+        editCodes: currentPax.editCodes,
+        flightOrigin: currentFlight.origin,
+        paxDestination: currentPax.destination,
+        hasInboundAlready: Boolean(currentPax.inboundFlight),
+        hasOutboundAlready: Boolean(currentPax.outboundFlight),
+      })
     ) {
       lastAncillary.description = lastAncillary.description
         ? `${lastAncillary.description} ${trimmed}`
@@ -2580,43 +2868,24 @@ export function parseManifestFile(rawContent: string): ManifestParseResult {
 
     // 5j. Inbound / Outbound continuation flight lines:
     // Outbound: "         KP 34   H  LFW   BGF   11NOV ETD1320 1"
+    //           "         KP1050  H  LFW   ADD   11NOV ETD1415"
+    //           "         AF 860  Y  CDG   11NOV SKD2245"
     // Inbound:  "         ET 949  U  ADD  10NOV SKD0100"
+    //           "         KP1051  H  ADD  11NOV ETA1140"
     //           "         KP 15   Q  NKC  11NOV/ETA1055"
-    //           "         KP 35   B  DLA  11NOV ETA1135"
-    const outboundMatch = trimmed.match(
-      /^([A-Z0-9]{2})\s+(\d+)\s+([A-Z])\s+([A-Z]{3})\s+([A-Z]{3})\s+(\d{2}[A-Z]{3})[\s/]+(ETD)(\d{4})(?:\s+\S+)?$/
-    );
-    if (outboundMatch) {
-      currentPax.outboundFlight = {
-        direction: "OUTBOUND",
-        carrier: outboundMatch[1],
-        flightNumber: outboundMatch[2],
-        bookingClass: outboundMatch[3],
-        origin: outboundMatch[4],
-        destination: outboundMatch[5],
-        date: outboundMatch[6],
-        timeType: "ETD",
-        time: outboundMatch[8],
-        rawLine: trimmed,
-      };
-      continue;
-    }
-
-    const inboundMatch = trimmed.match(
-      /^([A-Z0-9]{2})\s+(\d+)\s+([A-Z])\s+([A-Z]{3})\s+(\d{2}[A-Z]{3})[\s/]+(ETA|SKD)(\d{4})(?:\s+\S+)?$/
-    );
-    if (inboundMatch) {
-      currentPax.inboundFlight = {
-        direction: "INBOUND",
-        carrier: inboundMatch[1],
-        flightNumber: inboundMatch[2],
-        bookingClass: inboundMatch[3],
-        origin: inboundMatch[4],
-        date: inboundMatch[5],
-        timeType: inboundMatch[6] as "ETA" | "SKD",
-        time: inboundMatch[7],
-        rawLine: trimmed,
-      };
+    const parsedConn = parseConnectionFlightLine(trimmed, {
+      editCodes: currentPax.editCodes,
+      flightOrigin: currentFlight.origin,
+      paxDestination: currentPax.destination,
+      hasInboundAlready: Boolean(currentPax.inboundFlight),
+      hasOutboundAlready: Boolean(currentPax.outboundFlight),
+    });
+    if (parsedConn) {
+      if (parsedConn.direction === "OUTBOUND") {
+        currentPax.outboundFlight = parsedConn;
+      } else {
+        currentPax.inboundFlight = parsedConn;
+      }
       continue;
     }
 
@@ -2934,6 +3203,38 @@ export function hydrateManifestResult(
                 }
               : extractedPaper,
           };
+        }
+      }
+
+      if (Array.isArray(nextPax.rawLines) && nextPax.rawLines.length > 1) {
+        const extractedConn = extractConnectionsFromRawLines(nextPax.rawLines, {
+          editCodes: nextPax.editCodes,
+          flightOrigin: flight.origin,
+          paxDestination: nextPax.destination,
+        });
+        if (extractedConn.inboundFlight || extractedConn.outboundFlight) {
+          const inChanged =
+            extractedConn.inboundFlight?.rawLine !== nextPax.inboundFlight?.rawLine ||
+            extractedConn.inboundFlight?.direction !== nextPax.inboundFlight?.direction ||
+            extractedConn.inboundFlight?.origin !== nextPax.inboundFlight?.origin ||
+            extractedConn.inboundFlight?.destination !== nextPax.inboundFlight?.destination ||
+            extractedConn.inboundFlight?.bookingClass !== nextPax.inboundFlight?.bookingClass ||
+            extractedConn.inboundFlight?.date !== nextPax.inboundFlight?.date;
+          const outChanged =
+            extractedConn.outboundFlight?.rawLine !== nextPax.outboundFlight?.rawLine ||
+            extractedConn.outboundFlight?.direction !== nextPax.outboundFlight?.direction ||
+            extractedConn.outboundFlight?.origin !== nextPax.outboundFlight?.origin ||
+            extractedConn.outboundFlight?.destination !== nextPax.outboundFlight?.destination ||
+            extractedConn.outboundFlight?.bookingClass !== nextPax.outboundFlight?.bookingClass ||
+            extractedConn.outboundFlight?.date !== nextPax.outboundFlight?.date;
+          if (inChanged || outChanged) {
+            paxChanged = true;
+            nextPax = {
+              ...nextPax,
+              inboundFlight: extractedConn.inboundFlight,
+              outboundFlight: extractedConn.outboundFlight,
+            };
+          }
         }
       }
 
@@ -3708,10 +4009,10 @@ export function exportManifestToExcel(
           : "-",
         "Partner FQTV": p.partnerFrequentFlyer ? p.partnerFrequentFlyer.number : "-",
         "Inbound Flight": p.inboundFlight
-          ? `${p.inboundFlight.carrier}${p.inboundFlight.flightNumber} ${p.inboundFlight.origin} ${p.inboundFlight.timeType}${p.inboundFlight.time}`
+          ? `${p.inboundFlight.carrier}${p.inboundFlight.flightNumber} ${p.inboundFlight.origin || "?"}->${p.inboundFlight.destination || f.origin} ${p.inboundFlight.timeType}${p.inboundFlight.time}`
           : "-",
         "Outbound Flight": p.outboundFlight
-          ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber} ${p.outboundFlight.destination} ETD${p.outboundFlight.time}`
+          ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber} ${p.outboundFlight.origin || p.destination}->${p.outboundFlight.destination || "?"} ${p.outboundFlight.timeType}${p.outboundFlight.time}`
           : "-",
         "PNR": p.pnr || "-",
         "Ticket No.": p.ticket?.paperTicketNumber || p.ticket?.ticketNumber || "-",
@@ -3882,10 +4183,10 @@ export function exportManifestToExcel(
         : "-",
       "FQTV Partenaire": p.partnerFrequentFlyer ? p.partnerFrequentFlyer.number : "-",
       "Vol Entrant": p.inboundFlight
-        ? `${p.inboundFlight.carrier}${p.inboundFlight.flightNumber} ${p.inboundFlight.origin} ${p.inboundFlight.timeType}${p.inboundFlight.time}`
+        ? `${p.inboundFlight.carrier}${p.inboundFlight.flightNumber} ${p.inboundFlight.origin || "?"}->${p.inboundFlight.destination || f.origin} ${p.inboundFlight.timeType}${p.inboundFlight.time}`
         : "-",
       "Vol Sortant": p.outboundFlight
-        ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber} ${p.outboundFlight.destination} ETD${p.outboundFlight.time}`
+        ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber} ${p.outboundFlight.origin || p.destination}->${p.outboundFlight.destination || "?"} ${p.outboundFlight.timeType}${p.outboundFlight.time}`
         : "-",
       "PNR": p.pnr || "-",
       "N° Billet": p.ticket?.paperTicketNumber || p.ticket?.ticketNumber || "-",

@@ -38,6 +38,13 @@ import {
 } from "../../types";
 import { resolveFlightStatusDetail } from "../../utils/flightStatusParser";
 import {
+  AirlineConnectionDirectionFilter,
+  getFilteredConnectionAirlineOptions,
+  matchesAirlineConnectionFilter,
+  resolveCodeshareEquivalence,
+  summarizePassengerConnections,
+} from "../../utils/codeshareMapping";
+import {
   buildPriorFlightPaxKeys,
   evaluateClassDiscrepancy,
   evaluateUpgradeCompliance,
@@ -144,6 +151,10 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
   const [baggageFilter, setBaggageFilter] = useState<BaggageFilter>("ALL");
   const [specialFilter, setSpecialFilter] = useState<SpecialFilter>("ALL");
   const [destFilter, setDestFilter] = useState<string>("ALL");
+  const [paxOriginFilter, setPaxOriginFilter] = useState<string>("ALL");
+  const [connDirectionFilter, setConnDirectionFilter] =
+    useState<AirlineConnectionDirectionFilter>("ALL");
+  const [connAirlineFilter, setConnAirlineFilter] = useState<string>("ALL");
   const [searchTerm, setSearchTerm] = useState("");
   const [pageSize, setPageSize] = useState<number>(25);
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -257,7 +268,19 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     if (editCodeFilter !== "ALL") parts.push(`Code: ${editCodeFilter}`);
     if (baggageFilter !== "ALL") parts.push(baggageFilter);
     if (specialFilter !== "ALL") parts.push(specialFilter);
+    if (paxOriginFilter !== "ALL") parts.push(`${pick("Orig", "Orig")}: ${paxOriginFilter}`);
     if (destFilter !== "ALL") parts.push(`Dest: ${destFilter}`);
+    if (connDirectionFilter !== "ALL") {
+      const dirLabels: Record<Exclude<AirlineConnectionDirectionFilter, "ALL">, string> = {
+        FROM_OAL: pick("Vient autre cie (IB ≠ KP)", "From OAL (IB ≠ KP)"),
+        TO_OAL: pick("Part autre cie (OB ≠ KP)", "Onward OAL (OB ≠ KP)"),
+        ANY_OAL: pick("Corresp. autre cie", "OAL connection"),
+        ANY_IB: pick("Arrivée corresp. (IB)", "Inbound conn. (IB)"),
+        ANY_OB: pick("Continuation (OB)", "Outbound conn. (OB)"),
+      };
+      parts.push(dirLabels[connDirectionFilter]);
+    }
+    if (connAirlineFilter !== "ALL") parts.push(`${pick("Cie", "Airline")}: ${connAirlineFilter}`);
     if (searchTerm.trim()) parts.push(`"${searchTerm.trim()}"`);
     return parts.join(" · ");
   }, [
@@ -269,7 +292,10 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     editCodeFilter,
     baggageFilter,
     specialFilter,
+    paxOriginFilter,
     destFilter,
+    connDirectionFilter,
+    connAirlineFilter,
     searchTerm,
     pick,
   ]);
@@ -297,8 +323,14 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       entry.count += 1;
       dateMap.set(normDate, entry);
 
-      if (f.origin) {
-        originCounts[f.origin] = (originCounts[f.origin] || 0) + 1;
+      const flightOrigins = new Set<string>();
+      if (f.origin) flightOrigins.add(f.origin.trim().toUpperCase());
+      for (const p of f.passengers) {
+        const ibOrig = (p.inboundFlight?.origin || "").trim().toUpperCase();
+        if (ibOrig) flightOrigins.add(ibOrig);
+      }
+      for (const origCode of flightOrigins) {
+        originCounts[origCode] = (originCounts[origCode] || 0) + 1;
       }
 
       const statusRes = resolveFlightStatusDetail(
@@ -335,8 +367,17 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       if (flightSelectorDate !== "ALL" && normDate !== flightSelectorDate) {
         return false;
       }
-      if (flightSelectorOrigin !== "ALL" && f.origin !== flightSelectorOrigin) {
-        return false;
+      if (flightSelectorOrigin !== "ALL") {
+        const hasOrigin =
+          f.origin === flightSelectorOrigin ||
+          f.passengers.some(
+            (p) =>
+              (p.inboundFlight?.origin || "").trim().toUpperCase() ===
+              flightSelectorOrigin
+          );
+        if (!hasOrigin) {
+          return false;
+        }
       }
 
       const statusRes = resolveFlightStatusDetail(
@@ -407,6 +448,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
   useEffect(() => {
     setBookingClassFilter("ALL");
     setEditCodeFilter("ALL");
+    setPaxOriginFilter("ALL");
     setDestFilter("ALL");
   }, [selectedFlightId]);
 
@@ -423,7 +465,10 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     editCodeFilter,
     baggageFilter,
     specialFilter,
+    paxOriginFilter,
     destFilter,
+    connDirectionFilter,
+    connAirlineFilter,
     searchTerm,
     pageSize,
   ]);
@@ -434,7 +479,9 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       return {
         bookingClasses: [] as { code: string; count: number }[],
         editCodes: [] as { code: string; count: number }[],
+        origins: [] as { code: string; count: number }[],
         destinations: [] as { code: string; count: number }[],
+        connections: summarizePassengerConnections([]),
         counts: {
           M: 0,
           F: 0,
@@ -459,6 +506,7 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
 
     const classCounts: Record<string, number> = {};
     const codeCounts: Record<string, number> = {};
+    const originCounts: Record<string, number> = {};
     const destCounts: Record<string, number> = {};
     const counts = {
       M: 0,
@@ -484,8 +532,23 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       if (p.bookingClass) {
         classCounts[p.bookingClass] = (classCounts[p.bookingClass] || 0) + 1;
       }
-      if (p.destination) {
-        destCounts[p.destination] = (destCounts[p.destination] || 0) + 1;
+      const paxOrigSet = new Set<string>();
+      const paxIbOrig = (p.inboundFlight?.origin || "").trim().toUpperCase();
+      if (paxIbOrig) {
+        paxOrigSet.add(paxIbOrig);
+      } else if (activeFlight.origin) {
+        paxOrigSet.add(activeFlight.origin.trim().toUpperCase());
+      }
+      for (const origCode of paxOrigSet) {
+        originCounts[origCode] = (originCounts[origCode] || 0) + 1;
+      }
+
+      const paxDestSet = new Set<string>();
+      if (p.destination) paxDestSet.add(p.destination.trim().toUpperCase());
+      const paxObDest = (p.outboundFlight?.destination || "").trim().toUpperCase();
+      if (paxObDest) paxDestSet.add(paxObDest);
+      for (const destCode of paxDestSet) {
+        destCounts[destCode] = (destCounts[destCode] || 0) + 1;
       }
       for (const code of p.editCodes) {
         codeCounts[code] = (codeCounts[code] || 0) + 1;
@@ -527,12 +590,26 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
       editCodes: Object.entries(codeCounts)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([code, count]) => ({ code, count })),
+      origins: Object.entries(originCounts)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([code, count]) => ({ code, count })),
       destinations: Object.entries(destCounts)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([code, count]) => ({ code, count })),
+      connections: summarizePassengerConnections(activeFlight.passengers),
       counts,
     };
   }, [activeFlight, priorLegPaxKeys]);
+
+  const filteredConnAirlines = useMemo(
+    () =>
+      getFilteredConnectionAirlineOptions(
+        filterMeta.connections.airlines,
+        connDirectionFilter,
+        connAirlineFilter
+      ),
+    [filterMeta.connections.airlines, connDirectionFilter, connAirlineFilter]
+  );
 
   const hasActiveFilters =
     cabinFilter !== "BOTH" ||
@@ -543,7 +620,10 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     editCodeFilter !== "ALL" ||
     baggageFilter !== "ALL" ||
     specialFilter !== "ALL" ||
+    paxOriginFilter !== "ALL" ||
     destFilter !== "ALL" ||
+    connDirectionFilter !== "ALL" ||
+    connAirlineFilter !== "ALL" ||
     searchTerm.trim() !== "";
 
   const resetAllFilters = () => {
@@ -555,7 +635,10 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     setEditCodeFilter("ALL");
     setBaggageFilter("ALL");
     setSpecialFilter("ALL");
+    setPaxOriginFilter("ALL");
     setDestFilter("ALL");
+    setConnDirectionFilter("ALL");
+    setConnAirlineFilter("ALL");
     setSearchTerm("");
   };
 
@@ -626,8 +709,32 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
         return false;
       }
 
-      // 4. Destination
-      if (destFilter !== "ALL" && pax.destination !== destFilter) {
+      // 4. Origine & Destination (inclut origines IB et destinations OB hors réseau KP)
+      if (paxOriginFilter !== "ALL") {
+        const effOrigin = (pax.inboundFlight?.origin || activeFlight.origin || "")
+          .trim()
+          .toUpperCase();
+        if (effOrigin !== paxOriginFilter) {
+          return false;
+        }
+      }
+
+      if (destFilter !== "ALL") {
+        const segDest = (pax.destination || "").trim().toUpperCase();
+        const obDest = (pax.outboundFlight?.destination || "").trim().toUpperCase();
+        if (segDest !== destFilter && obDest !== destFilter) {
+          return false;
+        }
+      }
+
+      // 4b. Correspondance Compagnie (IB / OB autre compagnie + choix compagnie ET, AW...)
+      if (
+        !matchesAirlineConnectionFilter(
+          pax,
+          connDirectionFilter,
+          connAirlineFilter
+        )
+      ) {
         return false;
       }
 
@@ -704,6 +811,18 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
         pax.seat,
         pax.destination,
         pax.baggageDestination,
+        pax.inboundFlight?.origin || "",
+        pax.inboundFlight?.destination || "",
+        pax.inboundFlight ? `${pax.inboundFlight.carrier}${pax.inboundFlight.flightNumber}` : "",
+        pax.outboundFlight?.origin || "",
+        pax.outboundFlight?.destination || "",
+        pax.outboundFlight ? `${pax.outboundFlight.carrier}${pax.outboundFlight.flightNumber}` : "",
+        ...(pax.inboundFlight
+          ? resolveCodeshareEquivalence(pax.inboundFlight.carrier, pax.inboundFlight.flightNumber).searchTokens
+          : []),
+        ...(pax.outboundFlight
+          ? resolveCodeshareEquivalence(pax.outboundFlight.carrier, pax.outboundFlight.flightNumber).searchTokens
+          : []),
         pax.bookingClass,
         pax.ticket?.bookingClass || "",
         isPassengerUpgrade(pax) ? "up upgrade ug" : "",
@@ -736,7 +855,10 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
     genderTypeFilter,
     bookingClassFilter,
     editCodeFilter,
+    paxOriginFilter,
     destFilter,
+    connDirectionFilter,
+    connAirlineFilter,
     baggageFilter,
     specialFilter,
     searchTerm,
@@ -961,6 +1083,21 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
             </div>
             <div className="text-[11px] text-[#6E472B] dark:text-[#DECAB1] flex items-center gap-1.5 flex-wrap">
               <span>→ {pax.destination}</span>
+              {(pax.inboundFlight?.origin || pax.outboundFlight?.destination) && (
+                <span className="font-mono text-[10px] font-semibold text-sky-700 dark:text-sky-300">
+                  (
+                  {[
+                    pax.inboundFlight?.origin,
+                    activeFlight.origin,
+                    pax.destination,
+                    pax.outboundFlight?.destination,
+                  ]
+                    .filter((st): st is string => Boolean(st))
+                    .filter((st, idx, arr) => idx === 0 || st !== arr[idx - 1])
+                    .join(" → ")}
+                  )
+                </span>
+              )}
               {sectorUgDg.map((flag) => (
                 <span
                   key={flag}
@@ -1156,18 +1293,60 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                   : ""}
               </div>
             )}
-            {pax.outboundFlight && (
-              <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                {pick("Suite :", "Onward:")} {pax.outboundFlight.carrier}
-                {pax.outboundFlight.flightNumber} → {pax.outboundFlight.destination}
-              </div>
-            )}
-            {pax.inboundFlight && (
-              <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                {pick("Arrivée :", "Inbound:")} {pax.inboundFlight.carrier}
-                {pax.inboundFlight.flightNumber} ({pax.inboundFlight.origin})
-              </div>
-            )}
+            {pax.outboundFlight && (() => {
+              const obOrig = (pax.outboundFlight.origin || pax.destination || "").trim().toUpperCase();
+              const obDest = (pax.outboundFlight.destination || "").trim().toUpperCase();
+              const obEq = resolveCodeshareEquivalence(
+                pax.outboundFlight.carrier,
+                pax.outboundFlight.flightNumber
+              );
+              const obMeta = [
+                pax.outboundFlight.bookingClass,
+                pax.outboundFlight.date,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <div className="text-[#6E472B] dark:text-[#DECAB1]">
+                  {pick("Suite :", "Onward:")} {pax.outboundFlight.carrier}
+                  {pax.outboundFlight.flightNumber} · {obOrig || "?"} → {obDest || "?"}
+                  {obMeta ? ` · ${obMeta}` : ""}
+                  {obEq.operatedEntry && (
+                    <span className="text-sky-700 dark:text-sky-300 font-semibold">
+                      {" "}
+                      (op. {obEq.operatedEntry.operated})
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+            {pax.inboundFlight && (() => {
+              const ibOrig = (pax.inboundFlight.origin || "").trim().toUpperCase();
+              const ibDest = (pax.inboundFlight.destination || activeFlight.origin || "").trim().toUpperCase();
+              const ibEq = resolveCodeshareEquivalence(
+                pax.inboundFlight.carrier,
+                pax.inboundFlight.flightNumber
+              );
+              const ibMeta = [
+                pax.inboundFlight.bookingClass,
+                pax.inboundFlight.date,
+              ]
+                .filter(Boolean)
+                .join(" · ");
+              return (
+                <div className="text-[#6E472B] dark:text-[#DECAB1]">
+                  {pick("Arrivée :", "Inbound:")} {pax.inboundFlight.carrier}
+                  {pax.inboundFlight.flightNumber} · {ibOrig || "?"} → {ibDest || "?"}
+                  {ibMeta ? ` · ${ibMeta}` : ""}
+                  {ibEq.operatedEntry && (
+                    <span className="text-sky-700 dark:text-sky-300 font-semibold">
+                      {" "}
+                      (op. {ibEq.operatedEntry.operated})
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
           </td>
 
           <td className="py-3 pr-5 pl-2 text-right">
@@ -1834,7 +2013,23 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                 ]}
               />
 
-            {filterMeta.destinations.length > 1 && (
+            {filterMeta.origins.length > 0 && (
+              <FilterOptionField
+                value={paxOriginFilter}
+                onChange={setPaxOriginFilter}
+                prefixLabel={pick("Origine", "Origin")}
+                allLabel={pick("Toutes", "All")}
+                placeholder={pick("Origine (IB / Vol)...", "Origin (IB / Flight)...")}
+                options={filterMeta.origins.map((o) => ({
+                  value: o.code,
+                  label: o.code,
+                  count: o.count,
+                  keywords: o.code,
+                }))}
+              />
+            )}
+
+            {filterMeta.destinations.length > 0 && (
               <FilterOptionField
                 value={destFilter}
                 onChange={setDestFilter}
@@ -1849,6 +2044,73 @@ export const ManifestFlightDetailView: React.FC<ManifestFlightDetailViewProps> =
                 }))}
               />
             )}
+
+            <FilterOptionField
+              value={connDirectionFilter}
+              onChange={(v) =>
+                setConnDirectionFilter(v as AirlineConnectionDirectionFilter)
+              }
+              prefixLabel={pick("Corresp. Cie", "Airline Conn.")}
+              allLabel={pick("Toutes", "All")}
+              placeholder={pick("Sens correspondance...", "Connection direction...")}
+              title={pick(
+                "Filtrer les passagers en correspondance depuis ou vers une autre compagnie (hors KP) ou toute correspondance",
+                "Filter passengers connecting from or onward to another airline (OAL) or any connection"
+              )}
+              options={[
+                {
+                  value: "FROM_OAL",
+                  label: pick("Vient d'une autre cie (IB ≠ KP)", "From other airline (IB ≠ KP)"),
+                  count: filterMeta.connections.directionCounts.FROM_OAL,
+                  keywords: "vient arrivee autre compagnie oal ib inbound from",
+                },
+                {
+                  value: "TO_OAL",
+                  label: pick("Part sur une autre cie (OB ≠ KP)", "Onward on other airline (OB ≠ KP)"),
+                  count: filterMeta.connections.directionCounts.TO_OAL,
+                  keywords: "part continuation autre compagnie oal ob outbound onward",
+                },
+                {
+                  value: "ANY_OAL",
+                  label: pick("Toute corresp. autre cie", "Any OAL connection"),
+                  count: filterMeta.connections.directionCounts.ANY_OAL,
+                  keywords: "toute correspondance autre compagnie oal ib ob",
+                },
+                {
+                  value: "ANY_IB",
+                  label: pick("Toute arrivée corresp. (IB)", "Any inbound conn. (IB)"),
+                  count: filterMeta.connections.directionCounts.ANY_IB,
+                  keywords: "arrivee inbound ib correspondance kp",
+                },
+                {
+                  value: "ANY_OB",
+                  label: pick("Toute continuation (OB)", "Any outbound conn. (OB)"),
+                  count: filterMeta.connections.directionCounts.ANY_OB,
+                  keywords: "continuation outbound ob correspondance kp",
+                },
+              ]}
+            />
+
+            <FilterOptionField
+              value={connAirlineFilter}
+              onChange={setConnAirlineFilter}
+              prefixLabel={pick("Compagnie", "Airline")}
+              allLabel={pick(
+                `Toutes (${filteredConnAirlines.length})`,
+                `All (${filteredConnAirlines.length})`
+              )}
+              placeholder={pick("Cie (ET, AW, AF...)...", "Airline (ET, AW, AF...)...")}
+              title={pick(
+                "Choisir la compagnie de provenance ou de continuation (ex: ET, AW, AF...)",
+                "Select inbound or outbound connecting airline (e.g. ET, AW, AF...)"
+              )}
+              options={filteredConnAirlines.map((a) => ({
+                value: a.code,
+                label: a.label,
+                count: a.count,
+                keywords: `${a.code} ${a.label}`,
+              }))}
+            />
           </div>
         </div>
       </CollapsiblePanel>

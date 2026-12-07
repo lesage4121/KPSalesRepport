@@ -42,6 +42,11 @@ import {
   buildCleanStationChain,
   normalizeChainedJourneySegments,
 } from "./manifestParser";
+import {
+  IATA_TAXES_DICTIONARY,
+  getCustomIataTaxOverride,
+} from "../iata_taxes";
+import { areFlightCodesEquivalent } from "./codeshareMapping";
 
 const TICKET_VCR_STORAGE_KEY = "kp_ticket_vcr_details_v1";
 
@@ -695,7 +700,7 @@ export function normalizeTicketNumber(raw?: string): string {
 
 export function generateVcrWincmdCommand(ticketNumber?: string): string {
   const clean = normalizeTicketNumber(ticketNumber);
-  return `WINCMD("VCR*${clean}")`;
+  return `WINCMD("PTRVCR*${clean}")`;
 }
 
 export function generateVcrWincmdText(ticketNumbers: string[]): string {
@@ -716,7 +721,7 @@ export interface VcrDownloadResult {
 }
 
 /**
- * Exports distinct WINCMD("VCR*numerobillet") commands in ANSI .txt files split
+ * Exports distinct WINCMD("PTRVCR*numerobillet") commands in ANSI .txt files split
  * strictly into batches of max 1,000 commands per file.
  */
 export function downloadVcrWincmdAnsi(
@@ -780,6 +785,10 @@ export function getTaxCodeDescription(
 ): string {
   const c = (code || "").trim().toUpperCase();
   const isEn = language === "en";
+  const customOverride = getCustomIataTaxOverride(c);
+  if (customOverride?.name) {
+    return customOverride.name;
+  }
   const dict: Record<string, [string, string]> = {
     YQ: [
       "Surcharge carburant compagnie (Revenu ASKY)",
@@ -832,6 +841,9 @@ export function getTaxCodeDescription(
   };
   const found = dict[c];
   if (found) return isEn ? found[1] : found[0];
+  if (IATA_TAXES_DICTIONARY[c]?.name) {
+    return IATA_TAXES_DICTIONARY[c].name;
+  }
   return isEn ? `Airport / State Tax (${c})` : `Taxe Aéroport / État (${c})`;
 }
 
@@ -1805,6 +1817,18 @@ export function analyzeTicketsAndRevenue(params: {
       (fe) => `${fe.dateNorm}|${fe.flight.airline}|${normalizeFlightNum(fe.flight.flightNumber)}`
     )
   );
+  const scopedFlightsByDate = new Map<
+    string,
+    Array<{ airline: string; flightNumber: string }>
+  >();
+  for (const fe of scopedFlightEntries) {
+    const arr = scopedFlightsByDate.get(fe.dateNorm) || [];
+    arr.push({
+      airline: fe.flight.airline,
+      flightNumber: fe.flight.flightNumber,
+    });
+    scopedFlightsByDate.set(fe.dateNorm, arr);
+  }
   const couponMatchesScope = (cpn: TicketVcrCoupon): boolean => {
     const cpnDateMeta = parseDcsDateMeta(cpn.date);
     const cpnDateNorm = cpnDateMeta.dateKey;
@@ -1814,13 +1838,26 @@ export function analyzeTicketsAndRevenue(params: {
     if (filterOrigin !== "ALL" && cpn.boardPoint !== filterOrigin) {
       return false;
     }
-    const cpnFltLabel = `${cpn.airline} ${normalizeFlightNum(cpn.flightNumber)}`;
-    if (filterFlight !== "ALL" && cpnFltLabel !== filterFlight) {
-      return false;
+    if (filterFlight !== "ALL") {
+      const fParts = filterFlight.trim().split(/\s+/);
+      const fCarrier = fParts.length >= 2 ? fParts[0] : "KP";
+      const fNum = fParts.length >= 2 ? fParts[1] : fParts[0];
+      if (!areFlightCodesEquivalent(cpn.airline, cpn.flightNumber, fCarrier, fNum)) {
+        return false;
+      }
     }
     const flightKey = `${cpnDateNorm}|${cpn.airline}|${normalizeFlightNum(cpn.flightNumber)}`;
     if (scopedFlightKeys.size === 0) return true;
     if (scopedFlightKeys.has(flightKey)) return true;
+    const sameDateScopedFlights = scopedFlightsByDate.get(cpnDateNorm);
+    if (
+      sameDateScopedFlights &&
+      sameDateScopedFlights.some((sf) =>
+        areFlightCodesEquivalent(sf.airline, sf.flightNumber, cpn.airline, cpn.flightNumber)
+      )
+    ) {
+      return true;
+    }
     // If ticket is already present in manifest scoped entries, allow coupons matching the selected date filter
     return Boolean(allowedDatesSet && allowedDatesSet.has(cpnDateNorm));
   };
@@ -1921,13 +1958,18 @@ export function analyzeTicketsAndRevenue(params: {
     if (vcr && allCoupons.length > 0) {
       for (const cpn of allCoupons) {
         const cpnDateNorm = parseDcsDateMeta(cpn.date).dateKey;
-        const cpnFltNum = normalizeFlightNum(cpn.flightNumber);
-        const matchesManifestLeg = sortedLegs.some(
-          (l) =>
-            l.origin === cpn.boardPoint &&
-            l.date === cpnDateNorm &&
-            normalizeFlightNum(l.flightLabel.split(" ")[1]) === cpnFltNum
-        );
+        const matchesManifestLeg = sortedLegs.some((l) => {
+          if (l.origin !== cpn.boardPoint || l.date !== cpnDateNorm) return false;
+          const parts = l.flightLabel.trim().split(/\s+/);
+          const legCarrier = parts.length >= 2 ? parts[0] : "KP";
+          const legNum = parts.length >= 2 ? parts[1] : parts[0];
+          return areFlightCodesEquivalent(
+            legCarrier,
+            legNum,
+            cpn.airline,
+            cpn.flightNumber
+          );
+        });
         if (matchesManifestLeg || couponMatchesScope(cpn)) {
           matchedInScopeCoupons.push(cpn);
         }

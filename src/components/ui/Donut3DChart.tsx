@@ -23,6 +23,7 @@ interface Donut3DChartProps {
   heightClass?: string;
   legendLayout?: "bottom" | "right";
   isExpanded?: boolean;
+  hidePercentages?: boolean;
 }
 
 function clampByte(n: number): number {
@@ -89,6 +90,7 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
   heightClass = "h-60",
   legendLayout = "bottom",
   isExpanded = false,
+  hidePercentages = false,
 }) => {
   const uid = useId().replace(/:/g, "");
   const { locale, pick } = useLanguage();
@@ -447,7 +449,7 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
                   stroke="rgba(255,255,255,0.48)"
                   strokeWidth={isHovered ? 1.5 : 0.9}
                 />
-                {(isPie ? sl.sweep >= 0.32 : isExpanded && sl.sweep >= 0.24) && (
+                {!hidePercentages && (isPie ? sl.sweep >= 0.32 : isExpanded && sl.sweep >= 0.24) && (
                   <text
                     x={
                       sl.isFullRing
@@ -491,7 +493,11 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
                   fontVariantNumeric: "tabular-nums",
                 }}
               >
-                {activeSlice ? `${activeSlice.pct}%` : centerValue || fmtVal(total)}
+                {activeSlice
+                  ? hidePercentages
+                    ? fmtVal(activeSlice.value)
+                    : `${activeSlice.pct}%`
+                  : centerValue || fmtVal(total)}
               </text>
               <text
                 x={cx}
@@ -521,7 +527,8 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
               <span>{activeSlice.name}</span>
             </div>
             <div className="font-mono tabular-nums text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
-              <strong>{fmtVal(activeSlice.value)}</strong> · {activeSlice.pct}%
+              <strong>{fmtVal(activeSlice.value)}</strong>
+              {!hidePercentages && ` · ${activeSlice.pct}%`}
             </div>
             {activeSlice.detail && (
               <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
@@ -580,12 +587,14 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
                     <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100">
                       {fmtVal(sl.value)}
                     </span>
-                    <span
-                      className="px-2 py-0.5 rounded-md text-[11px] font-bold text-white"
-                      style={{ backgroundColor: sl.color }}
-                    >
-                      {sl.pct}%
-                    </span>
+                    {!hidePercentages && (
+                      <span
+                        className="px-2 py-0.5 rounded-md text-[11px] font-bold text-white"
+                        style={{ backgroundColor: sl.color }}
+                      >
+                        {sl.pct}%
+                      </span>
+                    )}
                   </div>
                 </div>
                 {sl.detail && (
@@ -646,7 +655,8 @@ export const Donut3DChart: React.FC<Donut3DChartProps> = ({
                   {sl.name}
                 </span>
                 <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  {fmtVal(sl.value)} ({sl.pct}%)
+                  {fmtVal(sl.value)}
+                  {!hidePercentages ? ` (${sl.pct}%)` : ""}
                 </span>
               </button>
             );

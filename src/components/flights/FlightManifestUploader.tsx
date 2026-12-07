@@ -40,6 +40,7 @@ import {
   TicketX,
   Smartphone,
   Loader2,
+  ArrowRightLeft,
 } from "lucide-react";
 import {
   EmdDocumentDetail,
@@ -77,6 +78,7 @@ import { formatDcsDateToIso, formatIsoDateToDcs } from "../../utils/flightParser
 import { WebCheckinBadge } from "../ui/WebCheckinBadge";
 import { reconcileManifestWithSchedule } from "../../utils/manifestReconciliation";
 import {
+  StoredManifestDayRecord,
   StoredManifestDaySummary,
   clearAllManifestsFromDb,
   deleteManifestDayFromDb,
@@ -99,9 +101,18 @@ import { ManifestFlightDetailView } from "./ManifestFlightDetailView";
 import { MultiFlightPassengersView } from "./MultiFlightPassengersView";
 import { ManifestAuditView } from "./ManifestAuditView";
 import { ManifestReconciliationView } from "./ManifestReconciliationView";
+import { HubConnectionsModule } from "./HubConnectionsModule";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { FilterOptionField } from "./FilterOptionField";
 import { useLanguage } from "../../context/LanguageContext";
+import {
+  AirlineConnectionDirectionFilter,
+  ConnectionAirlineSummaryItem,
+  getAirlineDisplayName,
+  getFilteredConnectionAirlineOptions,
+  matchesAirlineConnectionFilter,
+  summarizePassengerConnections,
+} from "../../utils/codeshareMapping";
 
 export interface ManifestFileMeta {
   name: string;
@@ -115,7 +126,8 @@ export type ManifestPageTab =
   | "FLIGHT_DETAIL"
   | "ALL_PASSENGERS"
   | "AUDIT"
-  | "RECONCILIATION";
+  | "RECONCILIATION"
+  | "CONNECTION_MATRIX";
 
 interface ManifestImportLoadingState {
   isLoading: boolean;
@@ -172,6 +184,7 @@ interface FlightManifestUploaderProps {
     options?: { replace?: boolean }
   ) => void;
   onOpenEmdAudit?: () => void;
+  savedRecords?: StoredManifestDayRecord[];
 }
 
 export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
@@ -193,6 +206,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
   selectedFlightId: controlledSelectedFlightId,
   onChangeSelectedFlightId,
   onOpenEmdAudit,
+  savedRecords = [],
 }) => {
   // Local fallbacks if used standalone
   const [internalManifest, setInternalManifest] =
@@ -387,6 +401,10 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
   const [overviewRegistrationFilter, setOverviewRegistrationFilter] =
     useState<string>("ALL");
   const [overviewAuditFilter, setOverviewAuditFilter] = useState<string>("ALL");
+  const [overviewConnDirectionFilter, setOverviewConnDirectionFilter] =
+    useState<AirlineConnectionDirectionFilter>("ALL");
+  const [overviewConnAirlineFilter, setOverviewConnAirlineFilter] =
+    useState<string>("ALL");
   const [overviewSearchTerm, setOverviewSearchTerm] = useState<string>("");
   const [collapsedDateGroups, setCollapsedDateGroups] = useState<
     Record<string, boolean>
@@ -400,6 +418,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     setOverviewAircraftFilter("ALL");
     setOverviewRegistrationFilter("ALL");
     setOverviewAuditFilter("ALL");
+    setOverviewConnDirectionFilter("ALL");
+    setOverviewConnAirlineFilter("ALL");
     setOverviewSearchTerm("");
   };
 
@@ -782,6 +802,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         aircrafts: [] as { code: string; count: number }[],
         registrations: [] as { reg: string; count: number }[],
         unassignedRegCount: 0,
+        connections: summarizePassengerConnections([]),
       };
     }
 
@@ -792,6 +813,24 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     const aircraftCounts: Record<string, number> = {};
     const regCounts: Record<string, number> = {};
     let unassignedRegCount = 0;
+    const connDirectionCounts = {
+      FROM_OAL: 0,
+      TO_OAL: 0,
+      ANY_OAL: 0,
+      ANY_IB: 0,
+      ANY_OB: 0,
+    };
+    const connAirlineMap = new Map<
+      string,
+      {
+        count: number;
+        inCount: number;
+        outCount: number;
+        inOalCount: number;
+        outOalCount: number;
+        isKp: boolean;
+      }
+    >();
 
     for (const f of parsedResult.flights) {
       const normDate = normalizeDcsFlightDate(f.date);
@@ -803,17 +842,30 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       const cleanNum = f.flightNumber.replace(/^0+/, "") || f.flightNumber;
       flightNumCounts[cleanNum] = (flightNumCounts[cleanNum] || 0) + 1;
 
-      if (f.origin) {
-        originCounts[f.origin] = (originCounts[f.origin] || 0) + 1;
+      const flightOrigins = new Set<string>();
+      if (f.origin) flightOrigins.add(f.origin.trim().toUpperCase());
+      for (const p of f.passengers) {
+        const ibOrig = (p.inboundFlight?.origin || "").trim().toUpperCase();
+        if (ibOrig) flightOrigins.add(ibOrig);
+      }
+      for (const origCode of flightOrigins) {
+        originCounts[origCode] = (originCounts[origCode] || 0) + 1;
       }
 
+      const flightDests = new Set<string>();
       if (f.destinationCounts && f.destinationCounts.length > 0) {
         for (const d of f.destinationCounts) {
-          destCounts[d.code] = (destCounts[d.code] || 0) + 1;
+          if (d.code) flightDests.add(d.code.trim().toUpperCase());
         }
       } else if (f.primaryDestination) {
-        destCounts[f.primaryDestination] =
-          (destCounts[f.primaryDestination] || 0) + 1;
+        flightDests.add(f.primaryDestination.trim().toUpperCase());
+      }
+      for (const p of f.passengers) {
+        const obDest = (p.outboundFlight?.destination || "").trim().toUpperCase();
+        if (obDest) flightDests.add(obDest);
+      }
+      for (const destCode of flightDests) {
+        destCounts[destCode] = (destCounts[destCode] || 0) + 1;
       }
 
       const statusRes = resolveFlightStatusDetail(
@@ -833,7 +885,43 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       } else {
         unassignedRegCount += 1;
       }
+
+      const fConn = summarizePassengerConnections(f.passengers);
+      if (fConn.directionCounts.FROM_OAL > 0) connDirectionCounts.FROM_OAL++;
+      if (fConn.directionCounts.TO_OAL > 0) connDirectionCounts.TO_OAL++;
+      if (fConn.directionCounts.ANY_OAL > 0) connDirectionCounts.ANY_OAL++;
+      if (fConn.directionCounts.ANY_IB > 0) connDirectionCounts.ANY_IB++;
+      if (fConn.directionCounts.ANY_OB > 0) connDirectionCounts.ANY_OB++;
+      for (const a of fConn.airlines) {
+        const cur = connAirlineMap.get(a.code) || {
+          count: 0,
+          inCount: 0,
+          outCount: 0,
+          inOalCount: 0,
+          outOalCount: 0,
+          isKp: a.isKp,
+        };
+        cur.count++;
+        if (a.inCount > 0) cur.inCount++;
+        if (a.outCount > 0) cur.outCount++;
+        if (a.inOalCount > 0) cur.inOalCount++;
+        if (a.outOalCount > 0) cur.outOalCount++;
+        connAirlineMap.set(a.code, cur);
+      }
     }
+
+    const connAirlines: ConnectionAirlineSummaryItem[] = Array.from(
+      connAirlineMap.entries()
+    )
+      .map(([code, stats]) => ({
+        code,
+        label: getAirlineDisplayName(code),
+        ...stats,
+      }))
+      .sort((a, b) => {
+        if (a.isKp !== b.isKp) return a.isKp ? 1 : -1;
+        return b.count - a.count || a.code.localeCompare(b.code);
+      });
 
     return {
       dates: Array.from(dateMap.entries())
@@ -855,8 +943,26 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         .sort((a, b) => a[0].localeCompare(b[0]))
         .map(([reg, count]) => ({ reg, count })),
       unassignedRegCount,
+      connections: {
+        directionCounts: connDirectionCounts,
+        airlines: connAirlines,
+      },
     };
   }, [parsedResult, flightStatusDetails]);
+
+  const filteredOverviewConnAirlines = useMemo(
+    () =>
+      getFilteredConnectionAirlineOptions(
+        overviewFilterMeta.connections.airlines,
+        overviewConnDirectionFilter,
+        overviewConnAirlineFilter
+      ),
+    [
+      overviewFilterMeta.connections.airlines,
+      overviewConnDirectionFilter,
+      overviewConnAirlineFilter,
+    ]
+  );
 
   const hasOverviewFilters =
     overviewDateFilter !== "ALL" ||
@@ -866,6 +972,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     overviewAircraftFilter !== "ALL" ||
     overviewRegistrationFilter !== "ALL" ||
     overviewAuditFilter !== "ALL" ||
+    overviewConnDirectionFilter !== "ALL" ||
+    overviewConnAirlineFilter !== "ALL" ||
     overviewSearchTerm.trim() !== "";
 
   const filteredOverviewFlights = useMemo(() => {
@@ -886,15 +994,27 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         return false;
       }
 
-      if (overviewOriginFilter !== "ALL" && f.origin !== overviewOriginFilter) {
-        return false;
+      if (overviewOriginFilter !== "ALL") {
+        const hasOrigin =
+          f.origin === overviewOriginFilter ||
+          f.passengers.some(
+            (p) =>
+              (p.inboundFlight?.origin || "").trim().toUpperCase() ===
+              overviewOriginFilter
+          );
+        if (!hasOrigin) return false;
       }
 
       if (overviewDestFilter !== "ALL") {
         const hasDest =
           (f.destinationCounts &&
             f.destinationCounts.some((d) => d.code === overviewDestFilter)) ||
-          f.primaryDestination === overviewDestFilter;
+          f.primaryDestination === overviewDestFilter ||
+          f.passengers.some(
+            (p) =>
+              (p.outboundFlight?.destination || "").trim().toUpperCase() ===
+              overviewDestFilter
+          );
         if (!hasDest) return false;
       }
 
@@ -954,6 +1074,20 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         return false;
       }
 
+      if (
+        overviewConnDirectionFilter !== "ALL" ||
+        overviewConnAirlineFilter !== "ALL"
+      ) {
+        const hasMatchingConn = f.passengers.some((p) =>
+          matchesAirlineConnectionFilter(
+            p,
+            overviewConnDirectionFilter,
+            overviewConnAirlineFilter
+          )
+        );
+        if (!hasMatchingConn) return false;
+      }
+
       if (!q) return true;
       const haystack = [
         f.airline,
@@ -964,6 +1098,16 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         f.origin,
         f.primaryDestination,
         ...(f.destinationCounts || []).map((d) => d.code),
+        ...Array.from(
+          new Set(
+            f.passengers.flatMap((p) => [
+              p.inboundFlight?.origin || "",
+              p.inboundFlight ? `${p.inboundFlight.carrier}${p.inboundFlight.flightNumber}` : "",
+              p.outboundFlight?.destination || "",
+              p.outboundFlight ? `${p.outboundFlight.carrier}${p.outboundFlight.flightNumber}` : "",
+            ])
+          )
+        ),
         acType,
         reg,
         f.departureTimeFormatted,
@@ -984,6 +1128,8 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     overviewAircraftFilter,
     overviewRegistrationFilter,
     overviewAuditFilter,
+    overviewConnDirectionFilter,
+    overviewConnAirlineFilter,
     overviewSearchTerm,
   ]);
 
@@ -1139,6 +1285,37 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
   };
 
   if (!parsedResult) {
+    if (activeSubPage === "CONNECTION_MATRIX") {
+      return (
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <ArrowRightLeft className="w-4 h-4 text-[#E89C1D]" />
+              <span className="text-xs font-extrabold text-[#4C2812] dark:text-[#F7BA42]">
+                {pick("Matrice de Connection", "Connection Matrix")}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveSubPage("OVERVIEW")}
+              className="px-3 py-1.5 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {pick("Importer des Manifestes", "Import Manifests")}
+            </button>
+          </div>
+          <HubConnectionsModule
+            savedRecords={savedRecords}
+            activeManifest={null}
+            scheduleData={scheduleData ?? null}
+            storedScheduleSegments={storedScheduleSegments}
+            flightStatusDetails={flightStatusDetails}
+            onGoToManifestUpload={() => setActiveSubPage("OVERVIEW")}
+          />
+        </div>
+      );
+    }
+
     return (
       <div className="bg-white dark:bg-[#1F1209] rounded-2xl border border-[#E6D7C3] dark:border-[#4C2812] p-5 md:p-7">
         <div className="max-w-5xl mx-auto space-y-6">
@@ -1155,6 +1332,18 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                 "Import one or more DCS manifest files (format G*L...)."
               )}
             </p>
+            {(savedRecords.length > 0 || scheduleData || storedScheduleSegments.length > 0) && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveSubPage("CONNECTION_MATRIX")}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#5C351B] hover:border-[#E89C1D] text-xs font-bold text-[#4C2812] dark:text-[#F7BA42] cursor-pointer transition"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5 text-[#E89C1D]" />
+                  {pick("Ouvrir Matrice de Connection", "Open Connection Matrix")}
+                </button>
+              </div>
+            )}
           </div>
 
           {scheduleData && (
@@ -1785,7 +1974,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
       </CollapsiblePanel>
 
       {/* Multi-Page Navigation Tabs (Clean Separation Instead of One Giant Page) */}
-      <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-1.5 grid grid-cols-2 lg:grid-cols-5 gap-1.5">
+      <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-1.5 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-1.5">
         <button
           type="button"
           onClick={() => setActiveSubPage("OVERVIEW")}
@@ -1846,7 +2035,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         <button
           type="button"
           onClick={() => setActiveSubPage("RECONCILIATION")}
-          className={`px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer col-span-2 lg:col-span-1 ${
+          className={`px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
             activeSubPage === "RECONCILIATION"
               ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209]"
               : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
@@ -1858,6 +2047,21 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
             {reconciliationSummary
               ? ` (${reconciliationSummary.matchedCount}/${reconciliationSummary.totalKpScheduled})`
               : ""}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubPage("CONNECTION_MATRIX")}
+          className={`px-3 py-2.5 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+            activeSubPage === "CONNECTION_MATRIX"
+              ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209]"
+              : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
+          }`}
+        >
+          <ArrowRightLeft className="w-4 h-4 shrink-0" />
+          <span className="truncate">
+            {pick("6. Matrice de Connection", "6. Connection Matrix")}
           </span>
         </button>
       </div>
@@ -1897,7 +2101,7 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-2">
                 <FilterOptionField
                   value={overviewDateFilter}
                   onChange={setOverviewDateFilter}
@@ -2035,6 +2239,77 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
                       keywords: "conforme compliant",
                     },
                   ]}
+                />
+
+                <FilterOptionField
+                  value={overviewConnDirectionFilter}
+                  onChange={(v) =>
+                    setOverviewConnDirectionFilter(
+                      v as AirlineConnectionDirectionFilter
+                    )
+                  }
+                  allValue="ALL"
+                  allLabel={pick("Toutes", "All")}
+                  prefixLabel={pick("Corresp. Cie", "Airline Conn.")}
+                  placeholder={pick("Sens correspondance...", "Connection direction...")}
+                  title={pick(
+                    "Filtrer les vols contenant des passagers en correspondance depuis ou vers une autre compagnie",
+                    "Filter flights carrying passengers connecting from or onward to another airline"
+                  )}
+                  options={[
+                    {
+                      value: "FROM_OAL",
+                      label: pick("Vient d'une autre cie (IB ≠ KP)", "From other airline (IB ≠ KP)"),
+                      count: overviewFilterMeta.connections.directionCounts.FROM_OAL,
+                      keywords: "vient arrivee autre compagnie oal ib inbound from",
+                    },
+                    {
+                      value: "TO_OAL",
+                      label: pick("Part sur une autre cie (OB ≠ KP)", "Onward on other airline (OB ≠ KP)"),
+                      count: overviewFilterMeta.connections.directionCounts.TO_OAL,
+                      keywords: "part continuation autre compagnie oal ob outbound onward",
+                    },
+                    {
+                      value: "ANY_OAL",
+                      label: pick("Toute corresp. autre cie", "Any OAL connection"),
+                      count: overviewFilterMeta.connections.directionCounts.ANY_OAL,
+                      keywords: "toute correspondance autre compagnie oal ib ob",
+                    },
+                    {
+                      value: "ANY_IB",
+                      label: pick("Toute arrivée corresp. (IB)", "Any inbound conn. (IB)"),
+                      count: overviewFilterMeta.connections.directionCounts.ANY_IB,
+                      keywords: "arrivee inbound ib correspondance kp",
+                    },
+                    {
+                      value: "ANY_OB",
+                      label: pick("Toute continuation (OB)", "Any outbound conn. (OB)"),
+                      count: overviewFilterMeta.connections.directionCounts.ANY_OB,
+                      keywords: "continuation outbound ob correspondance kp",
+                    },
+                  ]}
+                />
+
+                <FilterOptionField
+                  value={overviewConnAirlineFilter}
+                  onChange={setOverviewConnAirlineFilter}
+                  allValue="ALL"
+                  allLabel={pick(
+                    `Toutes (${filteredOverviewConnAirlines.length})`,
+                    `All (${filteredOverviewConnAirlines.length})`
+                  )}
+                  prefixLabel={pick("Compagnie", "Airline")}
+                  placeholder={pick("Cie (ET, AW, AF...)...", "Airline (ET, AW, AF...)...")}
+                  title={pick(
+                    "Filtrer les vols selon la compagnie de correspondance (ex: ET, AW, AF...)",
+                    "Filter flights by connecting airline (e.g. ET, AW, AF...)"
+                  )}
+                  options={filteredOverviewConnAirlines.map((a) => ({
+                    value: a.code,
+                    label: a.label,
+                    count: a.count,
+                    keywords: `${a.code} ${a.label}`,
+                  }))}
                 />
               </div>
             </div>
@@ -2935,6 +3210,18 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
           storedScheduleSegments={storedScheduleSegments}
           onScheduleLoaded={setScheduleState}
           onInspectFlight={openFlightDetail}
+        />
+      )}
+
+      {/* Sub-Page 6: Matrice de Connection */}
+      {activeSubPage === "CONNECTION_MATRIX" && (
+        <HubConnectionsModule
+          savedRecords={savedRecords}
+          activeManifest={parsedResult}
+          scheduleData={scheduleData ?? null}
+          storedScheduleSegments={storedScheduleSegments}
+          flightStatusDetails={flightStatusDetails}
+          onGoToManifestUpload={() => setActiveSubPage("OVERVIEW")}
         />
       )}
 

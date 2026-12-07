@@ -590,4 +590,124 @@ export const Agents3DIcon: React.FC<Icon3DProps> = ({
   );
 };
 
+/**
+ * 3D Bevelled Insurance Shield & Protection Emblem for Refund Protect
+ */
+export const RefundProtect3DIcon: React.FC<Icon3DProps> = ({
+  active = false,
+  className = "w-6 h-6",
+}) => {
+  const shadowColor = active ? "#1F1209" : "#140B05";
+  const shieldFill = active ? "#FFF7E6" : "#4C2812";
+  const shieldBorder = active ? "#321B0A" : "#F7BA42";
+  const innerAccent = active ? "#E89C1D" : "#E89C1D";
+  const checkColor = active ? "#1F1209" : "#FFF7E6";
 
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      aria-hidden="true"
+    >
+      {/* 3D Depth Shadow */}
+      <path
+        d="M12.7 3.6L19.5 6.4V11.8C19.5 16.4 16.4 19.9 12.7 21.5C9 19.9 5.9 16.4 5.9 11.8V6.4L12.7 3.6Z"
+        fill={shadowColor}
+        fillOpacity={active ? "0.35" : "0.75"}
+      />
+      {/* Main Shield Body */}
+      <path
+        d="M11.6 2.5L18.4 5.3V10.7C18.4 15.3 15.3 18.8 11.6 20.4C7.9 18.8 4.8 15.3 4.8 10.7V5.3L11.6 2.5Z"
+        fill={shieldFill}
+        stroke={shieldBorder}
+        strokeOpacity={active ? "0.85" : "0.7"}
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+      {/* Protective Insurance Umbrella Canopy Accent */}
+      <path
+        d="M7.6 10.2C7.6 8.1 9.4 6.5 11.6 6.5C13.8 6.5 15.6 8.1 15.6 10.2H7.6Z"
+        fill={innerAccent}
+      />
+      {/* Verified Checkmark */}
+      <path
+        d="M9.1 13.4L10.9 15.2L14.5 11.6"
+        stroke={checkColor}
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+};
+
+/**
+ * 3D Bevelled Hub Connections Network Routing Icon for Hub Connections
+ */
+export const HubConnections3DIcon: React.FC<Icon3DProps> = ({
+  active = false,
+  className = "w-6 h-6",
+}) => {
+  const shadowColor = active ? "#1F1209" : "#140B05";
+  const plateBody = active ? "#FFF7E6" : "#4C2812";
+  const nodeColor = active ? "#321B0A" : "#F7BA42";
+  const linkColor = active ? "#4C2812" : "#E89C1D";
+  const hubCore = active ? "#E89C1D" : "#FFFBEB";
+
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={className}
+      aria-hidden="true"
+    >
+      {/* 3D Depth Shadow */}
+      <rect
+        x="4"
+        y="5.2"
+        width="17"
+        height="15.5"
+        rx="3.8"
+        fill={shadowColor}
+        fillOpacity={active ? "0.35" : "0.75"}
+      />
+      {/* Main 3D Plate */}
+      <rect
+        x="2.8"
+        y="3.8"
+        width="17"
+        height="15.5"
+        rx="3.8"
+        fill={plateBody}
+        stroke={active ? "#321B0A" : "#F7BA42"}
+        strokeOpacity={active ? "0.85" : "0.65"}
+        strokeWidth="1.1"
+      />
+      {/* Hub-and-Spoke Connection Paths */}
+      <path
+        d="M6.8 8.2L11.3 11.5L16 8.2M6.8 14.8L11.3 11.5L16 14.8"
+        stroke={linkColor}
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      {/* Outer Spoke Stations */}
+      <circle cx="6.8" cy="8.2" r="1.6" fill={nodeColor} />
+      <circle cx="16" cy="8.2" r="1.6" fill={nodeColor} />
+      <circle cx="6.8" cy="14.8" r="1.6" fill={nodeColor} />
+      <circle cx="16" cy="14.8" r="1.6" fill={nodeColor} />
+      {/* Central Hub Core */}
+      <circle
+        cx="11.3"
+        cy="11.5"
+        r="2.4"
+        fill={hubCore}
+        stroke={nodeColor}
+        strokeWidth="1.2"
+      />
+    </svg>
+  );
+};

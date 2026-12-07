@@ -3,12 +3,39 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+export type IataTaxCategory =
+  | "Security"
+  | "Airport/Passenger"
+  | "Government/Solidarity"
+  | "Airlines Surcharge"
+  | "Infrastructure"
+  | "Other";
+
 export interface IataTaxDefinition {
   code: string;
   name: string;
-  category: "Security" | "Airport/Passenger" | "Government/Solidarity" | "Airlines Surcharge" | "Infrastructure" | "Other";
+  category: IataTaxCategory;
   description: string;
 }
+
+export interface CatalogIataTaxEntry extends IataTaxDefinition {
+  isBuiltIn: boolean;
+  isCustom: boolean;
+  isModified: boolean;
+}
+
+export const IATA_TAX_CATEGORIES: Array<{
+  value: IataTaxCategory;
+  labelFr: string;
+  labelEn: string;
+}> = [
+  { value: "Security", labelFr: "Sûreté & Contrôle", labelEn: "Security" },
+  { value: "Airport/Passenger", labelFr: "Aéroport & Passagers", labelEn: "Airport / Passenger" },
+  { value: "Government/Solidarity", labelFr: "État & Solidarité", labelEn: "Government / Solidarity" },
+  { value: "Airlines Surcharge", labelFr: "Surcharge Compagnie (YQ/YR)", labelEn: "Airlines Surcharge" },
+  { value: "Infrastructure", labelFr: "Infrastructure Aéronautique", labelEn: "Infrastructure" },
+  { value: "Other", labelFr: "Autre / Divers", labelEn: "Other" },
+];
 
 export const IATA_TAXES_DICTIONARY: Record<string, IataTaxDefinition> = {
   YQF: {
@@ -105,7 +132,7 @@ export const IATA_TAXES_DICTIONARY: Record<string, IataTaxDefinition> = {
     code: "GA",
     name: "Taxe de Sûreté de l'aviation civile du Gabon",
     category: "Security",
-    description: "Taxe de contrôle et de protection des a aérodromes et aéroports de transit gabonais."
+    description: "Taxe de contrôle et de protection des aérodromes et aéroports de transit gabonais."
   },
   AJ: {
     code: "AJ",
@@ -121,9 +148,9 @@ export const IATA_TAXES_DICTIONARY: Record<string, IataTaxDefinition> = {
   },
   CD: {
     code: "CD",
-    name: "Redevance de Développement de l'Aviation Civile",
+    name: "Redevance de Développement de l'Aviation Civile (RDC)",
     category: "Infrastructure",
-    description: "Fonds réservés à la formation et à la modernisation des contrôles aériens de l'autorité de tutelle civile."
+    description: "Fonds réservés à la formation et à la modernisation des contrôles aériens de l'autorité de tutelle civile (GoPass/IDEF)."
   },
   CD8: {
     code: "CD8",
@@ -179,6 +206,12 @@ export const IATA_TAXES_DICTIONARY: Record<string, IataTaxDefinition> = {
     category: "Government/Solidarity",
     description: "Redevance nationale collectée par les douanes et l'aviation civile pour réguler le trafic commercial."
   },
+  FQ: {
+    code: "FQ",
+    name: "Taxe de Facilitation Passagers",
+    category: "Airport/Passenger",
+    description: "Redevance dédiée à la fluidification des formalités d'embarquement, de transit et d'accueil passagers."
+  },
   FQ3: {
     code: "FQ3",
     name: "Redevance d'Aménagement et d'Inspection Aéroportuaire",
@@ -213,7 +246,7 @@ export const IATA_TAXES_DICTIONARY: Record<string, IataTaxDefinition> = {
     code: "BF",
     name: "Taxe Passager d'Aéroport du Burkina Faso",
     category: "Airport/Passenger",
-    description: "Redevance de mise à niveau de l'escale internationale d'Ouagadougou concédée."
+    description: "Redevance de mise à niveau de l'escale internationale de Ouagadougou concédée."
   },
   BF2: {
     code: "BF2",
@@ -237,7 +270,7 @@ export const IATA_TAXES_DICTIONARY: Record<string, IataTaxDefinition> = {
     code: "GH",
     name: "Taxe de Sûreté Aérodrome passager du Ghana",
     category: "Security",
-    description: "Redevance ghanaenne affectée pour l'administration gérant la défense et la sécurité des pistes."
+    description: "Redevance ghanéenne affectée pour l'administration gérant la défense et la sécurité des pistes."
   },
   GN3: {
     code: "GN3",
@@ -346,24 +379,286 @@ export const IATA_TAXES_DICTIONARY: Record<string, IataTaxDefinition> = {
     name: "Taxe sur les transports internationaux gouvernementaux USA",
     category: "Government/Solidarity",
     description: "Perception sur l'arrivée ou le départ des transports transfrontaliers des territoires américains."
+  },
+  OJ: {
+    code: "OJ",
+    name: "Redevance Passager Aérogare",
+    category: "Airport/Passenger",
+    description: "Redevance collectée pour l'usage des installations passagers et terminaux d'embarquement."
+  },
+  OJ3: {
+    code: "OJ3",
+    name: "Taxe d'Usage Terminal Aéroport",
+    category: "Airport/Passenger",
+    description: "Complément d'exploitation des terminaux aéroportuaires et passerelles d'embarquement."
+  },
+  RQ: {
+    code: "RQ",
+    name: "Redevance Passager / Embarquement",
+    category: "Airport/Passenger",
+    description: "Frais de service passager applicables lors de l'embarquement sur vols commerciaux."
+  },
+  VO: {
+    code: "VO",
+    name: "Taxe de Solidarité et Développement Touristique",
+    category: "Government/Solidarity",
+    description: "Contribution gouvernementale dédiée à la solidarité nationale et au financement du tourisme."
+  },
+  Y4: {
+    code: "Y4",
+    name: "Redevance d'Infrastructure Aéronautique",
+    category: "Infrastructure",
+    description: "Prélèvement destiné au développement et à l'entretien des équipements et pistes aéronautiques."
+  },
+  Y42: {
+    code: "Y42",
+    name: "Supplément d'Infrastructure Aéronautique",
+    category: "Infrastructure",
+    description: "Contribution additionnelle affectée à la modernisation des équipements de navigation et terminaux."
+  },
+  YG: {
+    code: "YG",
+    name: "Redevance d'Assistance et Services Aéroportuaires",
+    category: "Airport/Passenger",
+    description: "Frais liés à l'assistance au sol et à l'exploitation des services aéroportuaires passagers."
+  },
+  KQ: {
+    code: "KQ",
+    name: "Taxe de Transit et Sûreté Aéroportuaire",
+    category: "Security",
+    description: "Redevance appliquée au contrôle de sûreté et au traitement des flux de transit."
+  },
+  VH: {
+    code: "VH",
+    name: "Taxe de Contrôle Aviation Civile",
+    category: "Government/Solidarity",
+    description: "Redevance réglementaire versée à l'Autorité de l'Aviation Civile pour la supervision du transport aérien."
+  },
+  ZE: {
+    code: "ZE",
+    name: "Taxe de Développement Aéroportuaire",
+    category: "Infrastructure",
+    description: "Fonds affectés au financement et à l'extension des plateformes aéroportuaires."
+  },
+  ZT: {
+    code: "ZT",
+    name: "Taxe Passager / Timbre Fiscal Aéronautique",
+    category: "Government/Solidarity",
+    description: "Droit de timbre ou prélèvement fiscal d'État perçu sur les titres de transport aérien."
+  },
+  SM: {
+    code: "SM",
+    name: "Taxe de Sûreté Aéroportuaire",
+    category: "Security",
+    description: "Redevance destinée au financement des dispositifs de sûreté et contrôle aux frontières aéroportuaires."
+  },
+  K8: {
+    code: "K8",
+    name: "Taxe Statistique et d'Embarquement",
+    category: "Government/Solidarity",
+    description: "Prélèvement administratif et statistique collecté au départ des vols commerciaux."
+  },
+  LW: {
+    code: "LW",
+    name: "Taxe de Facilitation Aéroportuaire",
+    category: "Airport/Passenger",
+    description: "Contribution pour le traitement logistique et la facilitation du parcours passager en escale."
+  },
+  ZG: {
+    code: "ZG",
+    name: "Taxe Aéroportuaire Tchad (NDJ)",
+    category: "Airport/Passenger",
+    description: "Redevance passager perçue sur les vols au départ ou à l'arrivée au Tchad (N'Djamena)."
+  },
+  IB: {
+    code: "IB",
+    name: "Taxe d'Embarquement Internationale",
+    category: "Airport/Passenger",
+    description: "Redevance d'embarquement appliquée aux passagers sur les liaisons internationales."
+  },
+  IP: {
+    code: "IP",
+    name: "Taxe d'Infrastructure Passagers",
+    category: "Infrastructure",
+    description: "Contribution dédiée à l'amélioration des infrastructures d'accueil et d'embarquement."
+  },
+  G6: {
+    code: "G6",
+    name: "Taxe Gouvernementale Aviation",
+    category: "Government/Solidarity",
+    description: "Prélèvement étatique affecté au secteur de l'aviation civile."
+  },
+  I3: {
+    code: "I3",
+    name: "Redevance Contrôle Aérien et Sûreté",
+    category: "Security",
+    description: "Frais réglementaires de sûreté et de contrôle de la circulation aérienne."
   }
 };
+
+export const CUSTOM_IATA_TAXES_STORAGE_KEY = "kp_custom_iata_taxes_v1";
+export const IATA_TAXES_UPDATED_EVENT = "kp-iata-taxes-updated";
+
+let memoryCustomTaxesFallback: Record<string, IataTaxDefinition> = {};
+
+const VALID_CATEGORIES = new Set<IataTaxCategory>([
+  "Security",
+  "Airport/Passenger",
+  "Government/Solidarity",
+  "Airlines Surcharge",
+  "Infrastructure",
+  "Other",
+]);
+
+function normalizeCategory(cat: unknown): IataTaxCategory {
+  if (typeof cat === "string" && VALID_CATEGORIES.has(cat as IataTaxCategory)) {
+    return cat as IataTaxCategory;
+  }
+  return "Other";
+}
+
+export function normalizeTaxCode(code: string): string {
+  return (code || "").toUpperCase().trim().replace(/\s+/g, "");
+}
+
+export function loadCustomIataTaxes(): Record<string, IataTaxDefinition> {
+  try {
+    if (typeof localStorage === "undefined") {
+      return { ...memoryCustomTaxesFallback };
+    }
+    const raw = localStorage.getItem(CUSTOM_IATA_TAXES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, IataTaxDefinition> = {};
+    for (const [k, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!val || typeof val !== "object") continue;
+      const item = val as Partial<IataTaxDefinition>;
+      const code = normalizeTaxCode(item.code || k);
+      if (!code) continue;
+      out[code] = {
+        code,
+        name: String(item.name || code).trim(),
+        category: normalizeCategory(item.category),
+        description: String(item.description || "").trim(),
+      };
+    }
+    memoryCustomTaxesFallback = out;
+    return out;
+  } catch {
+    return { ...memoryCustomTaxesFallback };
+  }
+}
+
+export function saveCustomIataTaxes(map: Record<string, IataTaxDefinition>): void {
+  memoryCustomTaxesFallback = { ...map };
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(CUSTOM_IATA_TAXES_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(new CustomEvent(IATA_TAXES_UPDATED_EVENT));
+  }
+}
+
+export function getCustomIataTaxOverride(code: string): IataTaxDefinition | null {
+  const normalized = normalizeTaxCode(code);
+  if (!normalized) return null;
+  const customMap = loadCustomIataTaxes();
+  return customMap[normalized] || null;
+}
+
+export function hasExactCatalogTaxDefinition(code: string): boolean {
+  const normalized = normalizeTaxCode(code);
+  if (!normalized) return false;
+  const customMap = loadCustomIataTaxes();
+  return Boolean(customMap[normalized] || IATA_TAXES_DICTIONARY[normalized]);
+}
+
+export function upsertIataTaxDefinition(def: IataTaxDefinition): IataTaxDefinition {
+  const code = normalizeTaxCode(def.code);
+  if (!code) {
+    throw new Error("Le code taxe IATA est requis.");
+  }
+  const clean: IataTaxDefinition = {
+    code,
+    name: (def.name || "").trim() || `Taxe ${code}`,
+    category: normalizeCategory(def.category),
+    description: (def.description || "").trim(),
+  };
+  const customMap = loadCustomIataTaxes();
+  customMap[code] = clean;
+  saveCustomIataTaxes(customMap);
+  return clean;
+}
+
+export function deleteOrResetIataTaxDefinition(code: string): void {
+  const normalized = normalizeTaxCode(code);
+  if (!normalized) return;
+  const customMap = loadCustomIataTaxes();
+  if (customMap[normalized]) {
+    delete customMap[normalized];
+    saveCustomIataTaxes(customMap);
+  }
+}
+
+export function getAllIataTaxDefinitions(): CatalogIataTaxEntry[] {
+  const customMap = loadCustomIataTaxes();
+  const allCodes = new Set<string>([
+    ...Object.keys(IATA_TAXES_DICTIONARY),
+    ...Object.keys(customMap),
+  ]);
+
+  return Array.from(allCodes)
+    .map((code) => {
+      const builtIn = IATA_TAXES_DICTIONARY[code];
+      const custom = customMap[code];
+      const active = custom || builtIn;
+      return {
+        ...active,
+        isBuiltIn: Boolean(builtIn),
+        isCustom: !builtIn && Boolean(custom),
+        isModified: Boolean(builtIn && custom),
+      };
+    })
+    .sort((a, b) => a.code.localeCompare(b.code));
+}
 
 /**
  * Fallback generator for unknown IATA codes or customized variations
  */
 export function getIataTaxDefinition(code: string): IataTaxDefinition {
-  const normalized = code.toUpperCase().trim();
+  const normalized = normalizeTaxCode(code);
+  const customMap = loadCustomIataTaxes();
+
+  if (customMap[normalized]) {
+    return customMap[normalized];
+  }
   if (IATA_TAXES_DICTIONARY[normalized]) {
     return IATA_TAXES_DICTIONARY[normalized];
   }
-  
+
   // Custom smart fallbacks for sub-codes or derivatives (e.g., YH2 -> YH)
   const rootCode2 = normalized.substring(0, 2);
   const rootCode3 = normalized.substring(0, 3);
+  if (customMap[rootCode3]) {
+    return {
+      ...customMap[rootCode3],
+      code: normalized
+    };
+  }
   if (IATA_TAXES_DICTIONARY[rootCode3]) {
     return {
       ...IATA_TAXES_DICTIONARY[rootCode3],
+      code: normalized
+    };
+  }
+  if (customMap[rootCode2]) {
+    return {
+      ...customMap[rootCode2],
       code: normalized
     };
   }

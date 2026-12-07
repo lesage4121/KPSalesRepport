@@ -13,6 +13,7 @@ import {
   EmdManagement3DIcon,
   MainMenu3DIcon,
   Manifest3DIcon,
+  RefundProtect3DIcon,
   Schedule3DIcon,
   SidebarToggle3DIcon,
   TicketRevenue3DIcon,
@@ -55,6 +56,11 @@ const BagExcessModule = lazy(() =>
 const TicketRevenueModule = lazy(() =>
   import("../components/flights/TicketRevenueModule").then((m) => ({
     default: m.TicketRevenueModule,
+  }))
+);
+const RefundProtectModule = lazy(() =>
+  import("../components/flights/RefundProtectModule").then((m) => ({
+    default: m.RefundProtectModule,
   }))
 );
 const AgentsModule = lazy(() =>
@@ -122,6 +128,7 @@ type OpsTab =
   | "emd-management"
   | "bag-excess"
   | "ticket-revenue"
+  | "refund-protect"
   | "agents";
 
 const SIDEBAR_COLLAPSE_STORAGE_KEY = "kp_ops_sidebar_collapsed_v1";
@@ -134,6 +141,7 @@ const VALID_MANIFEST_SUBS: ManifestPageTab[] = [
   "ALL_PASSENGERS",
   "AUDIT",
   "RECONCILIATION",
+  "CONNECTION_MATRIX",
 ];
 
 const VALID_BI_LENSES: BiLens[] = [
@@ -178,7 +186,7 @@ export const FlightOperationsPage: React.FC = () => {
   const activeTab: OpsTab =
     rawTab === "schedule"
       ? "schedule"
-      : rawTab === "manifest"
+      : rawTab === "manifest" || rawTab === "hub-connections"
       ? "manifest"
       : rawTab === "emd-management"
       ? "emd-management"
@@ -186,6 +194,8 @@ export const FlightOperationsPage: React.FC = () => {
       ? "bag-excess"
       : rawTab === "ticket-revenue"
       ? "ticket-revenue"
+      : rawTab === "refund-protect"
+      ? "refund-protect"
       : rawTab === "agents"
       ? "agents"
       : "analytics";
@@ -194,6 +204,8 @@ export const FlightOperationsPage: React.FC = () => {
   const manifestSubPage: ManifestPageTab =
     rawSub && VALID_MANIFEST_SUBS.includes(rawSub as ManifestPageTab)
       ? (rawSub as ManifestPageTab)
+      : rawTab === "hub-connections"
+      ? "CONNECTION_MATRIX"
       : "OVERVIEW";
   const agentsSubPage: AgentsSubTab =
     rawSub && VALID_AGENTS_SUBS.includes(rawSub as AgentsSubTab)
@@ -263,6 +275,12 @@ export const FlightOperationsPage: React.FC = () => {
           next.delete("mapfs");
         } else if (nextTab === "ticket-revenue") {
           next.set("tab", "ticket-revenue");
+          next.delete("sub");
+          next.delete("flight");
+          next.delete("lens");
+          next.delete("mapfs");
+        } else if (nextTab === "refund-protect") {
+          next.set("tab", "refund-protect");
           next.delete("sub");
           next.delete("flight");
           next.delete("lens");
@@ -682,7 +700,7 @@ export const FlightOperationsPage: React.FC = () => {
       },
       {
         id: "bag-excess",
-        label: "BAG & EXCESS",
+        label: "Bags",
         subtitle: pick("Audit Bagages & Excédents (PTR*PNR*BT)", "Baggage & Excess Audit (PTR*PNR*BT)"),
         renderIcon: (isActive) => (
           <BagExcess3DIcon active={isActive} className="w-8 h-8 shrink-0" />
@@ -694,6 +712,14 @@ export const FlightOperationsPage: React.FC = () => {
         subtitle: pick("Revenus Billets VCR* & Taxes", "Ticket VCR* Revenue & Taxes"),
         renderIcon: (isActive) => (
           <TicketRevenue3DIcon active={isActive} className="w-8 h-8 shrink-0" />
+        ),
+      },
+      {
+        id: "refund-protect",
+        label: pick("Refund Protect", "Refund Protect"),
+        subtitle: pick("Assurance Annulation EMD", "EMD Cancellation Insurance"),
+        renderIcon: (isActive) => (
+          <RefundProtect3DIcon active={isActive} className="w-8 h-8 shrink-0" />
         ),
       },
       {
@@ -964,6 +990,8 @@ export const FlightOperationsPage: React.FC = () => {
                         onClearTicketDetails={handleClearTicketDetails}
                         emdDetailsMap={emdDetailsMap}
                       />
+                    ) : renderedTab === "refund-protect" ? (
+                      <RefundProtectModule />
                     ) : renderedTab === "agents" ? (
                       <AgentsModule
                         activeSubPage={agentsSubPage}
@@ -991,6 +1019,7 @@ export const FlightOperationsPage: React.FC = () => {
                         selectedFlightId={manifestFlightId}
                         onChangeSelectedFlightId={handleChangeManifestFlightId}
                         onOpenEmdAudit={() => setActiveTab("emd-management")}
+                        savedRecords={savedRecords}
                       />
                     )}
                   </motion.div>

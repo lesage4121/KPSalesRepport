@@ -66,6 +66,7 @@ import { BabyBottleIcon } from "./BabyBottleIcon";
 import { WebCheckinBadge } from "../ui/WebCheckinBadge";
 import { useAgentDirectory } from "../../utils/agentDirectory";
 import { compareChronologicalPointsUtc } from "../../utils/airportTimezones";
+import { resolveCodeshareEquivalence } from "../../utils/codeshareMapping";
 
 interface PassengerDossierDrawerProps {
   passenger: ManifestPassenger | null;
@@ -329,12 +330,16 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
     const inbound = firstLeg?.p.inboundFlight || passenger.inboundFlight;
     if (inbound && inbound.origin && firstLeg) {
       const inOrig = inbound.origin.toUpperCase();
-      const inDest = (firstLeg.f.origin || "").toUpperCase();
+      const inDest = (inbound.destination || firstLeg.f.origin || "").toUpperCase();
       if (inOrig && inDest && inOrig !== inDest && !hasLegPair(inOrig, inDest)) {
+        const ibEq = resolveCodeshareEquivalence(inbound.carrier, inbound.flightNumber);
+        const ibNum = inbound.flightNumber.replace(/^0+/, "") || inbound.flightNumber;
         rawItems.push({
           key: `in-${inbound.carrier}${inbound.flightNumber}-${inOrig}`,
           kind: "INBOUND",
-          flightLabel: `${inbound.carrier} ${inbound.flightNumber.replace(/^0+/, "") || inbound.flightNumber}`,
+          flightLabel: `${inbound.carrier} ${ibNum}${
+            ibEq.operatedEntry ? ` (op. ${ibEq.operatedEntry.operated})` : ""
+          }`,
           origin: inOrig,
           destination: inDest,
           date: inbound.date,
@@ -389,10 +394,14 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
           : rawOutOrig;
       const outDest = outbound.destination.toUpperCase();
       if (outOrig && outDest && outOrig !== outDest && !hasLegPair(outOrig, outDest)) {
+        const obEq = resolveCodeshareEquivalence(outbound.carrier, outbound.flightNumber);
+        const obNum = outbound.flightNumber.replace(/^0+/, "") || outbound.flightNumber;
         rawItems.push({
           key: `out-${outbound.carrier}${outbound.flightNumber}-${outDest}`,
           kind: "OUTBOUND",
-          flightLabel: `${outbound.carrier} ${outbound.flightNumber.replace(/^0+/, "") || outbound.flightNumber}`,
+          flightLabel: `${outbound.carrier} ${obNum}${
+            obEq.operatedEntry ? ` (op. ${obEq.operatedEntry.operated})` : ""
+          }`,
           origin: outOrig,
           destination: outDest,
           date: outbound.date,
@@ -1629,19 +1638,57 @@ export const PassengerDossierDrawer: React.FC<PassengerDossierDrawerProps> = ({
                 <Plane className="w-3.5 h-3.5 text-[#4C2812] dark:text-[#F7BA42]" />
                 {pick("Correspondances Aériennes", "Flight Connections")}
               </div>
-              <div className="border border-[#E6D7C3] dark:border-[#4C2812] bg-white dark:bg-[#28170C] rounded-xl p-3 space-y-1.5 font-mono">
-                {passenger.inboundFlight && (
-                  <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                    <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">{pick("Entrant", "Inbound")} :</span>{" "}
-                    {passenger.inboundFlight.rawLine}
-                  </div>
-                )}
-                {passenger.outboundFlight && (
-                  <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                    <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">{pick("Sortant", "Outbound")} :</span>{" "}
-                    {passenger.outboundFlight.rawLine}
-                  </div>
-                )}
+              <div className="border border-[#E6D7C3] dark:border-[#4C2812] bg-white dark:bg-[#28170C] rounded-xl p-3 space-y-2 font-mono">
+                {passenger.inboundFlight && (() => {
+                  const ib = passenger.inboundFlight;
+                  const ibOrig = (ib.origin || "").trim().toUpperCase();
+                  const ibDest = (ib.destination || flight.origin || "").trim().toUpperCase();
+                  const ibEq = resolveCodeshareEquivalence(ib.carrier, ib.flightNumber);
+                  return (
+                    <div className="text-[#6E472B] dark:text-[#DECAB1] space-y-0.5">
+                      <div>
+                        <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">{pick("Entrant (IB)", "Inbound (IB)")} :</span>{" "}
+                        <span className="font-bold text-[#8C5214] dark:text-[#F7BA42]">
+                          {ib.carrier}
+                          {ib.flightNumber} · {ibOrig || "?"} → {ibDest || "?"}
+                        </span>
+                        {ibEq.operatedEntry && (
+                          <span className="ml-1.5 text-sky-700 dark:text-sky-300 font-semibold">
+                            (op. {ibEq.operatedEntry.operated})
+                          </span>
+                        )}
+                        {ib.date && <span className="ml-1.5">· {ib.date}</span>}
+                        {ib.time && <span className="ml-1.5">· {ib.timeType} {ib.time}</span>}
+                      </div>
+                      <div className="text-[10px] opacity-75">{ib.rawLine}</div>
+                    </div>
+                  );
+                })()}
+                {passenger.outboundFlight && (() => {
+                  const ob = passenger.outboundFlight;
+                  const obOrig = (ob.origin || passenger.destination || "").trim().toUpperCase();
+                  const obDest = (ob.destination || "").trim().toUpperCase();
+                  const obEq = resolveCodeshareEquivalence(ob.carrier, ob.flightNumber);
+                  return (
+                    <div className="text-[#6E472B] dark:text-[#DECAB1] space-y-0.5">
+                      <div>
+                        <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">{pick("Sortant (OB)", "Outbound (OB)")} :</span>{" "}
+                        <span className="font-bold text-[#8C5214] dark:text-[#F7BA42]">
+                          {ob.carrier}
+                          {ob.flightNumber} · {obOrig || "?"} → {obDest || "?"}
+                        </span>
+                        {obEq.operatedEntry && (
+                          <span className="ml-1.5 text-sky-700 dark:text-sky-300 font-semibold">
+                            (op. {obEq.operatedEntry.operated})
+                          </span>
+                        )}
+                        {ob.date && <span className="ml-1.5">· {ob.date}</span>}
+                        {ob.time && <span className="ml-1.5">· {ob.timeType} {ob.time}</span>}
+                      </div>
+                      <div className="text-[10px] opacity-75">{ob.rawLine}</div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}

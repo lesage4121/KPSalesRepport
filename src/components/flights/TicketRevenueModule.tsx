@@ -6,6 +6,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
+  BookOpen,
   Building2,
   Calendar,
   Check,
@@ -79,6 +80,12 @@ import { Donut3DChart } from "../ui/Donut3DChart";
 import { ExpandableChartCard } from "../ui/ExpandableChartCard";
 import { TablePagination } from "../ui/TablePagination";
 import { XofRatesPopover } from "./XofRatesPopover";
+import { IataTaxCatalogModal } from "./IataTaxCatalogModal";
+import {
+  IATA_TAXES_UPDATED_EVENT,
+  hasExactCatalogTaxDefinition,
+  normalizeTaxCode,
+} from "../../iata_taxes";
 import { useAgentDirectory } from "../../utils/agentDirectory";
 
 interface TicketRevenueModuleProps {
@@ -144,6 +151,9 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
 
   const [pieDimension, setPieDimension] = useState<TicketPieDimension>("MIX");
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
+  const [showTaxCatalogModal, setShowTaxCatalogModal] = useState<boolean>(false);
+  const [taxCatalogInitialCode, setTaxCatalogInitialCode] = useState<string | null>(null);
+  const [taxCatalogVersion, setTaxCatalogVersion] = useState<number>(0);
   const [copiedTicketNum, setCopiedTicketNum] = useState<string | null>(null);
   const [copiedCmds, setCopiedCmds] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<{
@@ -156,11 +166,14 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
   useEffect(() => {
     const syncRates = () => setXofRates(loadXofRates());
     const syncCur = () => setDisplayCurrency(loadDisplayCurrency());
+    const syncTaxes = () => setTaxCatalogVersion((v) => v + 1);
     window.addEventListener("kp-xof-rates-updated", syncRates);
     window.addEventListener("kp-display-currency-updated", syncCur);
+    window.addEventListener(IATA_TAXES_UPDATED_EVENT, syncTaxes);
     return () => {
       window.removeEventListener("kp-xof-rates-updated", syncRates);
       window.removeEventListener("kp-display-currency-updated", syncCur);
+      window.removeEventListener(IATA_TAXES_UPDATED_EVENT, syncTaxes);
     };
   }, []);
 
@@ -318,33 +331,58 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
     return Array.from(set).sort();
   }, [ticketDetailsMap, emdDetailsMap]);
 
-  const analysis = useMemo(
-    () =>
-      analyzeTicketsAndRevenue({
-        scopedFlightEntries,
-        ticketDetailsMap,
-        emdDetailsMap,
-        targetCurrency: displayCurrency,
-        rates: xofRates,
-        includeYrInCompanyRevenue: includeYrInRevenue,
-        language: langCode,
-        filterOrigin: selectedOrigin,
-        filterFlight: selectedFlight,
-        allowedDatesSet,
-      }),
-    [
+  const analysis = useMemo(() => {
+    void taxCatalogVersion;
+    return analyzeTicketsAndRevenue({
       scopedFlightEntries,
       ticketDetailsMap,
       emdDetailsMap,
-      displayCurrency,
-      xofRates,
-      includeYrInRevenue,
-      langCode,
-      selectedOrigin,
-      selectedFlight,
+      targetCurrency: displayCurrency,
+      rates: xofRates,
+      includeYrInCompanyRevenue: includeYrInRevenue,
+      language: langCode,
+      filterOrigin: selectedOrigin,
+      filterFlight: selectedFlight,
       allowedDatesSet,
-    ]
-  );
+    });
+  }, [
+    scopedFlightEntries,
+    ticketDetailsMap,
+    emdDetailsMap,
+    displayCurrency,
+    xofRates,
+    includeYrInRevenue,
+    langCode,
+    selectedOrigin,
+    selectedFlight,
+    allowedDatesSet,
+    taxCatalogVersion,
+  ]);
+
+  const observedVcrTaxCodes = useMemo(() => {
+    const codes = new Set<string>();
+    for (const v of Object.values(ticketDetailsMap) as TicketVcrDetail[]) {
+      for (const t of v.taxes) {
+        const clean = normalizeTaxCode(t.code);
+        if (clean) codes.add(clean);
+      }
+    }
+    for (const row of analysis.taxBreakdownRows) {
+      const clean = normalizeTaxCode(row.code);
+      if (clean) codes.add(clean);
+    }
+    return Array.from(codes).sort();
+  }, [ticketDetailsMap, analysis.taxBreakdownRows]);
+
+  const uncataloguedTaxesCount = useMemo(() => {
+    void taxCatalogVersion;
+    return observedVcrTaxCodes.filter((c) => !hasExactCatalogTaxDefinition(c)).length;
+  }, [observedVcrTaxCodes, taxCatalogVersion]);
+
+  const openTaxCatalog = (focusCode: string | null = null) => {
+    setTaxCatalogInitialCode(focusCode);
+    setShowTaxCatalogModal(true);
+  };
 
   const filterOptions = useMemo(() => {
     const flightsSet = new Set<string>();
@@ -496,8 +534,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
     setFeedbackMessage({
       type: "success",
       text: pick(
-        `${totalCommands} commande(s) WINCMD("VCR*numerobillet") exportée(s) en ${filesCount} fichier(s) (max 1000/fichier).`,
-        `${totalCommands} WINCMD("VCR*ticket") command(s) exported across ${filesCount} file(s) (max 1000/file).`
+        `${totalCommands} commande(s) WINCMD("PTRVCR*numerobillet") exportée(s) en ${filesCount} fichier(s) (max 1000/fichier).`,
+        `${totalCommands} WINCMD("PTRVCR*ticket") command(s) exported across ${filesCount} file(s) (max 1000/file).`
       ),
     });
   };
@@ -642,6 +680,24 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
           {/* Right Toolbar */}
           <div className="flex flex-wrap items-center gap-2">
             <XofRatesPopover currenciesInUse={currenciesInUse} theme="warm" />
+
+            <button
+              type="button"
+              onClick={() => openTaxCatalog(null)}
+              className="px-3.5 py-2 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#E89C1D]/15 text-[#4C2812] dark:text-[#F7BA42] font-bold text-xs inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+              title={pick(
+                "Consulter, éditer ou ajouter des taxes et leurs explications",
+                "View, edit or add IATA tax explanations"
+              )}
+            >
+              <BookOpen className="w-3.5 h-3.5 text-[#E89C1D]" />
+              <span>{pick("Liste des Taxes", "Tax Directory")}</span>
+              {uncataloguedTaxesCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-[#1F1209] text-[10px] font-black leading-none">
+                  +{uncataloguedTaxesCount}
+                </span>
+              )}
+            </button>
 
             <button
               type="button"
@@ -1783,22 +1839,32 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() =>
-                  exportTicketTaxesReportToPDF({
-                    taxRows: analysis.taxBreakdownRows,
-                    scopeLabel,
-                    currency: displayCurrency,
-                    language: langCode,
-                  })
-                }
-                disabled={analysis.taxBreakdownRows.length === 0}
-                className="px-3 py-1.5 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-              >
-                <FileText className="w-3.5 h-3.5" />
-                <span>{pick("Exporter Rapport Taxes PDF", "Export Taxes PDF")}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openTaxCatalog(null)}
+                  className="px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#1F1209] hover:bg-[#E89C1D]/15 text-[#4C2812] dark:text-[#F7BA42] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-[#E89C1D]" />
+                  <span>{pick("Liste & Édition Taxes", "Tax List & Editor")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportTicketTaxesReportToPDF({
+                      taxRows: analysis.taxBreakdownRows,
+                      scopeLabel,
+                      currency: displayCurrency,
+                      language: langCode,
+                    })
+                  }
+                  disabled={analysis.taxBreakdownRows.length === 0}
+                  className="px-3 py-1.5 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>{pick("Exporter Rapport Taxes PDF", "Export Taxes PDF")}</span>
+                </button>
+              </div>
             </div>
 
             {analysis.taxBreakdownRows.length === 0 ? (
@@ -1850,7 +1916,17 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                         }
                       >
                         <td className="py-2.5 pl-5 pr-3 font-black text-[#4C2812] dark:text-[#F7BA42]">
-                          {tx.code}
+                          <button
+                            type="button"
+                            onClick={() => openTaxCatalog(tx.code)}
+                            title={pick(
+                              `Voir ou modifier l'explication de ${tx.code}`,
+                              `View or edit explanation for ${tx.code}`
+                            )}
+                            className="hover:underline decoration-[#E89C1D] underline-offset-2 cursor-pointer"
+                          >
+                            {tx.code}
+                          </button>
                         </td>
                         <td className="py-2.5 px-3 font-sans">
                           {tx.category === "COMPANY_YQ" ? (
@@ -2478,13 +2554,19 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                           </div>
                           <div className="flex flex-wrap gap-1.5">
                             {yqTaxes.map((t, i) => (
-                              <span
+                              <button
                                 key={i}
-                                className="px-2 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-200 text-[11px] font-bold"
+                                type="button"
+                                onClick={() => openTaxCatalog(t.code)}
+                                title={pick(
+                                  `Voir ou éditer l'explication de ${t.code}`,
+                                  `View or edit explanation for ${t.code}`
+                                )}
+                                className="px-2 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 hover:ring-1 hover:ring-emerald-500 text-emerald-900 dark:text-emerald-200 text-[11px] font-bold cursor-pointer transition"
                               >
                                 {t.isPaidPreviously ? "PD " : ""}
                                 {t.code}: {t.rawAmount} {t.currency}
-                              </span>
+                              </button>
                             ))}
                           </div>
                         </div>
@@ -2497,13 +2579,19 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                           </div>
                           <div className="flex flex-wrap gap-1.5">
                             {yrTaxes.map((t, i) => (
-                              <span
+                              <button
                                 key={i}
-                                className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 text-[11px] font-bold"
+                                type="button"
+                                onClick={() => openTaxCatalog(t.code)}
+                                title={pick(
+                                  `Voir ou éditer l'explication de ${t.code}`,
+                                  `View or edit explanation for ${t.code}`
+                                )}
+                                className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/60 hover:ring-1 hover:ring-amber-500 text-amber-900 dark:text-amber-200 text-[11px] font-bold cursor-pointer transition"
                               >
                                 {t.isPaidPreviously ? "PD " : ""}
                                 {t.code}: {t.rawAmount} {t.currency}
-                              </span>
+                              </button>
                             ))}
                           </div>
                         </div>
@@ -2519,14 +2607,20 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                           </div>
                           <div className="flex flex-wrap gap-1.5">
                             {payableTaxes.map((t, i) => (
-                              <span
+                              <button
                                 key={i}
-                                className="px-2 py-1 rounded-lg bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] text-[#321B0A] dark:text-[#FAF7F2] text-[11px]"
+                                type="button"
+                                onClick={() => openTaxCatalog(t.code)}
+                                title={pick(
+                                  `Voir ou éditer l'explication de ${t.code}`,
+                                  `View or edit explanation for ${t.code}`
+                                )}
+                                className="px-2 py-1 rounded-lg bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] hover:border-[#E89C1D] text-[#321B0A] dark:text-[#FAF7F2] text-[11px] cursor-pointer transition"
                               >
                                 {t.isPaidPreviously ? "PD " : ""}
                                 <strong>{t.code}</strong>: {t.rawAmount}{" "}
                                 {t.currency}
-                              </span>
+                              </button>
                             ))}
                           </div>
                         </div>
@@ -2633,6 +2727,16 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
           </div>
         );
       })()}
+      <IataTaxCatalogModal
+        isOpen={showTaxCatalogModal}
+        onClose={() => {
+          setShowTaxCatalogModal(false);
+          setTaxCatalogInitialCode(null);
+        }}
+        observedTaxCodes={observedVcrTaxCodes}
+        initialFocusCode={taxCatalogInitialCode}
+        onCatalogUpdated={() => setTaxCatalogVersion((v) => v + 1)}
+      />
     </div>
   );
 };

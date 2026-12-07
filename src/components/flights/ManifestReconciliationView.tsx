@@ -36,6 +36,7 @@ import {
 } from "./ScheduleImportProgress";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { useLanguage } from "../../context/LanguageContext";
+import { resolveCodeshareEquivalence } from "../../utils/codeshareMapping";
 
 export interface ManifestReconciliationViewProps {
   manifestData: ManifestParseResult;
@@ -125,19 +126,22 @@ export const ManifestReconciliationView: React.FC<
 
     if (!searchTerm.trim()) return base;
     const q = searchTerm.toLowerCase().trim();
-    return base.filter((i) =>
-      [
+    const qCompact = q.replace(/\s+/g, "");
+    return base.filter((i) => {
+      const csTokens = resolveCodeshareEquivalence("KP", i.flightNumber).searchTokens;
+      const text = [
         i.flightNumber,
         i.origin,
         i.destination,
         i.scheduledDate || "",
         i.manifestDate || "",
         i.wincmdMissing || "",
+        ...csTokens,
       ]
         .join(" ")
-        .toLowerCase()
-        .includes(q)
-    );
+        .toLowerCase();
+      return text.includes(q) || text.replace(/\s+/g, "").includes(qCompact);
+    });
   }, [reconciliation, statusFilter, searchTerm]);
 
   if ((!scheduleData && storedScheduleSegments.length === 0) || !reconciliation) {
@@ -510,7 +514,17 @@ export const ManifestReconciliationView: React.FC<
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E6D7C3]/70 dark:divide-[#4C2812]/70">
-                {filteredItems.map((item, idx) => (
+                {filteredItems.map((item, idx) => {
+                  const csEq = resolveCodeshareEquivalence("KP", item.flightNumber);
+                  const partnerAliases =
+                    item.status !== "CODESHARE_INFO"
+                      ? csEq.marketedEntries.map((m) => m.marketed)
+                      : [];
+                  const operatedBy =
+                    item.status === "CODESHARE_INFO"
+                      ? csEq.operatedEntry?.operated || null
+                      : null;
+                  return (
                   <tr
                     key={item.id}
                     className={`transition-colors ${
@@ -546,19 +560,33 @@ export const ManifestReconciliationView: React.FC<
                         </span>
                       )}
                       {item.status === "CODESHARE_INFO" && (
-                        <span className="text-[#6E472B] dark:text-[#DECAB1] font-medium">
-                          {pick("Codeshare (Informatif)", "Codeshare (Info)")}
-                        </span>
+                        <div>
+                          <span className="text-[#6E472B] dark:text-[#DECAB1] font-medium">
+                            {pick("Codeshare (Informatif)", "Codeshare (Info)")}
+                          </span>
+                          {operatedBy && (
+                            <div className="text-[11px] font-mono font-bold text-sky-700 dark:text-sky-300 mt-0.5">
+                              {pick("Opéré par", "Operated by")} {operatedBy}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </td>
 
                     <td className="py-3 px-3 font-mono font-bold text-[#321B0A] dark:text-[#FAF7F2] whitespace-nowrap">
-                      KP {item.flightNumber} ·{" "}
-                      <span className="text-[#6E472B] dark:text-[#DECAB1]">
-                        {item.scheduledDate || item.manifestDate || "—"}
-                      </span>{" "}
-                      · {pick("Départ", "Dep.")}{" "}
-                      <span className="text-[#8C5214] dark:text-[#F7BA42]">{item.origin}</span>
+                      <div>
+                        KP {item.flightNumber} ·{" "}
+                        <span className="text-[#6E472B] dark:text-[#DECAB1]">
+                          {item.scheduledDate || item.manifestDate || "—"}
+                        </span>{" "}
+                        · {pick("Départ", "Dep.")}{" "}
+                        <span className="text-[#8C5214] dark:text-[#F7BA42]">{item.origin}</span>
+                      </div>
+                      {partnerAliases.length > 0 && (
+                        <div className="text-[10px] font-semibold text-[#6E472B] dark:text-[#DECAB1] mt-0.5">
+                          Codeshare : {partnerAliases.join(" · ")}
+                        </div>
+                      )}
                     </td>
 
                     <td className="py-3 px-3 font-mono text-[#6E472B] dark:text-[#DECAB1] tabular-nums whitespace-nowrap">
@@ -661,7 +689,8 @@ export const ManifestReconciliationView: React.FC<
                       )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
