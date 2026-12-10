@@ -10,6 +10,7 @@ import {
   EmdMonetaryValue,
   ManifestAncillaryItem,
   ManifestFlight,
+  TktDocumentRow,
 } from "../types";
 import { downloadAnsiFile } from "./flightParser";
 import { getDcsFlightDateSortOrder, normalizeDcsFlightDate } from "./manifestParser";
@@ -101,13 +102,145 @@ export interface EmdUsageMatchFlight {
   extractedYear?: string;
   origin: string;
   destination: string;
+  ticketNumber?: string;
   ticketDate?: string;
   ticketStatus?: string;
+  infantTicketNumber?: string;
+  infantTicketStatus?: string;
+  passengerTraveled: boolean;
 }
 
 export interface TicketUsageIndex {
   byTicket: Map<string, EmdUsageMatchFlight[]>;
   byEmd: Map<string, EmdUsageMatchFlight[]>;
+}
+
+export function isAssociatedTicketStatusUsed(rawStatus?: string): boolean {
+  const s = (rawStatus || "").trim().toUpperCase();
+  if (!s) return false;
+  return (
+    s === "USED" ||
+    s === "U" ||
+    s === "F" ||
+    s === "FLOWN" ||
+    s === "USED/FLOWN"
+  );
+}
+
+export function isManualWemdDetail(detail?: EmdDocumentDetail): boolean {
+  if (!detail) return false;
+  if (
+    detail.dataSource === "MANUAL_WEMD" ||
+    detail.dataSource === "MANUAL_WEMD+TKTDOCUMENT"
+  ) {
+    return true;
+  }
+  if (detail.dataSource === "TKTDOCUMENT_DB") {
+    return false;
+  }
+  // Pre-existing W*EMD entries saved without explicit dataSource have no tktDocument
+  return !detail.tktDocument;
+}
+
+function getCandidateTicketStatusForEmd(
+  cand: EmdUsageMatchFlight,
+  linkedTickets: string[]
+): string | undefined {
+  if (
+    cand.infantTicketNumber &&
+    linkedTickets.includes(cand.infantTicketNumber) &&
+    (!cand.ticketNumber || cand.infantTicketNumber !== cand.ticketNumber)
+  ) {
+    return cand.infantTicketStatus;
+  }
+  return cand.ticketStatus;
+}
+
+export function collectEmdMatchCandidates(
+  emdNumber: string,
+  linkedTickets: string[],
+  index?: TicketUsageIndex
+): EmdUsageMatchFlight[] {
+  if (!index) return [];
+  const candidates: EmdUsageMatchFlight[] = [];
+  const seenKeys = new Set<string>();
+  const addCandidate = (list?: EmdUsageMatchFlight[]) => {
+    if (!list) return;
+    for (const item of list) {
+      const k = `${item.flightId}|${item.destination}|${item.ticketNumber || ""}|${
+        item.infantTicketNumber || ""
+      }`;
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        candidates.push(item);
+      }
+    }
+  };
+
+  for (const rawTkt of linkedTickets) {
+    const cleanTkt = normalizeBaseTicketNumber(rawTkt);
+    if (cleanTkt) addCandidate(index.byTicket.get(cleanTkt));
+  }
+  const cleanEmd = normalizeEmdNumber(emdNumber);
+  if (cleanEmd) addCandidate(index.byEmd.get(cleanEmd));
+
+  return candidates;
+}
+
+export function resolveDefaultEmdStatusFromUsage(
+  emdNumber: string,
+  linkedTickets: string[],
+  index?: TicketUsageIndex,
+  couponRoute?: string
+): { isUsed: boolean; statusCode: string; linkedTicketNumber: string } {
+  const normalizedLinked = linkedTickets
+    .map((t) => normalizeBaseTicketNumber(t))
+    .filter(Boolean);
+  const candidates = collectEmdMatchCandidates(emdNumber, normalizedLinked, index);
+
+  const firstLinkedFromIndex =
+    normalizedLinked[0] ||
+    candidates.find((c) => c.ticketNumber)?.ticketNumber ||
+    "";
+
+  if (candidates.length === 0) {
+    return {
+      isUsed: false,
+      statusCode: "OPEN",
+      linkedTicketNumber: firstLinkedFromIndex,
+    };
+  }
+
+  const cleanRoute = (couponRoute || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z]/g, "");
+  const routeMatches =
+    cleanRoute.length === 6
+      ? candidates.filter(
+          (c) =>
+            `${(c.origin || "").toUpperCase()}${(
+              c.destination || ""
+            ).toUpperCase()}` === cleanRoute
+        )
+      : candidates;
+
+  const pool =
+    cleanRoute.length === 6
+      ? routeMatches
+      : candidates;
+
+  const hasTraveledAndUsed = pool.some((cand) => {
+    if (!cand.passengerTraveled) return false;
+    const tktStatus = getCandidateTicketStatusForEmd(cand, normalizedLinked);
+    return isAssociatedTicketStatusUsed(tktStatus);
+  });
+
+  return {
+    isUsed: hasTraveledAndUsed,
+    statusCode: hasTraveledAndUsed ? "USED" : "OPEN",
+    linkedTicketNumber: firstLinkedFromIndex,
+  };
 }
 
 export function buildTicketUsageIndex(
@@ -123,7 +256,15 @@ export function buildTicketUsageIndex(
   ) => {
     if (!key) return;
     const arr = map.get(key) || [];
-    if (!arr.some((x) => x.flightId === entry.flightId && x.destination === entry.destination)) {
+    if (
+      !arr.some(
+        (x) =>
+          x.flightId === entry.flightId &&
+          x.destination === entry.destination &&
+          (x.ticketNumber || "") === (entry.ticketNumber || "") &&
+          (x.infantTicketNumber || "") === (entry.infantTicketNumber || "")
+      )
+    ) {
       arr.push(entry);
       map.set(key, arr);
     }
@@ -132,6 +273,10 @@ export function buildTicketUsageIndex(
   for (const flight of flights) {
     const flightLabel = `${flight.airline} ${flight.flightNumber}`;
     for (const pax of flight.passengers) {
+      const tkt = normalizeBaseTicketNumber(
+        pax.ticket?.ticketNumber || pax.ticket?.paperTicketNumber
+      );
+      const infTkt = normalizeBaseTicketNumber(pax.infant?.ticket?.ticketNumber);
       const baseEntry: EmdUsageMatchFlight = {
         flightId: flight.id,
         flightLabel,
@@ -139,15 +284,14 @@ export function buildTicketUsageIndex(
         extractedYear: flight.extractedYear,
         origin: flight.origin,
         destination: pax.destination || flight.primaryDestination,
+        ticketNumber: tkt || undefined,
         ticketDate: pax.ticket?.date,
         ticketStatus: pax.ticket?.status,
+        infantTicketNumber: infTkt || undefined,
+        infantTicketStatus: pax.infant?.ticket?.status,
+        passengerTraveled: !pax.isOffloadedOrNoSeat,
       };
-      const tkt = normalizeBaseTicketNumber(
-        pax.ticket?.ticketNumber || pax.ticket?.paperTicketNumber
-      );
       if (tkt) pushUnique(byTicket, tkt, baseEntry);
-
-      const infTkt = normalizeBaseTicketNumber(pax.infant?.ticket?.ticketNumber);
       if (infTkt) pushUnique(byTicket, infTkt, baseEntry);
 
       for (const rawEmd of pax.emdNumbers || []) {
@@ -206,34 +350,65 @@ export function resolveEmdUsageInfo(
   detail: EmdDocumentDetail,
   index?: TicketUsageIndex
 ): EmdUsageResolution {
-  const badge = getEmdStatusBadge(detail);
-  const linkedTicketNumber = getEmdLinkedTicketNumber(detail);
+  const rawBadge = getEmdStatusBadge(detail);
+  const linkedTickets = Array.from(
+    new Set(
+      [
+        detail.issuedInConnectionWith,
+        ...(detail.coupons || []).map((c) => c.inConnectionWithDocument),
+      ]
+        .map((t) => normalizeBaseTicketNumber(t))
+        .filter(Boolean)
+    )
+  );
   const issueMeta = parseDcsDateMeta(detail.dateOfIssue);
 
-  const candidates: EmdUsageMatchFlight[] = [];
-  const seenKeys = new Set<string>();
-  const addCandidate = (list?: EmdUsageMatchFlight[]) => {
-    if (!list) return;
-    for (const item of list) {
-      const k = `${item.flightId}|${item.destination}`;
-      if (!seenKeys.has(k)) {
-        seenKeys.add(k);
-        candidates.push(item);
-      }
-    }
-  };
+  const candidates = collectEmdMatchCandidates(
+    detail.emdNumber,
+    linkedTickets,
+    index
+  );
+  const linkedTicketNumber =
+    getEmdLinkedTicketNumber(detail) ||
+    candidates.find((c) => c.ticketNumber)?.ticketNumber ||
+    "";
 
-  if (index) {
-    // 1. Direct ticket linkage (most faithful to "chaque EMD est lié à un billet et sa date d'utilisation est liée à celle du billet")
-    for (const cpn of detail.coupons || []) {
-      const cTkt = normalizeBaseTicketNumber(cpn.inConnectionWithDocument);
-      if (cTkt) addCandidate(index.byTicket.get(cTkt));
+  // Manual W*EMD details ALWAYS use the status reported in those W*EMD details.
+  // Non-manual details (e.g. TktDocuments) use passenger travel + associated ticket USED status.
+  let effectiveBadge = rawBadge;
+  if (!isManualWemdDetail(detail) && index) {
+    const coupons = detail.coupons || [];
+    if (coupons.length > 0) {
+      const couponStatuses = coupons.map((c) => {
+        const cTickets = c.inConnectionWithDocument
+          ? [c.inConnectionWithDocument, ...linkedTickets]
+          : linkedTickets;
+        return resolveDefaultEmdStatusFromUsage(
+          detail.emdNumber,
+          cTickets,
+          index,
+          c.route
+        ).statusCode;
+      });
+      const usedCount = couponStatuses.filter((s) => s === "USED").length;
+      if (usedCount === couponStatuses.length) {
+        effectiveBadge = { code: "USED", isUsed: true };
+      } else if (usedCount > 0) {
+        effectiveBadge = { code: "USED (PART)", isUsed: true };
+      } else {
+        effectiveBadge = { code: "OPEN", isUsed: false };
+      }
+    } else {
+      const fallback = resolveDefaultEmdStatusFromUsage(
+        detail.emdNumber,
+        linkedTickets,
+        index
+      );
+      effectiveBadge = {
+        code: fallback.statusCode,
+        isUsed: fallback.isUsed,
+      };
     }
-    if (linkedTicketNumber) {
-      addCandidate(index.byTicket.get(linkedTicketNumber));
-    }
-    // 2. Fallback/supplement via EMD number found in manifest flight
-    addCandidate(index.byEmd.get(normalizeEmdNumber(detail.emdNumber)));
   }
 
   // Pick candidate matching coupon route (prioritizing USED coupons), else first chronological candidate
@@ -254,7 +429,14 @@ export function resolveEmdUsageInfo(
     matchedFlight =
       candidates.find((c) => usedCouponRoutes.has(`${c.origin}${c.destination}`)) ||
       candidates.find((c) => allCouponRoutes.has(`${c.origin}${c.destination}`)) ||
-      candidates.find((c) => (c.ticketStatus || "").toUpperCase() === "USED") ||
+      candidates.find(
+        (c) =>
+          c.passengerTraveled &&
+          isAssociatedTicketStatusUsed(
+            getCandidateTicketStatusForEmd(c, linkedTickets)
+          )
+      ) ||
+      candidates.find((c) => isAssociatedTicketStatusUsed(c.ticketStatus)) ||
       candidates[0];
   }
 
@@ -263,8 +445,8 @@ export function resolveEmdUsageInfo(
     const meta = parseDcsDateMeta(flightDateRaw, matchedFlight.extractedYear);
     if (meta.dateKey !== "N/D") {
       return {
-        isUsed: badge.isUsed,
-        statusCode: badge.code,
+        isUsed: effectiveBadge.isUsed,
+        statusCode: effectiveBadge.code,
         linkedTicketNumber,
         issueDateKey: issueMeta.dateKey,
         issueDateSortOrder: issueMeta.sortOrder,
@@ -278,8 +460,8 @@ export function resolveEmdUsageInfo(
   }
 
   return {
-    isUsed: badge.isUsed,
-    statusCode: badge.code,
+    isUsed: effectiveBadge.isUsed,
+    statusCode: effectiveBadge.code,
     linkedTicketNumber,
     issueDateKey: issueMeta.dateKey,
     issueDateSortOrder: issueMeta.sortOrder,
@@ -553,7 +735,9 @@ export interface EmdBaggagePieceBreakdown {
 export function classifyEmdBaggagePieces(
   detail: EmdDocumentDetail
 ): EmdBaggagePieceBreakdown {
-  const isBaggageReason = /BAGGAGE/i.test(detail.reasonForIssuance || "");
+  const emdRfiCode = (detail.tktDocument?.emd_rfi_code || "").trim().toUpperCase();
+  const isBaggageReason =
+    emdRfiCode === "C" || /BAGGAGE/i.test(detail.reasonForIssuance || "");
   const isInFlightReason = /IN-FLIGHT|UPGRADE/i.test(
     detail.reasonForIssuance || ""
   );
@@ -1616,6 +1800,7 @@ function parseSingleWemdBlock(blockLines: string[]): EmdDocumentDetail | null {
     issuedInConnectionWith,
     updatedAt: new Date().toISOString(),
     wincmd: generateEmdWincmdCommand(emdNumber),
+    dataSource: "MANUAL_WEMD",
   };
 }
 
@@ -1727,3 +1912,686 @@ export function clearStoredEmdDetails(): void {
     // Ignore
   }
 }
+
+const MONTH_NAMES_EN = [
+  "JAN",
+  "FEB",
+  "MAR",
+  "APR",
+  "MAY",
+  "JUN",
+  "JUL",
+  "AUG",
+  "SEP",
+  "OCT",
+  "NOV",
+  "DEC",
+];
+
+export function formatTktDocDateToSabre(raw?: string): string | undefined {
+  const clean = (raw || "").trim().toUpperCase();
+  if (!clean) return undefined;
+  if (/^\d{1,2}[A-Z]{3}(\d{2,4})?$/.test(clean)) {
+    const m = clean.match(/^(\d{1,2})([A-Z]{3})(\d{2,4})?$/);
+    if (m) {
+      const yr = m[3] ? (m[3].length === 4 ? m[3].slice(2) : m[3]) : "";
+      return `${m[1].padStart(2, "0")}${m[2]}${yr}`;
+    }
+    return clean;
+  }
+  const iso = clean.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) {
+    const yr2 = iso[1].slice(2);
+    const moIdx = parseInt(iso[2], 10) - 1;
+    const dy = iso[3].padStart(2, "0");
+    if (moIdx >= 0 && moIdx < 12) {
+      return `${dy}${MONTH_NAMES_EN[moIdx]}${yr2}`;
+    }
+  }
+  const compact = clean.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (compact) {
+    const yr2 = compact[1].slice(2);
+    const moIdx = parseInt(compact[2], 10) - 1;
+    const dy = compact[3];
+    if (moIdx >= 0 && moIdx < 12) {
+      return `${dy}${MONTH_NAMES_EN[moIdx]}${yr2}`;
+    }
+  }
+  return clean;
+}
+
+function parseTktDocMonetaryValue(
+  currency?: string,
+  amountStr?: string
+): EmdMonetaryValue | undefined {
+  const cur = (currency || "").trim().toUpperCase();
+  const rawAmt = (amountStr || "").trim();
+  if (!rawAmt) return undefined;
+  const num = parseFloat(rawAmt.replace(/,/g, ""));
+  if (!Number.isFinite(num)) return undefined;
+  if (!cur && num === 0) return undefined;
+  return {
+    currency: cur || "XOF",
+    amount: num,
+    rawAmount: rawAmt,
+  };
+}
+
+function pickBestPositiveMonetaryValue(
+  candidates: Array<EmdMonetaryValue | undefined>
+): EmdMonetaryValue | undefined {
+  let firstDefined: EmdMonetaryValue | undefined;
+  for (const cand of candidates) {
+    if (!cand) continue;
+    if (!firstDefined) firstDefined = cand;
+    if (cand.amount > 0) return cand;
+  }
+  return firstDefined;
+}
+
+export function mapTktDocStatusToCouponStatus(
+  docStatusCode?: string,
+  consumedAtIssue?: string,
+  voucherRefundInd?: string
+): string {
+  const s = (docStatusCode || "").trim().toUpperCase();
+  const consumed = (consumedAtIssue || "").trim().toUpperCase() === "Y";
+  const vouchRefund = (voucherRefundInd || "").trim().toUpperCase() === "Y";
+  if (["U", "USED", "F", "FLOWN", "USED/FLOWN", "C"].includes(s)) return "USED";
+  if (["V", "VOID"].includes(s)) return "VOID";
+  if (["E", "EXCH", "EXCHANGED"].includes(s)) return "EXCH";
+  if (["R", "RFND", "REFUNDED"].includes(s) || (vouchRefund && !s)) return "RFND";
+  if (consumed) return "USED";
+  if (vouchRefund) return "RFND";
+  if (["O", "OPEN", "A", "OK", "I", "ISSUED"].includes(s)) return "OPEN";
+  return s || "OPEN";
+}
+
+function mapTktDocEmdTypeToAssociationStatus(emdType?: string): string | undefined {
+  const clean = (emdType || "").trim().toUpperCase();
+  if (clean === "A") return "ASSOCIATED";
+  if (clean === "S") return "STAND-ALONE";
+  return clean || undefined;
+}
+
+function normalizeTktDocFopMethodCode(token: string): string {
+  const upper = token.trim().toUpperCase();
+  if (!upper) return "";
+  if (upper === "CASH" || upper === "CA") return "CA";
+  if (upper.startsWith("VI")) return "VI";
+  if (upper.startsWith("MC")) return "MC";
+  if (upper.startsWith("AX")) return "AX";
+  if (upper === "CREDIT" || upper === "CARD" || upper === "CC") return "CC";
+  if (upper === "CHECK" || upper === "CHEQUE" || upper === "CK") return "CK";
+  return upper.slice(0, 2);
+}
+
+function parseTktDocFopEntries(
+  rawFop?: string
+): { fopEntries: EmdFopEntry[]; fopSummary: string } {
+  const clean = (rawFop || "").trim().toUpperCase();
+  if (!clean) return { fopEntries: [], fopSummary: "" };
+  const parts = clean
+    .split(/[\/,;]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const fopEntries: EmdFopEntry[] = parts.map((p) => {
+    const tokens = p.split(/\s+/).filter(Boolean);
+    const methodDetails = tokens[0] || p;
+    const methodCode = normalizeTktDocFopMethodCode(methodDetails);
+    const trailing = tokens.length > 1 ? tokens[tokens.length - 1] : undefined;
+    const amount = trailing && /^[\d.,]+$/.test(trailing) ? trailing : undefined;
+    return {
+      methodCode,
+      methodDetails,
+      amount,
+      raw: p,
+    };
+  });
+  return { fopEntries, fopSummary: clean };
+}
+
+export interface EmdRfiCodeInfo {
+  code: string;
+  title: string;
+  description: string;
+}
+
+export const EMD_RFI_CODE_DESCRIPTIONS: Record<
+  string,
+  { title: string; description: string }
+> = {
+  A: {
+    title: "Air Transport",
+    description:
+      "Air Transport - to be used for all air transportation related sub-codes which include, but not limited to Charter, Involuntary Downgrading and Upgrading",
+  },
+  B: {
+    title: "Surface Transportation/Non Air Services",
+    description:
+      "Surface Transportation/Non Air Services - to be used for all surface transportation/non air services related sub-codes which include, but not limited to, Bus and Car Hire.",
+  },
+  C: {
+    title: "Baggage",
+    description:
+      "Baggage - to be used for all baggage related sub-codes which include, but not limited to, Angling Equipment and Biking Equipment",
+  },
+  D: {
+    title: "Financial Impact",
+    description:
+      "Financial Impact - to be used for all financial impact related sub-codes which include, but not limited to, Reservation Change Fee and Refundable Balances",
+  },
+  E: {
+    title: "Airport Services",
+    description:
+      "Airport Services - to be used for all airport services related sub-codes which include, but not limited to, Check In and Lounge Access",
+  },
+  F: {
+    title: "Merchandise",
+    description:
+      "Merchandise - to be used for all merchandise related sub-codes which include, but not limited to T-shirt",
+  },
+  G: {
+    title: "Inflight Services",
+    description:
+      "Inflight Services - to be used for all inflight services related sub-codes which include, but not limited to, Sleeper Berth and Beverage",
+  },
+  H: {
+    title: "Reserved for future ATPCO use",
+    description: "Reserved for future ATPCO use",
+  },
+  I: {
+    title: "Reserved for individual airline use",
+    description: "Reserved for individual airline use",
+  },
+};
+
+export function getEmdRfiCodeInfo(emdRfiCode?: string): EmdRfiCodeInfo {
+  const code = (emdRfiCode || "").trim().toUpperCase();
+  if (!code) {
+    return {
+      code: "",
+      title: "EMD not issued",
+      description: "EMD not issued",
+    };
+  }
+  const found = EMD_RFI_CODE_DESCRIPTIONS[code];
+  if (found) {
+    return {
+      code,
+      title: found.title,
+      description: found.description,
+    };
+  }
+  return {
+    code,
+    title: code,
+    description: code,
+  };
+}
+
+export function buildTktDocReasonText(doc: TktDocumentRow): string {
+  const rfiCode = (doc.rfi_code || "").trim().toUpperCase();
+  const emdRfiCode = (doc.emd_rfi_code || "").trim().toUpperCase();
+  const obPricingCode = (doc.ob_fee_pricing_code || "").trim().toUpperCase();
+  const rfiTxt = (doc.rfi_txt || doc.ob_fee_desc_text || "").trim();
+
+  if (emdRfiCode) {
+    const info = getEmdRfiCodeInfo(emdRfiCode);
+    const label = `${emdRfiCode} - ${info.title}`;
+    const extraParts: string[] = [];
+    if (rfiCode && rfiCode !== emdRfiCode) {
+      extraParts.push(rfiCode);
+    }
+    if (
+      rfiTxt &&
+      rfiTxt.toUpperCase() !== info.title.toUpperCase() &&
+      rfiTxt.toUpperCase() !== label.toUpperCase()
+    ) {
+      extraParts.push(rfiTxt);
+    }
+    return extraParts.length > 0
+      ? `${label} · ${extraParts.join(" - ")}`
+      : label;
+  }
+
+  const code = rfiCode || obPricingCode;
+  if (code && rfiTxt) {
+    if (rfiTxt.toUpperCase().startsWith(code)) return rfiTxt;
+    return `${code} - ${rfiTxt}`;
+  }
+  if (rfiTxt || code) {
+    return rfiTxt || code;
+  }
+  return "EMD not issued";
+}
+
+export function buildEmdDetailFromTktDocument(
+  doc: TktDocumentRow,
+  manifestHint?: {
+    routes?: string[];
+    coupons?: string[];
+    passengers?: string[];
+  },
+  usageIndex?: TicketUsageIndex
+): EmdDocumentDetail {
+  const emdNumber = normalizeEmdNumber(doc.primary_doc_nbr);
+  const passengerName =
+    (doc.customer_full_name || "").trim() ||
+    (manifestHint?.passengers?.[0] || "").trim() ||
+    "";
+  const pnr =
+    (doc.pnr_locator_id || doc.crs_pnr_locator || "").trim().toUpperCase() ||
+    undefined;
+  const dateOfIssue = formatTktDocDateToSabre(
+    doc.doc_issue_date || doc.vcr_create_date || doc.original_issue_date
+  );
+  const reasonForIssuance = buildTktDocReasonText(doc);
+
+  const posClean = (doc.point_of_tkt_issuance || "").trim().toUpperCase();
+  const issuingStation =
+    (
+      doc.oac_city_code ||
+      doc.home_city_code ||
+      doc.owning_city_code ||
+      doc.aaa_city_code ||
+      doc.original_issue_city ||
+      (/^[A-Z]{3}$/.test(posClean) ? posClean : "") ||
+      ""
+    )
+      .trim()
+      .toUpperCase() || undefined;
+  const issuingPointCode =
+    (doc.oac_acct_code || doc.point_of_tkt_issuance || "")
+      .trim()
+      .toUpperCase() || undefined;
+  const issuingOffice = issuingStation
+    ? `${issuingStation}${issuingPointCode || ""}`
+    : posClean || undefined;
+  const issuingAgentSignIn =
+    (doc.agent_sine || "").trim().toUpperCase() || undefined;
+  const issuingAgent = formatCompositeAgentId(
+    issuingStation,
+    issuingAgentSignIn
+  );
+  const issuingStationNumber =
+    (
+      doc.oac_station_nbr ||
+      doc.doc_issue_aaa_iata_nbr ||
+      doc.original_iata_nbr ||
+      ""
+    ).trim() || undefined;
+
+  const ownerCurr = (doc.owner_curr_code || "").trim().toUpperCase();
+  const baseValue = pickBestPositiveMonetaryValue([
+    parseTktDocMonetaryValue(
+      doc.base_fare_curr_code || ownerCurr || doc.total_fare_curr_code,
+      doc.base_fare_amt
+    ),
+    parseTktDocMonetaryValue(ownerCurr, doc.base_fare_owner_amt),
+    parseTktDocMonetaryValue("USD", doc.base_fare_amt_usd),
+  ]);
+  const equivValue = pickBestPositiveMonetaryValue([
+    parseTktDocMonetaryValue(
+      doc.equiv_base_fare_curr_code || ownerCurr,
+      doc.equiv_base_fare_amt
+    ),
+    parseTktDocMonetaryValue(ownerCurr, doc.base_fare_owner_amt),
+  ]);
+  const fallbackCurr =
+    doc.total_fare_curr_code ||
+    doc.equiv_base_fare_curr_code ||
+    doc.base_fare_curr_code ||
+    ownerCurr;
+  const totalValue = pickBestPositiveMonetaryValue([
+    parseTktDocMonetaryValue(fallbackCurr, doc.total_doc_amt),
+    parseTktDocMonetaryValue(ownerCurr || fallbackCurr, doc.total_doc_owner_amt),
+    parseTktDocMonetaryValue("USD", doc.total_doc_amt_usd),
+    parseTktDocMonetaryValue(doc.add_collect_curr_code || fallbackCurr, doc.add_collect_amt),
+    parseTktDocMonetaryValue(doc.other_fee_curr_code || fallbackCurr, doc.other_fee_amt),
+    parseTktDocMonetaryValue(doc.exchg_change_fee_curr_code || fallbackCurr, doc.exchg_change_fee_amt),
+    parseTktDocMonetaryValue(doc.non_ref_fee_curr_code || fallbackCurr, doc.non_ref_fee_amt),
+    parseTktDocMonetaryValue(doc.pta_svc_charge_curr_code || fallbackCurr, doc.pta_svc_charge_amt),
+    parseTktDocMonetaryValue(doc.pta_add_funds_curr_code || fallbackCurr, doc.pta_add_funds_amt),
+    parseTktDocMonetaryValue(doc.ob_fee_total_curr_code || fallbackCurr, doc.ob_fee_total),
+    parseTktDocMonetaryValue("USD", doc.ob_fee_total_usd),
+    parseTktDocMonetaryValue(fallbackCurr, doc.exchg_tkt_amt),
+    equivValue,
+    baseValue,
+  ]);
+
+  const { fopEntries, fopSummary } = parseTktDocFopEntries(
+    doc.original_fop || doc.exchg_fop
+  );
+
+  // IMPORTANT: Never use TktDocument status (doc_status_code / consumed_at_issue_ind / voucher_refund_ind)
+  // for EMDs. By default, EMD status is determined by associated ticket USED + passenger traveled.
+  const connDoc = (doc.original_tkt_nbr || "").trim().toUpperCase() || undefined;
+  const linkedTickets = connDoc ? [connDoc] : [];
+  const resolveCouponStatus = (couponRoute?: string): string =>
+    resolveDefaultEmdStatusFromUsage(
+      emdNumber,
+      linkedTickets,
+      usageIndex,
+      couponRoute
+    ).statusCode;
+
+  const associationStatus = mapTktDocEmdTypeToAssociationStatus(doc.emd_type);
+  const emdRfiCode = (doc.emd_rfi_code || "").trim().toUpperCase();
+  const rfisc = (
+    doc.rfi_code ||
+    doc.ob_fee_pricing_code ||
+    emdRfiCode ||
+    ""
+  )
+    .trim()
+    .toUpperCase();
+  const subCode = (
+    doc.rfi_txt ||
+    doc.ob_fee_desc_text ||
+    (emdRfiCode ? getEmdRfiCodeInfo(emdRfiCode).title : "")
+  ).trim();
+  const airline =
+    (doc.validating_vendor_code || "").trim().toUpperCase() || "KP";
+
+  const coupons: EmdCouponDetail[] = [];
+  const hintRoutes = manifestHint?.routes || [];
+  const hintCoupons = manifestHint?.coupons || [];
+
+  if (hintRoutes.length > 0) {
+    for (let i = 0; i < hintRoutes.length; i++) {
+      const cleanRoute = hintRoutes[i].replace(/\s+C\d+$/i, "").trim().toUpperCase();
+      const cpnNum =
+        normalizeCouponCode(hintCoupons[i] || `0${i + 1}`).replace(/^C/, "") ||
+        String(i + 1).padStart(2, "0");
+      coupons.push({
+        couponNumber: cpnNum,
+        airline,
+        route: cleanRoute,
+        rfisc,
+        status: resolveCouponStatus(cleanRoute),
+        reasonForIssuanceSubCode: subCode,
+        inConnectionWithDocument: connDoc,
+        associationStatus,
+      });
+    }
+  } else if (hintCoupons.length > 0) {
+    for (const c of hintCoupons) {
+      coupons.push({
+        couponNumber: normalizeCouponCode(c).replace(/^C/, "") || "01",
+        airline,
+        route: "",
+        rfisc,
+        status: resolveCouponStatus(),
+        reasonForIssuanceSubCode: subCode,
+        inConnectionWithDocument: connDoc,
+        associationStatus,
+      });
+    }
+  } else {
+    coupons.push({
+      couponNumber: "01",
+      airline,
+      route: "",
+      rfisc,
+      status: resolveCouponStatus(),
+      reasonForIssuanceSubCode: subCode,
+      inConnectionWithDocument: connDoc,
+      associationStatus,
+    });
+  }
+
+  return {
+    emdNumber,
+    passengerName,
+    pnr,
+    dateOfIssue,
+    totalCouponsCount: coupons.length,
+    reasonForIssuance,
+    coupons,
+    baseValue,
+    equivValue,
+    totalValue,
+    valueCalc: (doc.fare_calc || "").trim() || undefined,
+    fopEntries,
+    fopSummary,
+    endorsementsRestrictions:
+      (doc.restrictions || doc.pta_add_funds_desc || "").trim() || undefined,
+    issuedAt:
+      (doc.oac_city_code || doc.point_of_tkt_issuance || "").trim().toUpperCase() ||
+      undefined,
+    issuingOffice,
+    issuingStation,
+    issuingPointCode,
+    issuingAgent,
+    issuingAgentSignIn,
+    issuingStationNumber,
+    issuedInConnectionWith: connDoc,
+    updatedAt: doc.transaction_date_time || doc.vcr_create_date || undefined,
+    wincmd: generateEmdWincmdCommand(emdNumber),
+    tktDocument: doc,
+    dataSource: "TKTDOCUMENT_DB",
+  };
+}
+
+export function mergeEmdDetailWithTktDocument(
+  existingDetail: EmdDocumentDetail | undefined,
+  doc: TktDocumentRow | undefined,
+  manifestHint?: {
+    routes?: string[];
+    coupons?: string[];
+    passengers?: string[];
+  },
+  usageIndex?: TicketUsageIndex
+): EmdDocumentDetail | undefined {
+  if (!doc) return existingDetail;
+  const fromDoc = buildEmdDetailFromTktDocument(doc, manifestHint, usageIndex);
+  if (!existingDetail) return fromDoc;
+
+  // If existingDetail came purely from TktDocuments (not manual W*EMD), rebuild fresh with
+  // the current manifestHint & usageIndex so ticket+travel status is never treated as manual W*EMD.
+  if (!isManualWemdDetail(existingDetail)) {
+    return fromDoc;
+  }
+
+  const existingIss = getEmdIssuanceInfo(existingDetail);
+  const mergedStation = existingIss.issuingStation || fromDoc.issuingStation;
+  const mergedPoint = existingIss.issuingPointCode || fromDoc.issuingPointCode;
+  const mergedSignIn =
+    existingIss.issuingAgentSignIn || fromDoc.issuingAgentSignIn;
+  const mergedAgent =
+    existingIss.issuingAgent ||
+    formatCompositeAgentId(mergedStation, mergedSignIn);
+
+  // Manual W*EMD details: ALWAYS preserve the exact coupon statuses from W*EMD!
+  // Never replace or override them with TktDocument status.
+  const docCpn = fromDoc.coupons[0];
+  const mergedCoupons =
+    existingDetail.coupons && existingDetail.coupons.length > 0
+      ? existingDetail.coupons.map((c) => {
+          const curStatus = (c.status || "").trim().toUpperCase();
+          return {
+            ...c,
+            airline: c.airline || docCpn?.airline || "",
+            rfisc: c.rfisc || docCpn?.rfisc || "",
+            status: curStatus || "OPEN",
+            reasonForIssuanceSubCode:
+              c.reasonForIssuanceSubCode ||
+              docCpn?.reasonForIssuanceSubCode ||
+              "",
+            inConnectionWithDocument:
+              c.inConnectionWithDocument || fromDoc.issuedInConnectionWith,
+            associationStatus: c.associationStatus || docCpn?.associationStatus,
+          };
+        })
+      : fromDoc.coupons;
+
+  const pickMonetary = (
+    primary?: EmdMonetaryValue,
+    fallback?: EmdMonetaryValue
+  ) => {
+    if (primary && primary.amount > 0) return primary;
+    if (fallback && fallback.amount > 0) return fallback;
+    return primary || fallback;
+  };
+
+  return {
+    ...existingDetail,
+    emdNumber: existingDetail.emdNumber || fromDoc.emdNumber,
+    passengerName: existingDetail.passengerName || fromDoc.passengerName,
+    pnr: existingDetail.pnr || fromDoc.pnr,
+    dateOfIssue: existingDetail.dateOfIssue || fromDoc.dateOfIssue,
+    totalCouponsCount:
+      existingDetail.totalCouponsCount ??
+      (mergedCoupons.length || fromDoc.totalCouponsCount),
+    reasonForIssuance:
+      existingDetail.reasonForIssuance || fromDoc.reasonForIssuance,
+    coupons: mergedCoupons,
+    baseValue: pickMonetary(existingDetail.baseValue, fromDoc.baseValue),
+    equivValue: pickMonetary(existingDetail.equivValue, fromDoc.equivValue),
+    totalValue: pickMonetary(existingDetail.totalValue, fromDoc.totalValue),
+    valueCalc: existingDetail.valueCalc || fromDoc.valueCalc,
+    fopEntries:
+      existingDetail.fopEntries && existingDetail.fopEntries.length > 0
+        ? existingDetail.fopEntries
+        : fromDoc.fopEntries,
+    fopSummary: existingDetail.fopSummary || fromDoc.fopSummary,
+    endorsementsRestrictions:
+      existingDetail.endorsementsRestrictions ||
+      fromDoc.endorsementsRestrictions,
+    issuedAt: existingDetail.issuedAt || fromDoc.issuedAt,
+    issuingOffice:
+      existingDetail.issuingOffice ||
+      existingIss.issuingOffice ||
+      fromDoc.issuingOffice,
+    issuingStation: mergedStation,
+    issuingPointCode: mergedPoint,
+    issuingAgent: mergedAgent,
+    issuingAgentSignIn: mergedSignIn,
+    issuingStationNumber:
+      existingDetail.issuingStationNumber ||
+      existingIss.issuingStationNumber ||
+      fromDoc.issuingStationNumber,
+    issuedInConnectionWith:
+      existingDetail.issuedInConnectionWith || fromDoc.issuedInConnectionWith,
+    updatedAt: existingDetail.updatedAt || fromDoc.updatedAt,
+    wincmd: existingDetail.wincmd || fromDoc.wincmd,
+    tktDocument: doc,
+    dataSource: "MANUAL_WEMD+TKTDOCUMENT",
+  };
+}
+
+export function collectUniqueEmdNumbersFromFlights(
+  flights: ManifestFlight[],
+  existingMap?: Record<string, EmdDocumentDetail>
+): string[] {
+  const nums = new Set<string>();
+  for (const fl of flights) {
+    for (const pax of fl.passengers) {
+      for (const rawEmd of pax.emdNumbers || []) {
+        const clean = normalizeEmdNumber(rawEmd);
+        if (clean) nums.add(clean);
+      }
+      for (const anc of pax.ancillaries || []) {
+        if (!anc.emdNumber) continue;
+        const clean = normalizeEmdNumber(anc.emdNumber);
+        if (clean) nums.add(clean);
+      }
+    }
+  }
+  if (existingMap) {
+    for (const key of Object.keys(existingMap)) {
+      const clean = normalizeEmdNumber(key);
+      if (clean) nums.add(clean);
+    }
+  }
+  return Array.from(nums);
+}
+
+export function enrichEmdDetailsMapWithTktDocuments(
+  baseMap: Record<string, EmdDocumentDetail>,
+  tktDocsMap: Map<string, TktDocumentRow>,
+  manifestFlights: ManifestFlight[] = []
+): Record<string, EmdDocumentDetail> {
+  if (tktDocsMap.size === 0) return baseMap;
+
+  const usageIndex =
+    manifestFlights.length > 0
+      ? buildTicketUsageIndex(manifestFlights)
+      : undefined;
+
+  const hintsByEmd = new Map<
+    string,
+    { routes: string[]; coupons: string[]; passengers: string[] }
+  >();
+
+  for (const fl of manifestFlights) {
+    for (const pax of fl.passengers) {
+      const paxName = pax.fullNameDisplay || "";
+      const legDest = pax.destination || fl.primaryDestination || "";
+      const fallbackRoute = legDest ? `${fl.origin}${legDest}` : fl.origin;
+
+      const touchHint = (emdNum: string, route?: string, coupon?: string) => {
+        if (!emdNum) return;
+        let h = hintsByEmd.get(emdNum);
+        if (!h) {
+          h = { routes: [], coupons: [], passengers: [] };
+          hintsByEmd.set(emdNum, h);
+        }
+        if (paxName && !h.passengers.includes(paxName)) h.passengers.push(paxName);
+        if (route && !h.routes.includes(route)) h.routes.push(route);
+        if (coupon && !h.coupons.includes(coupon)) h.coupons.push(coupon);
+      };
+
+      for (const rawEmd of pax.emdNumbers || []) {
+        const clean = normalizeEmdNumber(rawEmd);
+        if (clean) touchHint(clean, fallbackRoute);
+      }
+      for (const anc of pax.ancillaries || []) {
+        if (!anc.emdNumber) continue;
+        const clean = normalizeEmdNumber(anc.emdNumber);
+        if (clean) {
+          touchHint(
+            clean,
+            anc.route || fallbackRoute,
+            anc.emdCoupon ? normalizeCouponCode(anc.emdCoupon) : undefined
+          );
+        }
+      }
+    }
+  }
+
+  const next: Record<string, EmdDocumentDetail> = { ...baseMap };
+
+  for (const [key, rawDetail] of Object.entries(baseMap)) {
+    const clean = normalizeEmdNumber(key);
+    const tktDoc = tktDocsMap.get(clean) || tktDocsMap.get(key);
+    if (!tktDoc) continue;
+    const merged = mergeEmdDetailWithTktDocument(
+      rawDetail,
+      tktDoc,
+      hintsByEmd.get(clean),
+      usageIndex
+    );
+    if (merged) {
+      next[clean] = merged;
+    }
+  }
+
+  for (const [emdKey, tktDoc] of tktDocsMap.entries()) {
+    const clean = normalizeEmdNumber(emdKey);
+    if (!clean) continue;
+    const merged = mergeEmdDetailWithTktDocument(
+      next[clean],
+      tktDoc,
+      hintsByEmd.get(clean),
+      usageIndex
+    );
+    if (merged) {
+      next[clean] = merged;
+    }
+  }
+
+  return next;
+}
+

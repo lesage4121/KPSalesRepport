@@ -3118,8 +3118,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
                                       ) : (
                                         <div>
                                           {pick(
-                                            "Détails WEMD non encore importés dans Gestion EMD.",
-                                            "WEMD details not yet imported in EMD Management."
+                                            "Détails WEMD non encore importés dans Ancilliaries.",
+                                            "WEMD details not yet imported in Ancilliaries."
                                           )}
                                         </div>
                                       )}

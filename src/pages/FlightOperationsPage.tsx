@@ -98,6 +98,8 @@ import {
   clearStoredEmdDetails,
   upsertEmdDetails,
 } from "../utils/emdAudit";
+import { useTktDocumentsEmdMap } from "../utils/useTktDocumentsEmdMap";
+import { useTktDocumentsTicketMap } from "../utils/useTktDocumentsTicketMap";
 import {
   loadStoredBagDetails,
   saveStoredBagDetails,
@@ -358,19 +360,20 @@ export const FlightOperationsPage: React.FC = () => {
     [updateNavParams]
   );
 
-  // Schedules State (defaults to the most recent schedule date available in DB)
+  // Schedules State (hydrated asynchronously after first paint to avoid blocking UI)
   const [savedSchedules, setSavedSchedules] = useState<
     StoredFlightScheduleRecord[]
   >([]);
   const hasUserSelectedScheduleRef = useRef<boolean>(false);
   const [scheduleData, setScheduleData] =
-    useState<FlightScheduleParseResult | null>(() => loadStoredScheduleData());
+    useState<FlightScheduleParseResult | null>(null);
   const [storedScheduleSegments, setStoredScheduleSegments] = useState<
     FlightSegment[]
-  >(() => loadStoredScheduleSegments());
+  >([]);
   const [flightStatusDetails, setFlightStatusDetails] = useState<
     FlightStatusDetail[]
-  >(() => loadStoredFlightStatusDetails());
+  >([]);
+  const [isStorageHydrating, setIsStorageHydrating] = useState<boolean>(true);
 
   const mergeAllScheduleSegments = useCallback(
     (records: StoredFlightScheduleRecord[], fallbackSegs: FlightSegment[]) => {
@@ -396,14 +399,67 @@ export const FlightOperationsPage: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    void getAllSavedFlightSchedules()
-      .then((records) => {
+    const yieldFrame = () =>
+      new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 0);
+      });
+
+    const hydrateStoredCachesAndDb = async () => {
+      // Wait for initial paint so the PageLoader displays before heavy JSON.parse work
+      await new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => resolve());
+      });
+      if (!active) return;
+
+      const localSched = loadStoredScheduleData();
+      const localSegs = loadStoredScheduleSegments();
+      const localStatus = loadStoredFlightStatusDetails();
+      if (!active) return;
+
+      if (localSched && !hasUserSelectedScheduleRef.current) {
+        setScheduleData((prev) => prev || localSched);
+      }
+      if (localSegs.length > 0) {
+        setStoredScheduleSegments((prev) => (prev.length > 0 ? prev : localSegs));
+      }
+      if (localStatus.length > 0) {
+        setFlightStatusDetails((prev) => (prev.length > 0 ? prev : localStatus));
+      }
+
+      await yieldFrame();
+      if (!active) return;
+      const localEmd = loadStoredEmdDetails();
+      if (active && Object.keys(localEmd).length > 0) {
+        setEmdDetailsMap((prev) =>
+          Object.keys(prev).length > 0 ? prev : localEmd
+        );
+      }
+
+      await yieldFrame();
+      if (!active) return;
+      const localBag = loadStoredBagDetails();
+      if (active && Object.keys(localBag).length > 0) {
+        setBagDetailsMap((prev) =>
+          Object.keys(prev).length > 0 ? prev : localBag
+        );
+      }
+
+      await yieldFrame();
+      if (!active) return;
+      const localTickets = loadStoredTicketDetails();
+      if (active && Object.keys(localTickets).length > 0) {
+        setTicketDetailsMap((prev) =>
+          Object.keys(prev).length > 0 ? prev : localTickets
+        );
+      }
+
+      if (active) setIsStorageHydrating(false);
+
+      try {
+        const records = await getAllSavedFlightSchedules();
         if (!active) return;
         setSavedSchedules(records);
-        const mergedSegs = mergeAllScheduleSegments(
-          records,
-          loadStoredScheduleSegments()
-        );
+        const mergedSegs = mergeAllScheduleSegments(records, localSegs);
         if (mergedSegs.length > 0) {
           setStoredScheduleSegments(mergedSegs);
         }
@@ -412,11 +468,14 @@ export const FlightOperationsPage: React.FC = () => {
           setScheduleData(latestSchedule);
           saveStoredScheduleData(latestSchedule);
         }
-      })
-      .catch(() => {})
-      .finally(() => {
+      } catch {
+        // Ignore IndexedDB load errors
+      } finally {
         if (active) setIsInitialSchedulesLoading(false);
-      });
+      }
+    };
+
+    void hydrateStoredCachesAndDb();
     return () => {
       active = false;
     };
@@ -576,7 +635,7 @@ export const FlightOperationsPage: React.FC = () => {
 
   const [emdDetailsMap, setEmdDetailsMap] = useState<
     Record<string, EmdDocumentDetail>
-  >(() => loadStoredEmdDetails());
+  >({});
 
   const handleImportEmdDetails = useCallback((emds: EmdDocumentDetail[]) => {
     setEmdDetailsMap((prev) => {
@@ -593,7 +652,7 @@ export const FlightOperationsPage: React.FC = () => {
 
   const [bagDetailsMap, setBagDetailsMap] = useState<
     Record<string, PnrBagCheckinRecord>
-  >(() => loadStoredBagDetails());
+  >({});
 
   const handleImportBagDetails = useCallback(
     (records: PnrBagCheckinRecord[]) => {
@@ -613,7 +672,7 @@ export const FlightOperationsPage: React.FC = () => {
 
   const [ticketDetailsMap, setTicketDetailsMap] = useState<
     Record<string, TicketVcrDetail>
-  >(() => loadStoredTicketDetails());
+  >({});
 
   const handleImportTicketDetails = useCallback((tickets: TicketVcrDetail[]) => {
     setTicketDetailsMap((prev) => {
@@ -642,6 +701,16 @@ export const FlightOperationsPage: React.FC = () => {
     }
     return Array.from(byId.values());
   }, [savedRecords, manifestData]);
+
+  const { enrichedMap: enrichedEmdDetailsMap } = useTktDocumentsEmdMap(
+    emdDetailsMap,
+    allArchiveFlights
+  );
+
+  const {
+    enrichedMap: enrichedTicketDetailsMap,
+    isLoading: isLoadingTicketDetails,
+  } = useTktDocumentsTicketMap(ticketDetailsMap, allArchiveFlights);
 
   const handleOpenAnalytics = useCallback(
     (flightNumber?: string) => {
@@ -692,7 +761,7 @@ export const FlightOperationsPage: React.FC = () => {
       },
       {
         id: "emd-management",
-        label: pick("Gestion EMD", "EMD Management"),
+        label: pick("Ancilliaries", "Ancilliaries"),
         subtitle: pick("Audit et Analyse financière des EMDs", "EMD Audit & Financial Study"),
         renderIcon: (isActive) => (
           <EmdManagement3DIcon active={isActive} className="w-8 h-8 shrink-0" />
@@ -902,6 +971,7 @@ export const FlightOperationsPage: React.FC = () => {
           {/* Main Tab Content */}
           <div className="flex-1">
             {(renderedTab !== activeTab ||
+              isStorageHydrating ||
               (activeTab === "schedule"
                 ? isInitialSchedulesLoading
                 : isInitialArchiveLoading)) && (
@@ -916,6 +986,7 @@ export const FlightOperationsPage: React.FC = () => {
             )}
 
             {renderedTab === activeTab &&
+              !isStorageHydrating &&
               !(activeTab === "schedule"
                 ? isInitialSchedulesLoading
                 : isInitialArchiveLoading) && (
@@ -966,7 +1037,7 @@ export const FlightOperationsPage: React.FC = () => {
                       <EmdManagementModule
                         parsedResult={manifestData}
                         allArchiveFlights={allArchiveFlights}
-                        emdDetailsMap={emdDetailsMap}
+                        emdDetailsMap={enrichedEmdDetailsMap}
                         onImportEmdDetails={handleImportEmdDetails}
                         onClearEmdDetails={handleClearEmdDetails}
                       />
@@ -978,17 +1049,18 @@ export const FlightOperationsPage: React.FC = () => {
                         bagDetailsMap={bagDetailsMap}
                         onImportBagDetails={handleImportBagDetails}
                         onClearBagDetails={handleClearBagDetails}
-                        emdDetailsMap={emdDetailsMap}
+                        emdDetailsMap={enrichedEmdDetailsMap}
                       />
                     ) : renderedTab === "ticket-revenue" ? (
                       <TicketRevenueModule
                         savedRecords={savedRecords}
                         activeManifest={manifestData}
                         allArchiveFlights={allArchiveFlights}
-                        ticketDetailsMap={ticketDetailsMap}
+                        ticketDetailsMap={enrichedTicketDetailsMap}
                         onImportTicketDetails={handleImportTicketDetails}
                         onClearTicketDetails={handleClearTicketDetails}
-                        emdDetailsMap={emdDetailsMap}
+                        emdDetailsMap={enrichedEmdDetailsMap}
+                        isLoadingTicketDetails={isLoadingTicketDetails}
                       />
                     ) : renderedTab === "refund-protect" ? (
                       <RefundProtectModule />

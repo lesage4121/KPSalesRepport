@@ -46,18 +46,21 @@ import {
   upsertFlightStatusDetail,
 } from "../../utils/flightStatusParser";
 import {
+  downloadAnsiFile,
   downloadStationsPtrgdAnsi,
+  downloadTwoHalvesAnsi,
   formatDcsDateToIso,
   formatIsoDateToDcs,
+  generateWincmdText,
   getTodayDcsDate,
   normalizeDcsScheduleDate,
+  splitSegmentsIntoTwoHalves,
 } from "../../utils/flightParser";
 import {
   AirportStationRecord,
   StoredFlightScheduleRecord,
   getAllStationsFromDb,
 } from "../../utils/manifestDb";
-import { WincmdExportModal } from "./WincmdExportModal";
 import { StationPtrgdModal } from "./StationPtrgdModal";
 import { FlightStatusDetailModal } from "./FlightStatusDetailModal";
 import { FlightEquipmentEditModal } from "./FlightEquipmentEditModal";
@@ -172,7 +175,6 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   const [segmentFilter, setSegmentFilter] = useState<"ALL" | "MAIN" | "SUB">("ALL");
 
   // Modals & Stations DB
-  const [isWincmdModalOpen, setIsWincmdModalOpen] = useState(false);
   const [isStationPtrgdModalOpen, setIsStationPtrgdModalOpen] = useState(false);
   const [stations, setStations] = useState<AirportStationRecord[]>([]);
   const [quickPtrgdDate, setQuickPtrgdDate] = useState<string>(() => getTodayDcsDate());
@@ -523,6 +525,41 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
         message: pick(
           `${count} commande(s) WINCMD("PTRG*/...") exportée(s) en ANSI (.txt).`,
           `${count} WINCMD("PTRG*/...") command(s) exported in ANSI (.txt).`
+        ),
+      });
+    }
+  };
+
+  const handleDirectManifestCmdExport = () => {
+    if (!parsedData || filteredSegments.length === 0) return;
+    const { part1, part2 } = splitSegmentsIntoTwoHalves(filteredSegments);
+    const dateLabel = parsedData.date || quickNormalizedDate || "GLOBAL";
+    const basePrefix =
+      carrierFilter === "KP"
+        ? "WINCMD_VOLS_KP"
+        : carrierFilter === "CODESHARE"
+        ? "WINCMD_CODESHARE"
+        : "WINCMD_TOUS_VOLS";
+
+    const part1Content = generateWincmdText(part1);
+
+    if (part2.length > 0) {
+      const part2Content = generateWincmdText(part2);
+      downloadTwoHalvesAnsi(basePrefix, dateLabel, part1Content, part2Content);
+      setStatusFeedback({
+        type: "success",
+        message: pick(
+          `2 fichiers WINCMD ANSI exportés (${part1.length} + ${part2.length} commandes).`,
+          `2 WINCMD ANSI files exported (${part1.length} + ${part2.length} commands).`
+        ),
+      });
+    } else {
+      downloadAnsiFile(`${basePrefix}_${dateLabel}_PARTIE_1_ANSI.txt`, part1Content);
+      setStatusFeedback({
+        type: "success",
+        message: pick(
+          `Fichier WINCMD ANSI exporté (${part1.length} commande(s)).`,
+          `WINCMD ANSI file exported (${part1.length} command(s)).`
         ),
       });
     }
@@ -1012,11 +1049,12 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setIsWincmdModalOpen(true)}
-                  className="group inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#4C2812] via-[#3B1E0D] to-[#281408] dark:from-[#E89C1D] dark:via-[#F0A82E] dark:to-[#D48B13] hover:brightness-110 text-[#F7BA42] dark:text-[#1F1209] border border-[#E89C1D]/55 dark:border-[#F7BA42]/70 text-xs font-extrabold shadow-md shadow-amber-950/15 transition-all cursor-pointer shrink-0"
+                  onClick={handleDirectManifestCmdExport}
+                  disabled={filteredSegments.length === 0}
+                  className="group inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#4C2812] via-[#3B1E0D] to-[#281408] dark:from-[#E89C1D] dark:via-[#F0A82E] dark:to-[#D48B13] hover:brightness-110 disabled:opacity-45 disabled:cursor-not-allowed text-[#F7BA42] dark:text-[#1F1209] border border-[#E89C1D]/55 dark:border-[#F7BA42]/70 text-xs font-extrabold shadow-md shadow-amber-950/15 transition-all cursor-pointer shrink-0"
                   title={pick(
-                    "Ouvrir les options Manifest CMD, l'aperçu et les exports (ANSI, Excel, Texte)",
-                    "Open Manifest CMD options, preview & exports (ANSI, Excel, Text)"
+                    "Exporter automatiquement les 2 fichiers Manifest CMD (ANSI Partie 1 & Partie 2)",
+                    "Automatically export both Manifest CMD ANSI files (Part 1 & Part 2)"
                   )}
                 >
                   <Layers className="w-3.5 h-3.5 transition-transform group-hover:scale-110" />
@@ -1800,16 +1838,6 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
             </div>
           </div>
         </div>
-      )}
-
-      {/* Export Modal */}
-      {parsedData && (
-        <WincmdExportModal
-          isOpen={isWincmdModalOpen}
-          onClose={() => setIsWincmdModalOpen(false)}
-          segments={parsedData.segments}
-          date={parsedData.date}
-        />
       )}
 
       {/* Station PTRGD* Extraction & Stations Database Modal */}

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   Upload,
   FolderSearch,
@@ -23,6 +23,9 @@ import {
   CheckCircle2,
   RotateCcw,
   BarChart3,
+  Pause,
+  Play,
+  Square,
 } from "lucide-react";
 import {
   RefundProtectRecord,
@@ -30,11 +33,8 @@ import {
   RefundProtectShares,
   TktDocumentInfo,
   loadRefundProtectFromDb,
-  saveRefundProtectStorage,
+  loadRefundProtectLocalOnlyFromDb,
   clearRefundProtectStorage,
-  parseTktMsrFileAsync,
-  parseTktDocumentFileAsync,
-  enrichRecordsWithTktDocInfo,
   checkMissingRefundProtectFiles,
   exportRefundProtectReportToPDF,
   exportRefundProtectReportToExcel,
@@ -46,12 +46,28 @@ import {
   saveLastFolderPath,
   saveFolderHandleToDb,
   loadFolderHandleFromDb,
-  isValidTktMsrFileName,
-  isValidTktDocumentFileName,
   isSupportedRefundProtectFileName,
-  extractFileDateFromName,
   REFUND_PROTECT_UPDATED_EVENT,
 } from "../../utils/refundProtectParser";
+import {
+  TktDocumentFileMeta,
+  TKT_DOCUMENTS_UPDATED_EVENT,
+  getTktDocumentsStats,
+  isValidTktDocumentFileName,
+  normalizeTktDocumentFileMeta,
+} from "../../utils/tktDocumentsDb";
+import {
+  RefundProtectImportProgressState,
+  cancelRefundProtectImport,
+  clearRefundProtectImportUiState,
+  isRefundProtectImportActive,
+  pauseRefundProtectImport,
+  resumeRefundProtectImport,
+  setRefundProtectImportFeedback,
+  setRefundProtectImportScanning,
+  startBackgroundRefundProtectImport,
+  subscribeRefundProtectImport,
+} from "../../utils/refundProtectImportManager";
 import { useLanguage } from "../../context/LanguageContext";
 import { TablePagination } from "../ui/TablePagination";
 import { XofRatesPopover } from "./XofRatesPopover";
@@ -64,20 +80,6 @@ import {
 } from "../../utils/emdAudit";
 
 type RefundProtectSubTab = "REPORTS" | "ANALYTICS" | "IMPORT";
-
-interface ImportProgressState {
-  isRunning: boolean;
-  phase: "SCANNING" | "FILTERING" | "PARSING" | "SAVING" | "DONE";
-  currentFileName: string;
-  currentFileIndex: number;
-  totalFiles: number;
-  ignoredFilesCount: number;
-  skippedAlreadyReadCount: number;
-  processedLines: number;
-  totalLines: number;
-  foundRptCount: number;
-  percent: number;
-}
 
 function getDefaultLastWeekRange(): { from: string; to: string } {
   const now = new Date();
@@ -177,8 +179,10 @@ export const RefundProtectModule: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<RefundProtectSubTab>("REPORTS");
   const [records, setRecords] = useState<RefundProtectRecord[]>([]);
   const [files, setFiles] = useState<RefundProtectFileMeta[]>([]);
+  const [tktDocFiles, setTktDocFiles] = useState<TktDocumentFileMeta[]>([]);
   const [docInfoList, setDocInfoList] = useState<TktDocumentInfo[]>([]);
   const [shares, setShares] = useState<RefundProtectShares>(() => loadRefundProtectShares());
+  const [fastLoaded, setFastLoaded] = useState(false);
   const [dbLoaded, setDbLoaded] = useState(false);
 
   // Filters (Emission date interval defaults to last week)
@@ -196,9 +200,11 @@ export const RefundProtectModule: React.FC = () => {
   const [isSharesModalOpen, setIsSharesModalOpen] = useState(false);
   const [draftAskyPct, setDraftAskyPct] = useState<number>(Math.round(shares.askySharePct * 100));
 
-  // Folder path input & import progress
+  // Folder path input & import progress (managed by background import manager)
   const [folderPath, setFolderPath] = useState<string>(() => loadLastFolderPath());
-  const [importProgress, setImportProgress] = useState<ImportProgressState | null>(null);
+  const [importProgress, setImportProgress] = useState<RefundProtectImportProgressState | null>(
+    null
+  );
 
   const [displayCurrency, setDisplayCurrency] = useState<string>(() => loadDisplayCurrency());
   const [xofRates, setXofRates] = useState<Record<string, number>>(() => loadXofRates());
@@ -206,17 +212,46 @@ export const RefundProtectModule: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const hasHydratedFastRef = useRef(false);
 
   const refreshFromDb = useCallback(async () => {
-    const data = await loadRefundProtectFromDb();
-    setRecords(data.records);
-    setFiles(data.files);
-    setDocInfoList(data.docInfoList);
-    setShares(data.shares);
-    if (data.lastFolderPath) {
-      setFolderPath((prev) => prev || data.lastFolderPath);
+    try {
+      if (!hasHydratedFastRef.current) {
+        hasHydratedFastRef.current = true;
+        try {
+          const fastData = await loadRefundProtectLocalOnlyFromDb();
+          setRecords(fastData.records);
+          setFiles(fastData.files);
+          setDocInfoList(fastData.docInfoList);
+          setShares(fastData.shares);
+          if (fastData.lastFolderPath) {
+            setFolderPath((prev) => prev || fastData.lastFolderPath);
+          }
+        } catch {
+          // Ignore Phase 1 fallback errors
+        } finally {
+          setFastLoaded(true);
+        }
+      }
+
+      const [data, tktStats] = await Promise.all([
+        loadRefundProtectFromDb(),
+        getTktDocumentsStats(),
+      ]);
+      setRecords(data.records);
+      setFiles(data.files);
+      setTktDocFiles(tktStats.files);
+      setDocInfoList(data.docInfoList);
+      setShares(data.shares);
+      if (data.lastFolderPath) {
+        setFolderPath((prev) => prev || data.lastFolderPath);
+      }
+    } catch {
+      // Keep safe state on IndexedDB error
+    } finally {
+      setFastLoaded(true);
+      setDbLoaded(true);
     }
-    setDbLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -225,6 +260,7 @@ export const RefundProtectModule: React.FC = () => {
       void refreshFromDb();
     };
     window.addEventListener(REFUND_PROTECT_UPDATED_EVENT, handleUpdate);
+    window.addEventListener(TKT_DOCUMENTS_UPDATED_EVENT, handleUpdate);
     const syncCur = () => setDisplayCurrency(loadDisplayCurrency());
     const syncRates = () => setXofRates(loadXofRates());
     window.addEventListener("kp-display-currency-updated", syncCur);
@@ -232,397 +268,168 @@ export const RefundProtectModule: React.FC = () => {
 
     return () => {
       window.removeEventListener(REFUND_PROTECT_UPDATED_EVENT, handleUpdate);
+      window.removeEventListener(TKT_DOCUMENTS_UPDATED_EVENT, handleUpdate);
       window.removeEventListener("kp-display-currency-updated", syncCur);
       window.removeEventListener("kp-xof-rates-updated", syncRates);
     };
   }, [refreshFromDb]);
 
-  const handleProcessFiles = async (rawFiles: File[]) => {
+  useEffect(() => {
+    const unsubscribe = subscribeRefundProtectImport((snap) => {
+      setImportProgress(snap.progress);
+      if (snap.feedback) {
+        setFeedback({
+          type: snap.feedback.type,
+          text: isEn ? snap.feedback.textEn : snap.feedback.textFr,
+        });
+      }
+      const latestTktDoc = snap.latestTktDocFile
+        ? normalizeTktDocumentFileMeta(snap.latestTktDocFile)
+        : null;
+      if (latestTktDoc) {
+        setTktDocFiles((prev) => {
+          const map = new Map<string, TktDocumentFileMeta>();
+          for (const f of prev) {
+            const norm = normalizeTktDocumentFileMeta(f);
+            if (norm) map.set(norm.fileName, norm);
+          }
+          map.set(latestTktDoc.fileName, latestTktDoc);
+          return Array.from(map.values()).sort(
+            (a, b) =>
+              (b.fileDate || "").localeCompare(a.fileDate || "") ||
+              (a.fileName || "").localeCompare(b.fileName || "")
+          );
+        });
+      }
+      if (snap.latestRpFiles) {
+        setFiles(snap.latestRpFiles);
+      }
+    });
+    return unsubscribe;
+  }, [isEn]);
+
+  const handleProcessFiles = (rawFiles: File[]) => {
     if (rawFiles.length === 0) return;
-
-    setImportProgress({
-      isRunning: true,
-      phase: "FILTERING",
-      currentFileName: "",
-      currentFileIndex: 0,
-      totalFiles: rawFiles.length,
-      ignoredFilesCount: 0,
-      skippedAlreadyReadCount: 0,
-      processedLines: 0,
-      totalLines: 0,
-      foundRptCount: 0,
-      percent: 5,
-    });
-
-    // Accept both TktMSR_ and Tkt_document files
-    const supportedFiles = rawFiles.filter((f) => isSupportedRefundProtectFileName(f.name));
-    const ignoredFilesCount = rawFiles.length - supportedFiles.length;
-
-    if (supportedFiles.length === 0) {
-      setImportProgress(null);
-      setFeedback({
-        type: "error",
-        text: pick(
-          `Aucun fichier valide trouvé (${ignoredFilesCount} fichier(s) ignoré(s)). Seuls les fichiers TktMSR_ et TktDocument_ sont traités.`,
-          `No valid files found (${ignoredFilesCount} file(s) ignored). Only TktMSR_ and TktDocument_ files are processed.`
-        ),
-      });
-      return;
-    }
-
-    const currentFilesMap = new Map<string, RefundProtectFileMeta>();
-    for (const f of files) {
-      if (isSupportedRefundProtectFileName(f.fileName)) {
-        currentFilesMap.set(f.fileName, f);
-      }
-    }
-
-    // Strict rule: do NOT re-read or re-process a file that was already read & processed
-    const newFilesToRead: File[] = [];
-    let skippedAlreadyReadCount = 0;
-    for (const f of supportedFiles) {
-      const baseName = f.name.split(/[/\\]/).pop() || f.name;
-      if (currentFilesMap.has(baseName)) {
-        skippedAlreadyReadCount++;
-      } else {
-        newFilesToRead.push(f);
-      }
-    }
-
-    if (newFilesToRead.length === 0) {
-      setImportProgress({
-        isRunning: false,
-        phase: "DONE",
-        currentFileName: "",
-        currentFileIndex: 0,
-        totalFiles: 0,
-        ignoredFilesCount,
-        skippedAlreadyReadCount,
-        processedLines: 0,
-        totalLines: 0,
-        foundRptCount: 0,
-        percent: 100,
-      });
-      setFeedback({
-        type: "info",
-        text: pick(
-          `Aucun nouveau fichier à lire : ${skippedAlreadyReadCount} fichier(s) déjà lu(s) et traité(s) ignoré(s).`,
-          `No new files to read: ${skippedAlreadyReadCount} already-processed file(s) skipped.`
-        ),
-      });
-      return;
-    }
-
-    // Order strictly by date ascending, and within each date read ALL TktMSR_ files BEFORE TktDocument_ files
-    newFilesToRead.sort((a, b) => {
-      const nameA = a.name.split(/[/\\]/).pop() || a.name;
-      const nameB = b.name.split(/[/\\]/).pop() || b.name;
-      const dateA = extractFileDateFromName(nameA);
-      const dateB = extractFileDateFromName(nameB);
-      const dateCmp = dateA.localeCompare(dateB);
-      if (dateCmp !== 0) return dateCmp;
-      const typeRankA = isValidTktDocumentFileName(nameA) ? 1 : 0;
-      const typeRankB = isValidTktDocumentFileName(nameB) ? 1 : 0;
-      if (typeRankA !== typeRankB) return typeRankA - typeRankB;
-      return nameA.localeCompare(nameB);
-    });
-
-    let addedRecordsCount = 0;
-    let updatedRecordsCount = 0;
-    let totalFoundInBatch = 0;
-    let tktDocMatchesAdded = 0;
-    let deferredDocFilesCount = 0;
-    const deferredDocDates = new Set<string>();
-
-    const currentRecordsMap = new Map<string, RefundProtectRecord>();
-    for (const r of records) {
-      currentRecordsMap.set(r.id, r);
-    }
-
-    const currentDocMap = new Map<string, TktDocumentInfo>();
-    for (const d of docInfoList) {
-      currentDocMap.set(d.primaryDocNbr, d);
-    }
-
-    let processedFilesCount = 0;
-
-    for (let i = 0; i < newFilesToRead.length; i++) {
-      const file = newFilesToRead[i];
-      const fileName = file.name.split(/[/\\]/).pop() || file.name;
-      const isDocFile = isValidTktDocumentFileName(fileName);
-
-      if (isDocFile) {
-        const docFileDate = extractFileDateFromName(fileName);
-        const hasExplicitDate = /\d{8}/.test(fileName);
-        const hasMsrForDate =
-          Array.from(currentFilesMap.values()).some(
-            (meta) => !isValidTktDocumentFileName(meta.fileName) && meta.fileDate === docFileDate
-          ) ||
-          Array.from(currentRecordsMap.values()).some((r) => r.fileDate === docFileDate);
-
-        if ((hasExplicitDate && !hasMsrForDate) || (!hasExplicitDate && currentRecordsMap.size === 0)) {
-          deferredDocFilesCount++;
-          deferredDocDates.add(docFileDate);
-          continue;
-        }
-      }
-
-      setImportProgress({
-        isRunning: true,
-        phase: "PARSING",
-        currentFileName: fileName,
-        currentFileIndex: i + 1,
-        totalFiles: newFilesToRead.length,
-        ignoredFilesCount,
-        skippedAlreadyReadCount,
-        processedLines: 0,
-        totalLines: 0,
-        foundRptCount: totalFoundInBatch,
-        percent: Math.max(8, Math.round((i / newFilesToRead.length) * 90)),
-      });
-
-      try {
-        const text = await file.text();
-
-        if (isDocFile) {
-          // Only read & keep rows belonging to already-collected Refund Protect EMDs
-          const targetEmdSet = new Set<string>();
-          for (const r of currentRecordsMap.values()) {
-            const cleanEmd = (r.emdNumber || "").trim();
-            if (cleanEmd) targetEmdSet.add(cleanEmd);
-          }
-
-          const { docs, fileDate } = await parseTktDocumentFileAsync(
-            fileName,
-            text,
-            (processedLines, totalLines, fileFound) => {
-              const fileRatio = totalLines > 0 ? processedLines / totalLines : 1;
-              const overallPct = Math.min(
-                95,
-                Math.max(8, Math.round(((i + fileRatio) / newFilesToRead.length) * 90))
-              );
-              setImportProgress({
-                isRunning: true,
-                phase: "PARSING",
-                currentFileName: fileName,
-                currentFileIndex: i + 1,
-                totalFiles: newFilesToRead.length,
-                ignoredFilesCount,
-                skippedAlreadyReadCount,
-                processedLines,
-                totalLines,
-                foundRptCount: totalFoundInBatch + fileFound,
-                percent: overallPct,
-              });
-            },
-            targetEmdSet
-          );
-
-          for (const d of docs) {
-            currentDocMap.set(d.primaryDocNbr, d);
-          }
-          tktDocMatchesAdded += docs.length;
-
-          currentFilesMap.set(fileName, {
-            fileName,
-            fileDate,
-            recordsCount: docs.length,
-            importTimestamp: new Date().toISOString(),
-            fileType: "TKTDOC",
-          });
-          processedFilesCount++;
-        } else if (isValidTktMsrFileName(fileName)) {
-          const { records: parsedRecs, fileDate } = await parseTktMsrFileAsync(
-            fileName,
-            text,
-            (processedLines, totalLines, fileFound) => {
-              const fileRatio = totalLines > 0 ? processedLines / totalLines : 1;
-              const overallPct = Math.min(
-                95,
-                Math.max(8, Math.round(((i + fileRatio) / newFilesToRead.length) * 90))
-              );
-              setImportProgress({
-                isRunning: true,
-                phase: "PARSING",
-                currentFileName: fileName,
-                currentFileIndex: i + 1,
-                totalFiles: newFilesToRead.length,
-                ignoredFilesCount,
-                skippedAlreadyReadCount,
-                processedLines,
-                totalLines,
-                foundRptCount: totalFoundInBatch + fileFound,
-                percent: overallPct,
-              });
-            }
-          );
-
-          totalFoundInBatch += parsedRecs.length;
-
-          for (const pr of parsedRecs) {
-            if (currentRecordsMap.has(pr.id)) {
-              updatedRecordsCount++;
-            } else {
-              addedRecordsCount++;
-            }
-            currentRecordsMap.set(pr.id, pr);
-          }
-
-          currentFilesMap.set(fileName, {
-            fileName,
-            fileDate,
-            recordsCount: parsedRecs.length,
-            importTimestamp: new Date().toISOString(),
-            fileType: "TKTMSR",
-          });
-          processedFilesCount++;
-        }
-      } catch (err) {
-        console.error("Error reading Refund Protect file:", fileName, err);
-      }
-    }
-
-    setImportProgress((prev) =>
-      prev
-        ? {
-            ...prev,
-            phase: "SAVING",
-            percent: 97,
-          }
-        : null
-    );
-
-    // Enrich all RPT records with TktDocument metadata (passengerName, issueCity, channel)
-    const enrichedRecords = enrichRecordsWithTktDocInfo(
-      Array.from(currentRecordsMap.values()),
-      currentDocMap
-    ).sort((a, b) => b.emdCreateDate.localeCompare(a.emdCreateDate));
-
-    const updatedFiles = Array.from(currentFilesMap.values()).sort(
-      (a, b) => b.fileDate.localeCompare(a.fileDate) || a.fileName.localeCompare(b.fileName)
-    );
-    const updatedDocInfoList = Array.from(currentDocMap.values());
-
-    await saveRefundProtectStorage(enrichedRecords, updatedFiles, updatedDocInfoList);
-    setRecords(enrichedRecords);
-    setFiles(updatedFiles);
-    setDocInfoList(updatedDocInfoList);
-
-    setImportProgress({
-      isRunning: false,
-      phase: "DONE",
-      currentFileName: "",
-      currentFileIndex: processedFilesCount,
-      totalFiles: newFilesToRead.length,
-      ignoredFilesCount,
-      skippedAlreadyReadCount,
-      processedLines: 0,
-      totalLines: 0,
-      foundRptCount: totalFoundInBatch,
-      percent: 100,
-    });
-
-    const deferredList = Array.from(deferredDocDates).sort().join(", ");
-    setFeedback({
-      type: deferredDocFilesCount > 0 && processedFilesCount === 0 ? "info" : "success",
-      text: pick(
-        `Traitement terminé : ${processedFilesCount} nouveau(x) fichier(s) lu(s)${
-          skippedAlreadyReadCount > 0
-            ? `, ${skippedAlreadyReadCount} déjà traité(s) ignoré(s)`
-            : ""
-        }${
-          deferredDocFilesCount > 0
-            ? `, ${deferredDocFilesCount} fichier(s) TktDocument_ en attente (importer d'abord TktMSR_ pour : ${deferredList})`
-            : ""
-        }${
-          ignoredFilesCount > 0 ? `, ${ignoredFilesCount} non-supporté(s) ignoré(s)` : ""
-        } · ${addedRecordsCount} EMD(s) RPT ajouté(s), ${updatedRecordsCount} mis à jour${
-          tktDocMatchesAdded > 0 ? `, ${tktDocMatchesAdded} correspondance(s) TktDocument_ associée(s)` : ""
-        }.`,
-        `Done: ${processedFilesCount} new file(s) read${
-          skippedAlreadyReadCount > 0
-            ? `, ${skippedAlreadyReadCount} already processed skipped`
-            : ""
-        }${
-          deferredDocFilesCount > 0
-            ? `, ${deferredDocFilesCount} TktDocument_ file(s) waiting for same-date TktMSR_ (${deferredList})`
-            : ""
-        }${
-          ignoredFilesCount > 0 ? `, ${ignoredFilesCount} unsupported ignored` : ""
-        } · ${addedRecordsCount} RPT EMD(s) added, ${updatedRecordsCount} updated${
-          tktDocMatchesAdded > 0 ? `, ${tktDocMatchesAdded} TktDocument_ match(es) linked` : ""
-        }.`
-      ),
-    });
+    void startBackgroundRefundProtectImport(rawFiles);
   };
 
   const handleImportFilesChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      void handleProcessFiles(Array.from(e.target.files));
+      const selected: File[] = Array.from<File>(e.target.files);
+      const firstRel = (selected[0] as File & { webkitRelativePath?: string }).webkitRelativePath;
+      if (firstRel && firstRel.includes("/")) {
+        const rootDir = firstRel.split("/")[0]?.trim();
+        if (rootDir) {
+          setFolderPath((prev) => {
+            if (prev.trim()) return prev;
+            void saveLastFolderPath(rootDir);
+            return rootDir;
+          });
+        }
+      }
+      handleProcessFiles(selected);
       e.target.value = "";
     }
   };
 
-  const collectFilesFromDirectoryHandle = async (
-    dirHandle: FileSystemDirectoryHandle
-  ): Promise<File[]> => {
+  const collectNewRefundProtectFilesFromDirectoryHandle = async (
+    dirHandle: FileSystemDirectoryHandle,
+    scanLabel: string
+  ): Promise<{
+    files: File[];
+    skippedAlreadyReadCount: number;
+    ignoredFilesCount: number;
+  }> => {
+    const [rpLocalData, latestTktStats] = await Promise.all([
+      loadRefundProtectLocalOnlyFromDb(),
+      getTktDocumentsStats(),
+    ]);
+    const existingRpSet = new Set<string>();
+    for (const f of rpLocalData.files) {
+      if (isSupportedRefundProtectFileName(f.fileName)) {
+        existingRpSet.add(f.fileName);
+      }
+    }
+    const existingDocSet = new Set<string>(
+      latestTktStats.files.map((df) => df.fileName)
+    );
+
     const collected: File[] = [];
+    let skippedAlreadyReadCount = 0;
+    let ignoredFilesCount = 0;
+    let scannedCount = 0;
+
     const walk = async (handle: FileSystemDirectoryHandle) => {
       for await (const entry of (handle as any).values()) {
         if (entry.kind === "file") {
-          const file: File = await entry.getFile();
-          collected.push(file);
+          scannedCount++;
+          const entryName: string = entry.name || "";
+          if (!isSupportedRefundProtectFileName(entryName)) {
+            ignoredFilesCount++;
+          } else {
+            const baseName = entryName.split(/[/\\]/).pop() || entryName;
+            const alreadyInRp = existingRpSet.has(baseName);
+            const alreadyInTktDocs =
+              isValidTktDocumentFileName(baseName) && existingDocSet.has(baseName);
+            if (alreadyInRp || alreadyInTktDocs) {
+              skippedAlreadyReadCount++;
+            } else {
+              const file: File = await entry.getFile();
+              collected.push(file);
+            }
+          }
+          if (scannedCount % 40 === 0) {
+            setRefundProtectImportScanning(scanLabel, {
+              skippedAlreadyReadCount,
+              ignoredFilesCount,
+            });
+          }
         } else if (entry.kind === "directory") {
           await walk(entry);
         }
       }
     };
     await walk(dirHandle);
-    return collected;
+    return {
+      files: collected,
+      skippedAlreadyReadCount,
+      ignoredFilesCount,
+    };
   };
 
   const handleScanFolderByPath = async () => {
+    if (isRefundProtectImportActive()) return;
     const trimmedPath = folderPath.trim();
-    if (!trimmedPath) {
-      setFeedback({
-        type: "error",
-        text: pick(
-          "Veuillez préciser le chemin du dossier sur la machine (ex : C:\\ASKY\\TktMSR\\2026-11).",
-          "Please specify the folder path on your machine (e.g. C:\\ASKY\\TktMSR\\2026-11)."
-        ),
-      });
-      return;
+    const scanLabel =
+      trimmedPath || pick("Sélection du dossier...", "Selecting folder...");
+
+    if (trimmedPath) {
+      await saveLastFolderPath(trimmedPath);
     }
-
-    await saveLastFolderPath(trimmedPath);
-
-    setImportProgress({
-      isRunning: true,
-      phase: "SCANNING",
-      currentFileName: trimmedPath,
-      currentFileIndex: 0,
-      totalFiles: 0,
-      ignoredFilesCount: 0,
-      skippedAlreadyReadCount: 0,
-      processedLines: 0,
-      totalLines: 0,
-      foundRptCount: 0,
-      percent: 2,
-    });
+    setRefundProtectImportScanning(scanLabel);
 
     try {
       // 1. Reuse previously authorized directory handle for this path if available
-      const cachedHandle = await loadFolderHandleFromDb(trimmedPath);
-      if (cachedHandle) {
-        const perm = await (cachedHandle as any).queryPermission?.({ mode: "read" });
-        const finalPerm =
-          perm === "granted"
-            ? "granted"
-            : await (cachedHandle as any).requestPermission?.({ mode: "read" });
-        if (finalPerm === "granted") {
-          const folderFiles = await collectFilesFromDirectoryHandle(cachedHandle);
-          await handleProcessFiles(folderFiles);
-          return;
+      if (trimmedPath) {
+        const cachedHandle = await loadFolderHandleFromDb(trimmedPath);
+        if (cachedHandle) {
+          const perm = await (cachedHandle as any).queryPermission?.({ mode: "read" });
+          const finalPerm =
+            perm === "granted"
+              ? "granted"
+              : await (cachedHandle as any).requestPermission?.({ mode: "read" });
+          if (finalPerm === "granted") {
+            const scanRes = await collectNewRefundProtectFilesFromDirectoryHandle(
+              cachedHandle,
+              scanLabel
+            );
+            void startBackgroundRefundProtectImport(scanRes.files, {
+              preFiltered: true,
+              skippedAlreadyReadCount: scanRes.skippedAlreadyReadCount,
+              ignoredFilesCount: scanRes.ignoredFilesCount,
+            });
+            return;
+          }
         }
       }
 
@@ -632,56 +439,73 @@ export const RefundProtectModule: React.FC = () => {
         const handle: FileSystemDirectoryHandle = await (window as any).showDirectoryPicker({
           mode: "read",
         });
-        await saveFolderHandleToDb(trimmedPath, handle);
-        const folderFiles = await collectFilesFromDirectoryHandle(handle);
-        await handleProcessFiles(folderFiles);
+        const effectivePath = trimmedPath || handle.name || "";
+        if (effectivePath) {
+          if (!trimmedPath) setFolderPath(effectivePath);
+          await saveLastFolderPath(effectivePath);
+          await saveFolderHandleToDb(effectivePath, handle);
+        }
+        const scanRes = await collectNewRefundProtectFilesFromDirectoryHandle(
+          handle,
+          effectivePath || scanLabel
+        );
+        void startBackgroundRefundProtectImport(scanRes.files, {
+          preFiltered: true,
+          skippedAlreadyReadCount: scanRes.skippedAlreadyReadCount,
+          ignoredFilesCount: scanRes.ignoredFilesCount,
+        });
         return;
       }
     } catch (err: any) {
       if (err?.name === "AbortError") {
-        setImportProgress(null);
+        clearRefundProtectImportUiState(true);
         return;
       }
       // Fall through to webkitdirectory input when in cross-origin iframe or unsupported browser
     }
 
     // 3. Universal browser/iframe directory access fallback
-    setImportProgress(null);
+    clearRefundProtectImportUiState(true);
     folderInputRef.current?.click();
   };
 
-  const currenciesInUse = useMemo(() => {
-    const s = new Set<string>();
-    for (const r of records) {
-      if (r.currency) s.add(r.currency);
-    }
-    return Array.from(s).sort();
-  }, [records]);
+  const deferredSearchTerm = useDeferredValue(searchTerm);
 
-  const { channelsInUse, hasUnspecifiedChannel } = useMemo(() => {
-    const s = new Set<string>();
-    let hasEmpty = false;
-    for (const r of records) {
+  const {
+    currenciesInUse,
+    channelsInUse,
+    hasUnspecifiedChannel,
+    issueCitiesInUse,
+    hasUnspecifiedIssueCity,
+  } = useMemo(() => {
+    const currSet = new Set<string>();
+    const chanSet = new Set<string>();
+    const citySet = new Set<string>();
+    let emptyChan = false;
+    let emptyCity = false;
+
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      if (r.currency) currSet.add(r.currency);
       const ch = (r.channel || "").trim();
-      if (ch && ch !== "—") s.add(ch);
-      else hasEmpty = true;
-    }
-    return { channelsInUse: Array.from(s).sort(), hasUnspecifiedChannel: hasEmpty };
-  }, [records]);
-
-  const { issueCitiesInUse, hasUnspecifiedIssueCity } = useMemo(() => {
-    const s = new Set<string>();
-    let hasEmpty = false;
-    for (const r of records) {
+      if (ch && ch !== "—") chanSet.add(ch);
+      else emptyChan = true;
       const city = (r.issueCity || "").trim();
-      if (city && city !== "—") s.add(city);
-      else hasEmpty = true;
+      if (city && city !== "—") citySet.add(city);
+      else emptyCity = true;
     }
-    return { issueCitiesInUse: Array.from(s).sort(), hasUnspecifiedIssueCity: hasEmpty };
+
+    return {
+      currenciesInUse: Array.from(currSet).sort(),
+      channelsInUse: Array.from(chanSet).sort(),
+      hasUnspecifiedChannel: emptyChan,
+      issueCitiesInUse: Array.from(citySet).sort(),
+      hasUnspecifiedIssueCity: emptyCity,
+    };
   }, [records]);
 
   const filteredRecords = useMemo(() => {
-    const q = searchTerm.trim().toUpperCase();
+    const q = deferredSearchTerm.trim().toUpperCase();
     return records.filter((r) => {
       if (selectedCurrency !== "ALL" && r.currency !== selectedCurrency) return false;
       if (selectedChannel !== "ALL") {
@@ -712,11 +536,11 @@ export const RefundProtectModule: React.FC = () => {
       }
       return true;
     });
-  }, [records, selectedCurrency, selectedChannel, selectedIssueCity, dateFrom, dateTo, searchTerm]);
+  }, [records, selectedCurrency, selectedChannel, selectedIssueCity, dateFrom, dateTo, deferredSearchTerm]);
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, selectedCurrency, selectedChannel, selectedIssueCity, dateFrom, dateTo]);
+  }, [deferredSearchTerm, selectedCurrency, selectedChannel, selectedIssueCity, dateFrom, dateTo]);
 
   // Financial calculations on filtered records
   const companySharePct = shares.askySharePct;
@@ -724,14 +548,18 @@ export const RefundProtectModule: React.FC = () => {
 
   const currencyTotals = useMemo(() => {
     const map = new Map<string, { count: number; gross: number; company: number; parent: number }>();
-    for (const r of filteredRecords) {
+    for (let i = 0; i < filteredRecords.length; i++) {
+      const r = filteredRecords[i];
       const cur = r.currency || "XOF";
-      const existing = map.get(cur) || { count: 0, gross: 0, company: 0, parent: 0 };
+      let existing = map.get(cur);
+      if (!existing) {
+        existing = { count: 0, gross: 0, company: 0, parent: 0 };
+        map.set(cur, existing);
+      }
       existing.count++;
       existing.gross += r.chargeAmount;
       existing.company += r.chargeAmount * companySharePct;
       existing.parent += r.chargeAmount * parentSharePct;
-      map.set(cur, existing);
     }
     return Array.from(map.entries()).map(([currency, stats]) => ({
       currency,
@@ -741,17 +569,17 @@ export const RefundProtectModule: React.FC = () => {
 
   const totalGrossDefaultCurrency = useMemo(() => {
     let sum = 0;
-    for (const r of filteredRecords) {
+    for (const ct of currencyTotals) {
       const converted = convertAmountBetweenCurrencies(
-        r.chargeAmount,
-        r.currency,
+        ct.gross,
+        ct.currency,
         displayCurrency,
         xofRates
       );
-      sum += converted !== null ? converted : r.chargeAmount;
+      sum += converted !== null ? converted : ct.gross;
     }
     return sum;
-  }, [filteredRecords, displayCurrency, xofRates]);
+  }, [currencyTotals, displayCurrency, xofRates]);
 
   const totalCompanyDefaultCurrency = totalGrossDefaultCurrency * companySharePct;
   const totalParentDefaultCurrency = totalGrossDefaultCurrency * parentSharePct;
@@ -771,9 +599,26 @@ export const RefundProtectModule: React.FC = () => {
   const tableFooterAsky = tableFooterGross * companySharePct;
   const tableFooterRefundProtect = tableFooterGross * parentSharePct;
 
+  const mergedImportedFiles = useMemo(() => {
+    const map = new Map<string, RefundProtectFileMeta>();
+    for (const f of files) {
+      map.set(f.fileName, f);
+    }
+    for (const df of tktDocFiles) {
+      map.set(df.fileName, {
+        fileName: df.fileName,
+        fileDate: df.fileDate,
+        recordsCount: df.recordsCount,
+        importTimestamp: df.importTimestamp,
+        fileType: "TKTDOC",
+      });
+    }
+    return Array.from(map.values());
+  }, [files, tktDocFiles]);
+
   const { sortedFiles, missingFiles } = useMemo(() => {
-    return checkMissingRefundProtectFiles(files);
-  }, [files]);
+    return checkMissingRefundProtectFiles(mergedImportedFiles);
+  }, [mergedImportedFiles]);
 
   const activeScopeLabel = useMemo(() => {
     const parts: string[] = [];
@@ -920,7 +765,8 @@ export const RefundProtectModule: React.FC = () => {
                   setRecords([]);
                   setFiles([]);
                   setDocInfoList([]);
-                  setImportProgress(null);
+                  clearRefundProtectImportUiState();
+                  setRefundProtectImportFeedback(null);
                   setFeedback({
                     type: "info",
                     text: pick("Base locale IndexedDB Refund Protect effacée.", "Refund Protect IndexedDB records cleared."),
@@ -948,7 +794,11 @@ export const RefundProtectModule: React.FC = () => {
           >
             <TrendingUp className="w-4 h-4" />
             <span>{pick("Rapports & Bénéfices RPT", "Reports & RPT Profits")}</span>
-            <span className="font-mono text-[11px] opacity-80">({filteredRecords.length})</span>
+            {!dbLoaded ? (
+              <Loader2 className="w-3 h-3 animate-spin opacity-80" />
+            ) : (
+              <span className="font-mono text-[11px] opacity-80">({filteredRecords.length})</span>
+            )}
           </button>
 
           <button
@@ -975,11 +825,17 @@ export const RefundProtectModule: React.FC = () => {
           >
             <Upload className="w-4 h-4" />
             <span>{pick("Importation Donnée", "Data Import")}</span>
-            <span className="font-mono text-[11px] opacity-80">({files.length})</span>
-            {missingFiles.length > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
-                {missingFiles.length} {pick("manquant(s)", "missing")}
-              </span>
+            {!dbLoaded ? (
+              <Loader2 className="w-3 h-3 animate-spin opacity-80" />
+            ) : (
+              <>
+                <span className="font-mono text-[11px] opacity-80">({sortedFiles.length})</span>
+                {missingFiles.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                    {missingFiles.length} {pick("manquant(s)", "missing")}
+                  </span>
+                )}
+              </>
             )}
           </button>
         </div>
@@ -1005,7 +861,10 @@ export const RefundProtectModule: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() => setFeedback(null)}
+            onClick={() => {
+              setFeedback(null);
+              setRefundProtectImportFeedback(null);
+            }}
             className="cursor-pointer opacity-70 hover:opacity-100"
           >
             <X className="w-4 h-4" />
@@ -1163,14 +1022,17 @@ export const RefundProtectModule: React.FC = () => {
       {activeSubTab === "REPORTS" && (
         <div className="space-y-5">
 
-          {/* KPI Summary Cards (Never specify percentage values outside adjustment modal) */}
+          {/* KPI Summary Cards (Always visible systematically; spinner icon only while syncing) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-5 shadow-xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold uppercase text-[#6E472B] dark:text-[#DECAB1]">
                   {pick("EMDs Refund Protect", "Refund Protect EMDs")}
                 </span>
-                <TrendingUp className="w-5 h-5 text-[#E89C1D]" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!dbLoaded && <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />}
+                  <TrendingUp className="w-5 h-5 text-[#E89C1D]" />
+                </div>
               </div>
               <div className="mt-3">
                 <span className="text-2xl font-black font-mono tabular-nums text-[#321B0A] dark:text-[#FAF7F2]">
@@ -1183,11 +1045,14 @@ export const RefundProtectModule: React.FC = () => {
             </div>
 
             <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-5 shadow-xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold uppercase text-[#6E472B] dark:text-[#DECAB1]">
                   {pick("Montant Brut Collecté", "Total Gross Collected")}
                 </span>
-                <DollarSign className="w-5 h-5 text-emerald-600" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!dbLoaded && <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />}
+                  <DollarSign className="w-5 h-5 text-emerald-600" />
+                </div>
               </div>
               <div className="mt-3">
                 <span className="text-2xl font-black font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
@@ -1200,11 +1065,14 @@ export const RefundProtectModule: React.FC = () => {
             </div>
 
             <div className="bg-gradient-to-br from-[#4C2812] to-[#321B0A] text-white border border-[#5C351B] rounded-2xl p-5 shadow-md flex flex-col justify-between">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold uppercase text-[#F7BA42]">
                   {pick("Part ASKY", "ASKY Share")}
                 </span>
-                <TrendingUp className="w-5 h-5 text-[#E89C1D]" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!dbLoaded && <Loader2 className="w-4 h-4 animate-spin text-[#F7BA42]" />}
+                  <TrendingUp className="w-5 h-5 text-[#E89C1D]" />
+                </div>
               </div>
               <div className="mt-3">
                 <span className="text-2xl font-black font-mono tabular-nums text-[#F7BA42]">
@@ -1217,11 +1085,14 @@ export const RefundProtectModule: React.FC = () => {
             </div>
 
             <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-5 shadow-xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold uppercase text-[#6E472B] dark:text-[#DECAB1]">
                   {pick("Part Refund Protect", "Refund Protect Share")}
                 </span>
-                <Building2 className="w-5 h-5 text-amber-600" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {!dbLoaded && <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />}
+                  <Building2 className="w-5 h-5 text-amber-600" />
+                </div>
               </div>
               <div className="mt-3">
                 <span className="text-2xl font-black font-mono tabular-nums text-[#321B0A] dark:text-[#FAF7F2]">
@@ -1235,11 +1106,12 @@ export const RefundProtectModule: React.FC = () => {
           </div>
 
           {/* Currency Breakdown */}
-          {currencyTotals.length > 0 && (
+          {currencyTotals.length > 0 ? (
             <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 sm:p-5 shadow-xs space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-extrabold text-[#321B0A] dark:text-[#FAF7F2] uppercase tracking-wider">
-                  {pick("Ventilation par Devise", "Currency Breakdown")}
+                <h3 className="text-sm font-extrabold text-[#321B0A] dark:text-[#FAF7F2] uppercase tracking-wider inline-flex items-center gap-2">
+                  <span>{pick("Ventilation par Devise", "Currency Breakdown")}</span>
+                  {!dbLoaded && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E89C1D]" />}
                 </h3>
                 <div className="flex items-center gap-2">
                   <button
@@ -1313,7 +1185,14 @@ export const RefundProtectModule: React.FC = () => {
                 ))}
               </div>
             </div>
-          )}
+          ) : !dbLoaded ? (
+            <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 sm:p-5 shadow-xs flex items-center justify-between gap-3">
+              <h3 className="text-sm font-extrabold text-[#321B0A] dark:text-[#FAF7F2] uppercase tracking-wider">
+                {pick("Ventilation par Devise", "Currency Breakdown")}
+              </h3>
+              <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
+            </div>
+          ) : null}
 
           {/* Records Table Card */}
           <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-xs">
@@ -1322,6 +1201,7 @@ export const RefundProtectModule: React.FC = () => {
                 <h3 className="text-sm font-extrabold text-[#321B0A] dark:text-[#FAF7F2]">
                   {pick("Liste des EMDs Refund Protect", "Refund Protect EMDs")} ({filteredRecords.length})
                 </h3>
+                {!dbLoaded && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E89C1D]" />}
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1351,19 +1231,25 @@ export const RefundProtectModule: React.FC = () => {
               </div>
             </div>
 
-            {!dbLoaded ? (
+            {!fastLoaded && filteredRecords.length === 0 ? (
               <div className="p-10 text-center text-xs text-[#6E472B] dark:text-[#DECAB1] flex items-center justify-center gap-2">
                 <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
-                <span>{pick("Chargement IndexedDB...", "Loading IndexedDB...")}</span>
+                <span>{pick("Chargement...", "Loading...")}</span>
               </div>
             ) : filteredRecords.length === 0 ? (
+              !dbLoaded ? (
+                <div className="p-10 text-center text-xs text-[#6E472B] dark:text-[#DECAB1] flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
+                  <span>{pick("Chargement...", "Loading...")}</span>
+                </div>
+              ) : (
               <div className="p-12 text-center space-y-3">
                 {records.length === 0 ? (
                   <>
                     <p className="text-xs text-[#6E472B] dark:text-[#DECAB1]">
                       {pick(
-                        "Aucun EMD Refund Protect enregistré. Veuillez importer les fichiers TktMSR_* dans le sous-menu Importation Donnée.",
-                        "No Refund Protect EMDs stored. Please import TktMSR_* files in Data Import."
+                        "Aucun EMD Refund Protect enregistré. Veuillez importer les fichiers TktMSR_* ou Tkt_document_* dans le sous-menu Importation Donnée.",
+                        "No Refund Protect EMDs found. Please import TktMSR_* or Tkt_document_* files in Data Import."
                       )}
                     </p>
                     <button
@@ -1409,6 +1295,7 @@ export const RefundProtectModule: React.FC = () => {
                   </>
                 )}
               </div>
+              )
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
@@ -1447,7 +1334,25 @@ export const RefundProtectModule: React.FC = () => {
                             {r.pnr}
                           </td>
                           <td className="py-2.5 px-3 text-[#321B0A] dark:text-[#FAF7F2]">
-                            {r.emdNumber}
+                            <div className="flex items-center gap-1.5">
+                              <span>{r.emdNumber}</span>
+                              {r.dataSource === "TKTDOCUMENT" && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 font-sans text-[9px] font-bold"
+                                  title={pick(
+                                    "Chargé par défaut depuis TktDocuments",
+                                    "Loaded by default from TktDocuments"
+                                  )}
+                                >
+                                  TktDoc
+                                </span>
+                              )}
+                              {r.docStatusCode && r.docStatusCode !== "A" && (
+                                <span className="px-1 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-800 dark:text-rose-200 font-sans text-[9px] font-bold">
+                                  {r.docStatusCode}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2.5 px-3 text-[#6E472B] dark:text-[#DECAB1]">
                             {r.emdCreateDate}
@@ -1538,16 +1443,16 @@ export const RefundProtectModule: React.FC = () => {
               </h3>
               <p className="text-xs text-[#6E472B] dark:text-[#DECAB1] leading-relaxed">
                 {pick(
-                  "Pour chaque date, l'application lit d'abord le fichier TktMSR_AAAAMMJJ.dat (rfi_sub_code = RPT) afin de récupérer tous les EMDs Refund Protect, puis analyse TktDocument_AAAAMMJJ.dat pour associer le Passager, le Lieu d'émission et le Canal. Les fichiers déjà lus et traités ne sont jamais relus.",
-                  "For each date, TktMSR_YYYYMMDD.dat (rfi_sub_code = RPT) is parsed first to collect Refund Protect EMDs before reading TktDocument_YYYYMMDD.dat for Passenger, Issue City, and Channel. Previously read files are automatically skipped."
+                  "Importez les fichiers TktMSR_AAAAMMJJ.dat (rfi_sub_code = RPT) et Tkt_document_AAAAMMJJ.dat. L'intégralité des lignes Tkt_document est enregistrée dans la table TktDocuments (IndexedDB) avec dédoublonnage sur (primary_doc_nbr, vcr_create_date) en conservant la transaction la plus récente, et sert automatiquement à enrichir Refund Protect ainsi que Ancilliaries.",
+                  "Import TktMSR_YYYYMMDD.dat (rfi_sub_code = RPT) and Tkt_document_YYYYMMDD.dat files. All Tkt_document rows are stored in the shared IndexedDB TktDocuments table (deduplicated on primary_doc_nbr + vcr_create_date keeping the latest transaction_date_time) to automatically enrich both Refund Protect and Ancilliaries."
                 )}
               </p>
             </div>
 
             {/* Folder Path Input + Direct File Selector */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
-              <div className="lg:col-span-2 p-5 rounded-2xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] space-y-3 flex flex-col justify-between">
-                <div className="space-y-2">
+              <div className="lg:col-span-2 min-w-0 p-5 rounded-2xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] space-y-3 flex flex-col justify-between">
+                <div className="space-y-2 min-w-0">
                   <label
                     htmlFor="rp-folder-path-input"
                     className="block text-xs font-extrabold text-[#321B0A] dark:text-[#FAF7F2]"
@@ -1557,7 +1462,7 @@ export const RefundProtectModule: React.FC = () => {
                       "Folder path on your machine"
                     )}
                   </label>
-                  <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="flex flex-col sm:flex-row gap-2 min-w-0">
                     <input
                       id="rp-folder-path-input"
                       type="text"
@@ -1567,13 +1472,13 @@ export const RefundProtectModule: React.FC = () => {
                         "Ex : C:\\ASKY\\RefundProtect\\2026-11 ou /Users/.../TktMSR",
                         "e.g. C:\\ASKY\\RefundProtect\\2026-11 or /Users/.../TktMSR"
                       )}
-                      className="flex-1 px-3.5 py-2.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#1F1209] text-xs font-mono text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
+                      className="flex-1 min-w-0 w-full px-3.5 py-2.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#1F1209] text-xs font-mono text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
                     />
                     <button
                       type="button"
                       disabled={Boolean(importProgress?.isRunning)}
                       onClick={() => void handleScanFolderByPath()}
-                      className="px-4 py-2.5 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] font-bold text-xs inline-flex items-center justify-center gap-2 shadow-xs cursor-pointer hover:opacity-95 disabled:opacity-50 whitespace-nowrap"
+                      className="shrink-0 px-4 py-2.5 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] font-bold text-xs inline-flex items-center justify-center gap-2 shadow-xs cursor-pointer hover:opacity-95 disabled:opacity-50 whitespace-nowrap"
                     >
                       <FolderSearch className="w-4 h-4" />
                       <span>
@@ -1587,8 +1492,8 @@ export const RefundProtectModule: React.FC = () => {
                 </div>
                 <p className="text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
                   {pick(
-                    "Saisissez le lien du dossier mensuel ; au clic, le système parcourt le dossier et traite uniquement les nouveaux fichiers TktMSR_ et TktDocument_ (TktMSR_ avant TktDocument_ pour chaque date).",
-                    "Enter the monthly folder path; clicking scans the folder and processes only new TktMSR_ and TktDocument_ files (TktMSR_ before TktDocument_ per date)."
+                    "Saisissez le lien du dossier mensuel ou cliquez directement sur « Parcourir & Traiter » pour sélectionner un dossier ; le système traite uniquement les nouveaux fichiers TktMSR_ et Tkt_document_.",
+                    "Enter the monthly folder path or click « Scan & Process » directly to select a folder; only new TktMSR_ and Tkt_document_ files are processed."
                   )}
                 </p>
 
@@ -1629,17 +1534,21 @@ export const RefundProtectModule: React.FC = () => {
             {/* File Reading & Processing Progress Module */}
             {importProgress && (
               <div className="border-2 border-[#E89C1D]/70 bg-[#FAF7F2] dark:bg-[#28170C] rounded-2xl p-5 space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <div
                       className={`p-2.5 rounded-xl shrink-0 ${
                         importProgress.phase === "DONE"
                           ? "bg-emerald-600 text-white"
+                          : importProgress.isPaused
+                          ? "bg-amber-600 text-white"
                           : "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209]"
                       }`}
                     >
                       {importProgress.phase === "DONE" ? (
                         <CheckCircle2 className="w-5 h-5" />
+                      ) : importProgress.isPaused ? (
+                        <Pause className="w-5 h-5" />
                       ) : (
                         <Loader2 className="w-5 h-5 animate-spin" />
                       )}
@@ -1650,10 +1559,17 @@ export const RefundProtectModule: React.FC = () => {
                           pick("Parcours du dossier en cours...", "Scanning folder...")}
                         {importProgress.phase === "FILTERING" &&
                           pick("Filtrage des fichiers TktMSR_ & TktDocument_...", "Filtering files...")}
+                        {importProgress.phase === "PAUSED" &&
+                          `${pick("Lecture suspendue :", "Reading paused:")} ${importProgress.currentFileName || "—"}`}
                         {importProgress.phase === "PARSING" &&
                           `${pick("Lecture & traitement :", "Reading & parsing:")} ${importProgress.currentFileName}`}
                         {importProgress.phase === "SAVING" &&
                           pick("Enregistrement dans IndexedDB...", "Saving to IndexedDB...")}
+                        {importProgress.phase === "CANCELLED" &&
+                          pick(
+                            `Lecture interrompue (${importProgress.completedFilesCount}/${importProgress.totalFiles} fichier(s) sauvegardé(s))`,
+                            `Processing stopped (${importProgress.completedFilesCount}/${importProgress.totalFiles} file(s) saved)`
+                          )}
                         {importProgress.phase === "DONE" &&
                           pick(
                             `Traitement terminé (${importProgress.currentFileIndex}/${importProgress.totalFiles} nouveau(x) fichier(s))`,
@@ -1665,11 +1581,13 @@ export const RefundProtectModule: React.FC = () => {
                           {pick("Fichier", "File")} : {importProgress.currentFileIndex} /{" "}
                           {importProgress.totalFiles}
                         </span>
-                        {importProgress.totalLines > 0 && (
+                        {(importProgress.processedLines > 0 || importProgress.totalLines > 0) && (
                           <span>
                             {pick("Lignes lues", "Lines read")} :{" "}
-                            {importProgress.processedLines.toLocaleString(locale)} /{" "}
-                            {importProgress.totalLines.toLocaleString(locale)}
+                            {importProgress.processedLines.toLocaleString(locale)}
+                            {importProgress.totalLines > 0
+                              ? ` / ${importProgress.totalLines.toLocaleString(locale)}`
+                              : ""}
                           </span>
                         )}
                         <span>
@@ -1690,23 +1608,74 @@ export const RefundProtectModule: React.FC = () => {
                       </div>
                     </div>
                   </div>
-                  <div className="text-lg font-black font-mono tabular-nums text-[#4C2812] dark:text-[#F7BA42]">
-                    {importProgress.percent}%
+                  <div className="flex items-center gap-2 shrink-0">
+                    {importProgress.isRunning && (
+                      <>
+                        {importProgress.isPaused ? (
+                          <button
+                            type="button"
+                            onClick={() => resumeRefundProtectImport()}
+                            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            <span>{pick("Reprendre", "Resume")}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => pauseRefundProtectImport()}
+                            className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+                          >
+                            <Pause className="w-3.5 h-3.5" />
+                            <span>{pick("Suspendre", "Pause")}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => cancelRefundProtectImport()}
+                          className="px-3 py-1.5 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 hover:bg-rose-100 font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Square className="w-3.5 h-3.5" />
+                          <span>{pick("Arrêter", "Stop")}</span>
+                        </button>
+                      </>
+                    )}
+                    <div className="text-lg font-black font-mono tabular-nums text-[#4C2812] dark:text-[#F7BA42] pl-1">
+                      {importProgress.percent}%
+                    </div>
                   </div>
                 </div>
 
                 <div className="w-full h-3 rounded-full bg-white dark:bg-[#140B05] border border-[#E6D7C3] dark:border-[#4C2812] p-0.5 overflow-hidden">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-[#4C2812] via-[#8C5214] to-[#E89C1D] dark:from-[#E89C1D] dark:to-[#F7BA42] transition-all duration-150"
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      importProgress.isPaused
+                        ? "bg-amber-500"
+                        : "bg-gradient-to-r from-[#4C2812] via-[#8C5214] to-[#E89C1D] dark:from-[#E89C1D] dark:to-[#F7BA42]"
+                    }`}
                     style={{ width: `${importProgress.percent}%` }}
                   />
                 </div>
+
+                {importProgress.isRunning && (
+                  <div className="text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
+                    {pick(
+                      "La lecture se poursuit automatiquement en arrière-plan même si vous changez de page.",
+                      "Reading continues automatically in the background even if you leave this page."
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
 
           {/* Missing Files Monitor inside Data Import sub-menu */}
-          {missingFiles.length > 0 && (
+          {!dbLoaded ? (
+            <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] flex items-center gap-2 text-xs text-[#6E472B] dark:text-[#DECAB1] shadow-xs">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E89C1D] shrink-0" />
+              <span>{pick("Chargement...", "Loading...")}</span>
+            </div>
+          ) : missingFiles.length > 0 ? (
             <div className="p-4 sm:p-5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-900 dark:text-rose-200 space-y-2.5">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0" />
@@ -1734,7 +1703,7 @@ export const RefundProtectModule: React.FC = () => {
                 ))}
               </div>
             </div>
-          )}
+          ) : null}
 
           {/* Processed Files Report (Descending chronological order) inside Data Import */}
           <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-xs">
@@ -1751,7 +1720,12 @@ export const RefundProtectModule: React.FC = () => {
               </div>
             </div>
 
-            {sortedFiles.length === 0 ? (
+            {!dbLoaded ? (
+              <div className="p-10 flex items-center justify-center gap-2 text-xs text-[#6E472B] dark:text-[#DECAB1]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
+                <span>{pick("Chargement...", "Loading...")}</span>
+              </div>
+            ) : sortedFiles.length === 0 ? (
               <div className="p-10 text-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
                 {pick("Aucun fichier TktMSR_ enregistré.", "No TktMSR_ files recorded.")}
               </div>
@@ -1798,11 +1772,11 @@ export const RefundProtectModule: React.FC = () => {
                             </span>
                           </td>
                           <td className="py-2.5 px-3 font-black text-[#321B0A] dark:text-[#FAF7F2]">
-                            {sf.fileDate}
+                            {sf.fileDate || "—"}
                           </td>
-                          <td className="py-2.5 px-3 text-right font-bold">{sf.recordsCount}</td>
+                          <td className="py-2.5 px-3 text-right font-bold">{sf.recordsCount ?? 0}</td>
                           <td className="py-2.5 pr-5 pl-3 font-sans text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
-                            {new Date(sf.importTimestamp).toLocaleString(locale)}
+                            {sf.importTimestamp ? new Date(sf.importTimestamp).toLocaleString(locale) : "—"}
                           </td>
                         </tr>
                       );

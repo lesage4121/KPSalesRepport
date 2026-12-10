@@ -12,12 +12,14 @@ import {
   Check,
   Copy,
   CreditCard,
+  Database,
   DollarSign,
   Eye,
   FileSpreadsheet,
   FileText,
   Landmark,
   Layers,
+  Loader2,
   PieChart as PieChartIcon,
   Plane,
   Receipt,
@@ -96,6 +98,7 @@ interface TicketRevenueModuleProps {
   onImportTicketDetails: (tickets: TicketVcrDetail[]) => void;
   onClearTicketDetails: () => void;
   emdDetailsMap: Record<string, EmdDocumentDetail>;
+  isLoadingTicketDetails?: boolean;
 }
 
 type TicketViewMode = "LIST" | "ANALYTICS";
@@ -117,6 +120,7 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
   onImportTicketDetails,
   onClearTicketDetails,
   emdDetailsMap,
+  isLoadingTicketDetails = false,
 }) => {
   const { locale, pick } = useLanguage();
   const { isDark } = useTheme();
@@ -376,7 +380,9 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
 
   const uncataloguedTaxesCount = useMemo(() => {
     void taxCatalogVersion;
-    return observedVcrTaxCodes.filter((c) => !hasExactCatalogTaxDefinition(c)).length;
+    return observedVcrTaxCodes.filter(
+      (c) => c !== "TFC" && !hasExactCatalogTaxDefinition(c)
+    ).length;
   }, [observedVcrTaxCodes, taxCatalogVersion]);
 
   const openTaxCatalog = (focusCode: string | null = null) => {
@@ -621,6 +627,13 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
   };
 
   const vcrStoredCount = Object.keys(ticketDetailsMap).length;
+  const manualVcrStoredCount = useMemo(
+    () =>
+      (Object.values(ticketDetailsMap) as TicketVcrDetail[]).filter(
+        (v) => v.dataSource !== "TKTDOCUMENT_DB"
+      ).length,
+    [ticketDetailsMap]
+  );
   const axisTickColor = isDark ? "#DECAB1" : "#4C2812";
   const gridStroke = isDark
     ? "rgba(222,202,177,0.14)"
@@ -787,7 +800,7 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
               </>
             )}
 
-            {vcrStoredCount > 0 && (
+            {manualVcrStoredCount > 0 && (
               <button
                 type="button"
                 onClick={() => {
@@ -912,12 +925,21 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                 </span>
               </label>
 
-              <span className="font-mono text-[#6E472B] dark:text-[#DECAB1]">
-                VCR*:{" "}
-                <strong className="text-emerald-700 dark:text-emerald-400">
-                  {analysis.vcrLoadedCount}/{analysis.totalTickets}
-                </strong>{" "}
-                ({vcrStoredCount} {pick("en base", "stored")})
+              <span className="font-mono text-[#6E472B] dark:text-[#DECAB1] inline-flex items-center gap-1.5">
+                VCR* / TktDoc:{" "}
+                {isLoadingTicketDetails ? (
+                  <span className="inline-flex items-center gap-1 text-[#8C5214] dark:text-[#F7BA42] font-sans font-semibold">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>{pick("Chargement...", "Loading...")}</span>
+                  </span>
+                ) : (
+                  <>
+                    <strong className="text-emerald-700 dark:text-emerald-400">
+                      {analysis.vcrLoadedCount}/{analysis.totalTickets}
+                    </strong>{" "}
+                    <span>({vcrStoredCount} {pick("en base", "stored")})</span>
+                  </>
+                )}
               </span>
             </div>
           </div>
@@ -995,10 +1017,10 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                 {pick("Audit VCR : Tous", "VCR Audit: All")}
               </option>
               <option value="HAS_VCR">
-                {pick("VCR* Importés", "VCR* Imported")}
+                {pick("VCR* / TktDoc chargés", "VCR* / TktDoc Loaded")}
               </option>
               <option value="NO_VCR">
-                {pick("Manifeste seul (VCR manquant)", "Manifest Only (Missing VCR)")}
+                {pick("Manifeste seul (sans VCR/TktDoc)", "Manifest Only (No VCR/TktDoc)")}
               </option>
               <option value="USED_IN_SCOPE">
                 {pick("Coupons USED Période", "USED Coupons in Scope")}
@@ -1226,9 +1248,33 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                               {r.statusBadge}
                             </span>
                             {r.hasVcrDetail ? (
-                              <span className="px-1.5 py-0.5 rounded bg-[#4C2812] text-[#F7BA42] text-[9px] font-black">
-                                VCR*
-                              </span>
+                              r.vcr?.dataSource === "TKTDOCUMENT_DB" ? (
+                                <span
+                                  title={pick(
+                                    "Détails chargés par défaut depuis TktDocuments (IndexedDB)",
+                                    "Details loaded by default from TktDocuments (IndexedDB)"
+                                  )}
+                                  className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300 text-[9px] font-black"
+                                >
+                                  TktDoc
+                                </span>
+                              ) : (
+                                <span
+                                  title={
+                                    r.vcr?.dataSource === "MANUAL_VCR+TKTDOCUMENT"
+                                      ? pick(
+                                          "VCR* manuel enrichi par TktDocuments",
+                                          "Manual VCR* enriched by TktDocuments"
+                                        )
+                                      : undefined
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-[#4C2812] text-[#F7BA42] text-[9px] font-black"
+                                >
+                                  {r.vcr?.dataSource === "MANUAL_VCR+TKTDOCUMENT"
+                                    ? "VCR*+"
+                                    : "VCR*"}
+                                </span>
+                              )
                             ) : (
                               <span className="px-1.5 py-0.5 rounded bg-[#F3E9D8] dark:bg-[#3A2212] text-[#6E472B] dark:text-[#DECAB1] text-[9px] font-bold">
                                 MANIFEST
@@ -2039,6 +2085,15 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                         EXCH
                       </span>
                     )}
+                    {vcr?.dataSource && (
+                      <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300 font-bold text-[10px]">
+                        {vcr.dataSource === "TKTDOCUMENT_DB"
+                          ? "TktDocuments"
+                          : vcr.dataSource === "MANUAL_VCR+TKTDOCUMENT"
+                          ? "VCR* + TktDocuments"
+                          : "VCR*"}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -2257,6 +2312,15 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                       {pick(
                         "Détails VCR* non encore importés pour ce billet. Exportez VCR* CMD puis importez le fichier texte.",
                         "VCR* details not imported yet for this ticket. Export VCR* CMD and import the text file."
+                      )}
+                    </div>
+                  )}
+
+                  {vcr?.dataSource === "TKTDOCUMENT_DB" && (
+                    <div className="px-3.5 py-2 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 font-sans text-[11px] text-sky-900 dark:text-sky-200">
+                      {pick(
+                        "Montants, FOP, PNR et calcul tarifaire chargés par défaut depuis TktDocuments (IndexedDB). Importez un fichier PTRVCR* pour obtenir la ventilation par code taxe (YQ, CI, OJ...).",
+                        "Amounts, FOP, PNR, and fare calculation loaded by default from TktDocuments (IndexedDB). Import a PTRVCR* file to break down individual tax codes (YQ, CI, etc.)."
                       )}
                     </div>
                   )}
@@ -2708,6 +2772,196 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                     )}
                   </div>
                 )}
+
+                {/* 7. IndexedDB TktDocuments Metadata Section */}
+                {vcr?.tktDocument && (() => {
+                  const td = vcr.tktDocument;
+                  const candidateFields: Array<[string, string]> = [
+                    ["primary_doc_nbr", td.primary_doc_nbr],
+                    ["end_doc_nbr", td.end_doc_nbr],
+                    ["record_indicator", td.record_indicator],
+                    ["vcr_create_date", td.vcr_create_date],
+                    ["doc_issue_date", td.doc_issue_date],
+                    ["transaction_date_time", td.transaction_date_time],
+                    ["pnr_locator_id", td.pnr_locator_id],
+                    ["crs_pnr_locator", td.crs_pnr_locator],
+                    ["pnr_create_date", td.pnr_create_date],
+                    ["pnr_purge_date", td.pnr_purge_date],
+                    ["customer_full_name", td.customer_full_name],
+                    [
+                      "passenger_type / priced",
+                      [td.passenger_type, td.priced_passenger_type].filter(Boolean).join(" / "),
+                    ],
+                    ["airline_accounting_code", td.airline_accounting_code],
+                    [
+                      "validating_vendor",
+                      [td.validating_vendor_code, td.validating_vendor_nbr, td.vendor_name]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "doc_type / doc_status",
+                      [td.doc_type_code, td.doc_status_code].filter(Boolean).join(" / "),
+                    ],
+                    [
+                      "oac_city / acct / partition",
+                      [td.oac_city_code, td.oac_acct_code, td.oac_default_partition_code]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "oac_station_nbr / iata",
+                      [td.oac_station_nbr, td.doc_issue_aaa_iata_nbr].filter(Boolean).join(" · "),
+                    ],
+                    [
+                      "owning / home / aaa city",
+                      [td.owning_city_code, td.home_city_code, td.aaa_city_code]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "point_of_tkt_issuance / intl",
+                      [td.point_of_tkt_issuance, td.intl_doc_sale_code, td.agent_country_code]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "agent_sine / source_system",
+                      [td.agent_sine, td.source_system_id].filter(Boolean).join(" · "),
+                    ],
+                    [
+                      "tour_code / auto_price",
+                      [td.tour_code, td.auto_price_code, td.settlement_auth_code]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "base_fare",
+                      [td.base_fare_amt, td.base_fare_curr_code].filter(Boolean).join(" "),
+                    ],
+                    [
+                      "equiv_base_fare",
+                      [td.equiv_base_fare_amt, td.equiv_base_fare_curr_code]
+                        .filter(Boolean)
+                        .join(" "),
+                    ],
+                    [
+                      "total_doc_amt",
+                      [td.total_doc_amt, td.total_fare_curr_code].filter(Boolean).join(" "),
+                    ],
+                    [
+                      "owner_curr / base / total",
+                      [td.owner_curr_code, td.base_fare_owner_amt, td.total_doc_owner_amt]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "usd (base / total)",
+                      [
+                        td.base_fare_amt_usd ? `Base $${td.base_fare_amt_usd}` : "",
+                        td.total_doc_amt_usd ? `Total $${td.total_doc_amt_usd}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "add_collect / other_fee",
+                      [
+                        [td.add_collect_amt, td.add_collect_curr_code].filter(Boolean).join(" "),
+                        [td.other_fee_amt, td.other_fee_curr_code].filter(Boolean).join(" "),
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "exchg_change / non_ref_fee",
+                      [
+                        [td.exchg_change_fee_amt, td.exchg_change_fee_curr_code]
+                          .filter(Boolean)
+                          .join(" "),
+                        [td.non_ref_fee_amt, td.non_ref_fee_curr_code].filter(Boolean).join(" "),
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "original_fop / exchg_fop",
+                      [td.original_fop, td.exchg_fop].filter(Boolean).join(" · "),
+                    ],
+                    [
+                      "original_tkt / issue",
+                      [
+                        td.original_tkt_nbr,
+                        td.original_issue_date,
+                        td.original_issue_city,
+                        td.original_iata_nbr,
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "exchg_tkt / cpn / addl",
+                      [td.exchg_tkt_amt, td.exchg_coupon, td.addl_exchg_tkt_data]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                    [
+                      "rates (conv / sell / buy / ich)",
+                      [
+                        td.curr_conver_rate,
+                        td.bank_sell_rate,
+                        td.bank_buy_rate,
+                        td.intl_clear_house_rate,
+                      ]
+                        .filter(Boolean)
+                        .join(" / "),
+                    ],
+                    ["fare_calc", [td.fare_calc, td.fare_calc_type].filter(Boolean).join(" · ")],
+                    ["restrictions", td.restrictions],
+                    [
+                      "indicators",
+                      [
+                        td.refundable_ind ? `REF:${td.refundable_ind}` : "",
+                        td.commissionable_ind ? `COMM:${td.commissionable_ind}` : "",
+                        td.interline_ind ? `INTL:${td.interline_ind}` : "",
+                        td.electronic_document_ind ? `ETKT:${td.electronic_document_ind}` : "",
+                        td.manual_document_ind ? `MAN:${td.manual_document_ind}` : "",
+                        td.tax_ex_ind ? `TAXEX:${td.tax_ex_ind}` : "",
+                        td.voucher_refund_ind ? `VOUCH:${td.voucher_refund_ind}` : "",
+                        td.consumed_at_issue_ind ? `CONS:${td.consumed_at_issue_ind}` : "",
+                        td.data_ind ? `DATA:${td.data_ind}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    ],
+                  ];
+                  const populatedFields = candidateFields.filter(([, val]) =>
+                    Boolean(val && val.trim())
+                  );
+
+                  return (
+                    <div className="space-y-2">
+                      <div className="font-sans font-bold text-xs text-[#4C2812] dark:text-[#F7BA42] flex items-center gap-1.5 uppercase tracking-wider">
+                        <Database className="w-3.5 h-3.5" />
+                        <span>
+                          {pick("Données TktDocuments (IndexedDB)", "TktDocuments Data (IndexedDB)")}
+                        </span>
+                      </div>
+                      <div className="bg-[#FAF7F2] dark:bg-[#28170C] p-4 rounded-xl border border-[#E6D7C3] dark:border-[#4C2812] grid grid-cols-2 gap-3 text-[11px]">
+                        {populatedFields.map(([label, val]) => (
+                          <div key={label} className={val.length > 36 ? "col-span-2" : ""}>
+                            <span className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase block">
+                              {label}
+                            </span>
+                            <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2] break-words">
+                              {val}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Footer */}

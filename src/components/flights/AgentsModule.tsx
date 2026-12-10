@@ -14,6 +14,9 @@ import {
   YAxis,
 } from "recharts";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BarChart3,
   Building2,
   CheckCircle2,
@@ -22,6 +25,7 @@ import {
   RotateCcw,
   Search,
   Shield,
+  Terminal,
   Trash2,
   Upload,
   Users,
@@ -43,6 +47,7 @@ import { Donut3DChart, Donut3DSlice } from "../ui/Donut3DChart";
 import { ExpandableChartCard } from "../ui/ExpandableChartCard";
 import { FilterCombobox } from "../ui/FilterCombobox";
 import { TablePagination } from "../ui/TablePagination";
+import { AgentStationsCommandsModal } from "./AgentStationsCommandsModal";
 
 export type AgentsSubTab = "LIST" | "ANALYTICS";
 
@@ -87,6 +92,72 @@ function formatDutyLabel(code: string, isEn: boolean): string {
   }
 }
 
+type AgentSortCol =
+  | "station"
+  | "agentId"
+  | "initialMarker"
+  | "name"
+  | "status"
+  | "signIn"
+  | "gr"
+  | "ofc"
+  | "areaFlag"
+  | "scr"
+  | "dutyCodes"
+  | "extracted";
+
+type AgentSortDir = "asc" | "desc";
+
+const SABRE_MONTHS: Record<string, number> = {
+  JAN: 0,
+  FEB: 1,
+  MAR: 2,
+  APR: 3,
+  MAY: 4,
+  JUN: 5,
+  JUL: 6,
+  AUG: 7,
+  SEP: 8,
+  OCT: 9,
+  NOV: 10,
+  DEC: 11,
+};
+
+function parseSabreExtractedTimestamp(dateStr: string, timeStr: string): number {
+  const dm = dateStr.trim().toUpperCase().match(/^(\d{2})([A-Z]{3})(\d{2})$/);
+  if (!dm) return 0;
+  const day = parseInt(dm[1], 10);
+  const mon = SABRE_MONTHS[dm[2]];
+  const year = 2000 + parseInt(dm[3], 10);
+  if (mon === undefined) return 0;
+
+  let hours = 0;
+  let minutes = 0;
+  const tm = timeStr.trim().toUpperCase().match(/^(\d{2})(\d{2})([AP])?$/);
+  if (tm) {
+    hours = parseInt(tm[1], 10);
+    minutes = parseInt(tm[2], 10);
+    const mer = tm[3];
+    if (mer === "A") {
+      if (hours === 12) hours = 0;
+    } else if (mer === "P") {
+      if (hours < 12) hours += 12;
+    }
+  }
+  return Date.UTC(year, mon, day, hours, minutes);
+}
+
+function compareTextValues(a: string, b: string, emptyLast = true): number | null {
+  const va = (a || "").trim();
+  const vb = (b || "").trim();
+  if (emptyLast) {
+    if (!va && !vb) return 0;
+    if (!va) return 1;
+    if (!vb) return -1;
+  }
+  return va.localeCompare(vb, undefined, { numeric: true, sensitivity: "base" });
+}
+
 export const AgentsModule: React.FC<AgentsModuleProps> = ({
   activeSubPage,
   onChangeSubPage,
@@ -122,9 +193,12 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
 
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
+  const [sortCol, setSortCol] = useState<AgentSortCol | null>(null);
+  const [sortDir, setSortDir] = useState<AgentSortDir>("asc");
   const [uploadFeedback, setUploadFeedback] = useState<string>("");
   const [uploadError, setUploadError] = useState<string>("");
   const [mergeOnImport, setMergeOnImport] = useState<boolean>(false);
+  const [isCommandsModalOpen, setIsCommandsModalOpen] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -274,13 +348,153 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
     setCurrentPage(1);
   };
 
+  const handleSort = (col: AgentSortCol) => {
+    if (sortCol === col) {
+      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+    } else {
+      setSortCol(col);
+      setSortDir("asc");
+    }
+    setCurrentPage(1);
+  };
+
+  const renderSortIcon = (col: AgentSortCol) => {
+    if (sortCol !== col) {
+      return <ArrowUpDown className="w-3 h-3 opacity-45 shrink-0" />;
+    }
+    return sortDir === "asc" ? (
+      <ArrowUp className="w-3 h-3 text-[#E89C1D] dark:text-[#F7BA42] shrink-0" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-[#E89C1D] dark:text-[#F7BA42] shrink-0" />
+    );
+  };
+
+  const sortedAgents = useMemo<AgentEprRecord[]>(() => {
+    if (!sortCol) return filteredAgents;
+    const mul = sortDir === "asc" ? 1 : -1;
+
+    return [...filteredAgents].sort((a, b) => {
+      switch (sortCol) {
+        case "station": {
+          const cmp = a.station.localeCompare(b.station, undefined, {
+            sensitivity: "base",
+          });
+          return cmp !== 0
+            ? cmp * mul
+            : a.agentIdFull.localeCompare(b.agentIdFull, undefined, { numeric: true });
+        }
+        case "agentId": {
+          const numA = /^\d+$/.test(a.agentIdNumeric)
+            ? Number(a.agentIdNumeric)
+            : Number.NaN;
+          const numB = /^\d+$/.test(b.agentIdNumeric)
+            ? Number(b.agentIdNumeric)
+            : Number.NaN;
+          if (!Number.isNaN(numA) && !Number.isNaN(numB) && numA !== numB) {
+            return (numA - numB) * mul;
+          }
+          const agCmp = a.agencyCode.localeCompare(b.agencyCode, undefined, {
+            sensitivity: "base",
+          });
+          if (agCmp !== 0) return agCmp * mul;
+          return (
+            a.agentIdFull.localeCompare(b.agentIdFull, undefined, {
+              numeric: true,
+              sensitivity: "base",
+            }) * mul
+          );
+        }
+        case "initialMarker": {
+          const va = (a.initialMarker || "").trim();
+          const vb = (b.initialMarker || "").trim();
+          if (!va && !vb) return 0;
+          if (!va) return 1;
+          if (!vb) return -1;
+          return (
+            (compareTextValues(va, vb, false) ?? 0) * mul ||
+            a.name.localeCompare(b.name, undefined, { sensitivity: "base" })
+          );
+        }
+        case "name":
+          return (
+            a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) * mul ||
+            a.station.localeCompare(b.station)
+          );
+        case "status": {
+          const cmp = a.status.localeCompare(b.status);
+          return cmp !== 0
+            ? cmp * mul
+            : a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+        }
+        case "signIn": {
+          const cmp = a.signIn.localeCompare(b.signIn, undefined, {
+            numeric: true,
+            sensitivity: "base",
+          });
+          return cmp !== 0
+            ? cmp * mul
+            : a.compositeSignIn.localeCompare(b.compositeSignIn, undefined, {
+                numeric: true,
+                sensitivity: "base",
+              }) * mul;
+        }
+        case "gr":
+          return (
+            (compareTextValues(a.gr, b.gr, true) ?? 0) *
+            ((a.gr || "").trim() && (b.gr || "").trim() ? mul : 1)
+          );
+        case "ofc":
+          return (
+            (compareTextValues(a.ofc, b.ofc, true) ?? 0) *
+            ((a.ofc || "").trim() && (b.ofc || "").trim() ? mul : 1)
+          );
+        case "areaFlag": {
+          const va = (a.areaFlag || "").trim();
+          const vb = (b.areaFlag || "").trim();
+          if (!va && !vb) return 0;
+          if (!va) return 1;
+          if (!vb) return -1;
+          return va.localeCompare(vb, undefined, { sensitivity: "base" }) * mul;
+        }
+        case "scr":
+          return (
+            (compareTextValues(a.scr, b.scr, true) ?? 0) *
+            ((a.scr || "").trim() && (b.scr || "").trim() ? mul : 1)
+          );
+        case "dutyCodes": {
+          const va = (a.dutyCodes || "").trim();
+          const vb = (b.dutyCodes || "").trim();
+          if (!va && !vb) return 0;
+          if (!va) return 1;
+          if (!vb) return -1;
+          return (
+            va.localeCompare(vb, undefined, { numeric: true, sensitivity: "base" }) *
+            mul
+          );
+        }
+        case "extracted": {
+          const tsA = parseSabreExtractedTimestamp(a.extractedDate, a.extractedTime);
+          const tsB = parseSabreExtractedTimestamp(b.extractedDate, b.extractedTime);
+          if (tsA !== tsB) return (tsA - tsB) * mul;
+          return (
+            `${a.extractedDate} ${a.extractedTime}`.localeCompare(
+              `${b.extractedDate} ${b.extractedTime}`
+            ) * mul
+          );
+        }
+        default:
+          return 0;
+      }
+    });
+  }, [filteredAgents, sortCol, sortDir]);
+
   // Pagination slice
-  const totalPages = Math.max(1, Math.ceil(filteredAgents.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(sortedAgents.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
   const paginatedAgents = useMemo(() => {
     const start = (safePage - 1) * pageSize;
-    return filteredAgents.slice(start, start + pageSize);
-  }, [filteredAgents, safePage, pageSize]);
+    return sortedAgents.slice(start, start + pageSize);
+  }, [sortedAgents, safePage, pageSize]);
 
   // Analytics datasets computed on filteredAgents
   const analytics = useMemo(() => {
@@ -595,18 +809,27 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
               <span>{pick("Fusionner à l'import", "Merge on import")}</span>
             </label>
 
-            {filteredAgents.length > 0 && (
+            {sortedAgents.length > 0 && (
               <button
                 type="button"
                 onClick={() =>
-                  exportAgentsDirectoryToExcel(filteredAgents, language)
+                  exportAgentsDirectoryToExcel(sortedAgents, language)
                 }
                 className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#321B0A] dark:text-[#FAF7F2] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Excel ({filteredAgents.length})</span>
+                <span>Excel ({sortedAgents.length})</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setIsCommandsModalOpen(true)}
+              className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>{pick("Commandes Stations (.txt)", "Station Commands (.txt)")}</span>
+            </button>
 
             <label className="px-3 py-1.5 rounded-xl bg-[#4C2812] hover:bg-[#321B0A] dark:bg-[#E89C1D] dark:hover:bg-[#F7BA42] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
               <Upload className="w-3.5 h-3.5" />
@@ -867,6 +1090,16 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
                 {pick("Importer un fichier EPR (.txt)", "Import EPR file (.txt)")}
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setIsCommandsModalOpen(true)}
+              className="px-4 py-2 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>
+                {pick("Extraire commandes stations (.txt)", "Export station commands (.txt)")}
+              </span>
+            </button>
           </div>
         </div>
       ) : subTab === "LIST" ? (
@@ -876,19 +1109,149 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
             <table className="w-full text-left border-collapse text-xs">
               <thead className="bg-[#FAF7F2] dark:bg-[#28170C] border-b border-[#E6D7C3] dark:border-[#4C2812] text-[#6E472B] dark:text-[#F7BA42] uppercase tracking-wider font-bold text-[10px]">
                 <tr>
-                  <th className="py-3 pl-4 pr-2">Station</th>
-                  <th className="py-3 px-2">Agent ID</th>
-                  <th className="py-3 px-2">{pick("Init.", "Init.")}</th>
-                  <th className="py-3 px-3">{pick("Nom (NAME)", "Name")}</th>
-                  <th className="py-3 px-2">ST</th>
-                  <th className="py-3 px-2">A/S (S/I)</th>
-                  <th className="py-3 px-2">GR</th>
-                  <th className="py-3 px-2">OFC</th>
-                  <th className="py-3 px-2">A</th>
-                  <th className="py-3 px-2">SCR</th>
-                  <th className="py-3 px-3">Duty Codes</th>
+                  <th className="py-3 pl-4 pr-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("station")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "station" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("station")}
+                      <span>Station</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("agentId")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "agentId" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("agentId")}
+                      <span>Agent ID</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("initialMarker")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "initialMarker" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("initialMarker")}
+                      <span>{pick("Init.", "Init.")}</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-3">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("name")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "name" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("name")}
+                      <span>{pick("Nom (NAME)", "Name")}</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("status")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "status" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("status")}
+                      <span>ST</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("signIn")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "signIn" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("signIn")}
+                      <span>A/S (S/I)</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("gr")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "gr" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("gr")}
+                      <span>GR</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("ofc")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "ofc" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("ofc")}
+                      <span>OFC</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("areaFlag")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "areaFlag" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("areaFlag")}
+                      <span>A</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("scr")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "scr" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("scr")}
+                      <span>SCR</span>
+                    </button>
+                  </th>
+                  <th className="py-3 px-3">
+                    <button
+                      type="button"
+                      onClick={() => handleSort("dutyCodes")}
+                      className={`inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "dutyCodes" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("dutyCodes")}
+                      <span>Duty Codes</span>
+                    </button>
+                  </th>
                   <th className="py-3 pl-2 pr-4 text-right">
-                    {pick("Extraction", "Extracted")}
+                    <button
+                      type="button"
+                      onClick={() => handleSort("extracted")}
+                      className={`inline-flex items-center gap-1 ml-auto cursor-pointer transition-colors whitespace-nowrap hover:text-[#4C2812] dark:hover:text-[#FDE68A] ${
+                        sortCol === "extracted" ? "text-[#4C2812] dark:text-[#FAF7F2]" : ""
+                      }`}
+                    >
+                      {renderSortIcon("extracted")}
+                      <span>{pick("Extraction", "Extracted")}</span>
+                    </button>
                   </th>
                 </tr>
               </thead>
@@ -1567,6 +1930,12 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
           </div>
         </div>
       )}
+
+      <AgentStationsCommandsModal
+        isOpen={isCommandsModalOpen}
+        onClose={() => setIsCommandsModalOpen(false)}
+        loadedEprStations={directory.stations.map((s) => s.station)}
+      />
     </div>
   );
 };

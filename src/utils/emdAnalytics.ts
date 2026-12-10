@@ -512,7 +512,8 @@ export function computeEmdAnalytics(
 
     if (cls.isExcessBaggage) excessBaggageEmds++;
     if (
-      /IN-FLIGHT|UPGRADE/i.test(d.reasonForIssuance || "") ||
+      (d.tktDocument?.emd_rfi_code || "").trim().toUpperCase() === "G" ||
+      /IN-?FLIGHT|UPGRADE/i.test(d.reasonForIssuance || "") ||
       cls.inFlightUpgradeCount > 0
     ) {
       inFlightServiceEmds++;

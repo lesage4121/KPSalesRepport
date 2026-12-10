@@ -16,6 +16,7 @@ import {
   TicketVcrMonetaryValue,
   TicketVcrTaxCategory,
   TicketVcrTaxItem,
+  TktDocumentRow,
   FareCalcBreakdown,
   FareCalcComponent,
   FareCalcSector,
@@ -29,19 +30,24 @@ import {
   convertAmountBetweenCurrencies,
   convertEmdDetailToCurrency,
   formatCleanNumber,
+  formatCompositeAgentId,
   formatCurrencyAmount,
+  formatTktDocDateToSabre,
   getEmdLinkedTicketNumber,
   isEmdUsed,
+  mapTktDocStatusToCouponStatus,
   normalizeBaseTicketNumber,
   normalizeEmdNumber,
   parseDcsDateMeta,
 } from "./emdAudit";
 import { downloadAnsiFile } from "./flightParser";
 import {
+  getDcsFlightDateSortOrder,
   normalizeDcsFlightDate,
   buildCleanStationChain,
   normalizeChainedJourneySegments,
 } from "./manifestParser";
+import { normalizePrimaryDocNbr } from "./tktDocumentsDb";
 import {
   IATA_TAXES_DICTIONARY,
   getCustomIataTaxOverride,
@@ -838,6 +844,10 @@ export function getTaxCodeDescription(
     IP: ["Taxe infrastructure passagers", "Passenger Infrastructure Charge"],
     G6: ["Taxe gouvernementale aviation", "Government Aviation Levy"],
     I3: ["Redevance contrôle aérien / sûreté", "Air Control / Security Fee"],
+    TFC: [
+      "Taxes & Surcharges Globales (TktDocument — sans détail PTRVCR*)",
+      "Total TFC Taxes & Surcharges (TktDocument — no PTRVCR* breakdown)",
+    ],
   };
   const found = dict[c];
   if (found) return isEn ? found[1] : found[0];
@@ -854,7 +864,17 @@ export function classifyTicketChannel(detail?: TicketVcrDetail): string {
   const oac = (detail.oac || "").toUpperCase();
   if (city.endsWith("AP") || oac.includes(" AP ")) return "AP";
   if (city.endsWith("CT") || oac.includes(" CT ")) return "CT";
-  if (city.endsWith("EM") || crs.includes("WEB") || crs.includes("IB")) return "IB";
+  if (
+    city.endsWith("EM") ||
+    city.endsWith("IB") ||
+    oac.includes(" IB ") ||
+    oac.includes(" WEB ") ||
+    oac.includes(" EM ") ||
+    crs.includes("WEB") ||
+    crs.includes("IB")
+  ) {
+    return "IB";
+  }
   if (crs.includes("1G") || crs.includes("1A") || crs.includes("1S") || crs.includes("1P")) {
     return "GDS";
   }
@@ -1513,6 +1533,770 @@ export function clearStoredTicketDetails(): void {
   } catch {
     // Ignore
   }
+}
+
+// ---------- IndexedDB TktDocuments Default Fallback & Enrichment ----------
+
+function parseTktDocNum(raw?: string): number | undefined {
+  const clean = (raw || "").trim();
+  if (!clean) return undefined;
+  const num = parseFloat(clean.replace(/,/g, ""));
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function makeTktDocMonetaryValue(
+  currency?: string,
+  amountStr?: string
+): TicketVcrMonetaryValue | undefined {
+  const cur = (currency || "").trim().toUpperCase();
+  const rawAmt = (amountStr || "").trim();
+  const num = parseTktDocNum(rawAmt);
+  if (num === undefined) return undefined;
+  if (!cur && num === 0) return undefined;
+  return {
+    currency: cur || "XOF",
+    amount: num,
+    rawAmount: rawAmt,
+  };
+}
+
+function pickBestTicketMonetary(
+  candidates: Array<TicketVcrMonetaryValue | undefined>
+): TicketVcrMonetaryValue | undefined {
+  let firstDefined: TicketVcrMonetaryValue | undefined;
+  for (const cand of candidates) {
+    if (!cand) continue;
+    if (!firstDefined) firstDefined = cand;
+    if (cand.amount > 0) return cand;
+  }
+  return firstDefined;
+}
+
+function buildCouponsFromTktDocument(
+  doc: TktDocumentRow,
+  fareCalcBreakdown: FareCalcBreakdown | undefined,
+  dateOfIssue: string | undefined,
+  docLevelStatus: string,
+  legs: TicketMatchedLeg[]
+): TicketVcrCoupon[] {
+  const carrierFallback =
+    (doc.validating_vendor_code || "").trim().toUpperCase() || "KP";
+  const sortedLegs = normalizeChainedJourneySegments(
+    [...legs].sort((a, b) => a.dateSortOrder - b.dateSortOrder)
+  );
+  const legUsedFlags = sortedLegs.map(() => false);
+  const isDocTerminalNonFlown =
+    docLevelStatus === "VOID" ||
+    docLevelStatus === "RFND" ||
+    docLevelStatus === "EXCH";
+
+  const parseFlightParts = (label: string, fallbackAirline: string) => {
+    const parts = (label || "").trim().split(/\s+/);
+    if (parts.length >= 2) {
+      return { airline: parts[0].toUpperCase(), flightNumber: parts[1].toUpperCase() };
+    }
+    return { airline: fallbackAirline, flightNumber: parts[0] || "OPEN" };
+  };
+
+  const resolveLegCouponStatus = (leg: TicketMatchedLeg): string => {
+    if (isDocTerminalNonFlown) return docLevelStatus;
+    const ms = (leg.manifestStatus || "").trim().toUpperCase();
+    if (ms) return ms;
+    return docLevelStatus === "USED" ? "USED" : "OPEN";
+  };
+
+  const flatSectors: Array<{
+    origin: string;
+    destination: string;
+    airline: string;
+    isTransitPoint: boolean;
+    fareBasis?: string;
+  }> = [];
+  if (fareCalcBreakdown && fareCalcBreakdown.components.length > 0) {
+    for (const comp of fareCalcBreakdown.components) {
+      for (const sec of comp.sectors) {
+        flatSectors.push({
+          origin: sec.origin,
+          destination: sec.destination,
+          airline: sec.airline || carrierFallback,
+          isTransitPoint: sec.isTransitPoint,
+          fareBasis: comp.fareBasis,
+        });
+      }
+    }
+  }
+
+  const coupons: TicketVcrCoupon[] = [];
+  const usedCouponNumbers = new Set<string>();
+
+  if (flatSectors.length > 0) {
+    for (let idx = 0; idx < flatSectors.length; idx++) {
+      const sec = flatSectors[idx];
+
+      // 1. Exact origin -> destination match (respecting metro codes like DKR/DSS)
+      let legIdx = sortedLegs.findIndex(
+        (l, i) =>
+          !legUsedFlags[i] &&
+          sameCityAirport(l.origin, sec.origin) &&
+          sameCityAirport(l.destination, sec.destination)
+      );
+      // 2. Fallback match by boardPoint (handles thru-flight/split-sector legs)
+      if (legIdx < 0) {
+        legIdx = sortedLegs.findIndex(
+          (l, i) => !legUsedFlags[i] && sameCityAirport(l.origin, sec.origin)
+        );
+      }
+
+      const matchedLeg = legIdx >= 0 ? sortedLegs[legIdx] : undefined;
+      if (legIdx >= 0) legUsedFlags[legIdx] = true;
+
+      let cpnNum = matchedLeg?.couponNumber
+        ? String(parseInt(matchedLeg.couponNumber.replace(/^C/i, ""), 10) || idx + 1)
+        : String(idx + 1);
+      while (usedCouponNumbers.has(cpnNum)) {
+        cpnNum = String(parseInt(cpnNum, 10) + 1);
+      }
+      usedCouponNumbers.add(cpnNum);
+
+      const flt = matchedLeg
+        ? parseFlightParts(matchedLeg.flightLabel, sec.airline)
+        : { airline: sec.airline || carrierFallback, flightNumber: "OPEN" };
+
+      coupons.push({
+        couponNumber: cpnNum,
+        stopoverCode: sec.isTransitPoint ? "X" : undefined,
+        airline: flt.airline,
+        flightNumber: flt.flightNumber,
+        bookingClass:
+          matchedLeg?.bookingClass ||
+          (sec.fareBasis ? sec.fareBasis.slice(0, 1) : "Y"),
+        date: matchedLeg?.date || dateOfIssue || "OPEN",
+        boardPoint: sec.origin,
+        offPoint: sec.destination,
+        route: `${sec.origin}${sec.destination}`,
+        time: "",
+        pnrStatus: "OK",
+        baggageAllowance: "",
+        status: matchedLeg ? resolveLegCouponStatus(matchedLeg) : docLevelStatus,
+        fareBasis: sec.fareBasis,
+      });
+    }
+    return coupons;
+  }
+
+  // Fallback when FARE CALC could not be parsed: synthesize coupons from manifest legs
+  if (sortedLegs.length > 0) {
+    sortedLegs.forEach((leg, idx) => {
+      let cpnNum = leg.couponNumber
+        ? String(parseInt(leg.couponNumber.replace(/^C/i, ""), 10) || idx + 1)
+        : String(idx + 1);
+      while (usedCouponNumbers.has(cpnNum)) {
+        cpnNum = String(parseInt(cpnNum, 10) + 1);
+      }
+      usedCouponNumbers.add(cpnNum);
+
+      const flt = parseFlightParts(leg.flightLabel, carrierFallback);
+      const board = (leg.origin || "").toUpperCase();
+      const off = (leg.destination || "").toUpperCase();
+      coupons.push({
+        couponNumber: cpnNum,
+        airline: flt.airline,
+        flightNumber: flt.flightNumber,
+        bookingClass: leg.bookingClass || "Y",
+        date: leg.date || dateOfIssue || "OPEN",
+        boardPoint: board,
+        offPoint: off,
+        route: `${board}${off}`,
+        time: "",
+        pnrStatus: "OK",
+        baggageAllowance: "",
+        status: resolveLegCouponStatus(leg),
+      });
+    });
+    return coupons;
+  }
+
+  // Last-resort single coupon when neither FARE CALC nor manifest legs exist
+  coupons.push({
+    couponNumber: "1",
+    airline: carrierFallback,
+    flightNumber: "OPEN",
+    bookingClass: "Y",
+    date: dateOfIssue || "OPEN",
+    boardPoint: (doc.oac_city_code || doc.home_city_code || "").toUpperCase(),
+    offPoint: "",
+    route: (doc.oac_city_code || doc.home_city_code || "").toUpperCase(),
+    time: "",
+    pnrStatus: "OK",
+    baggageAllowance: "",
+    status: docLevelStatus,
+  });
+  return coupons;
+}
+
+export function buildTicketVcrDetailFromTktDocument(
+  doc: TktDocumentRow,
+  hint?: {
+    legs?: TicketMatchedLeg[];
+    paxNames?: string[];
+    pnrs?: string[];
+  }
+): TicketVcrDetail {
+  const ticketNumber = normalizeTicketNumber(doc.primary_doc_nbr);
+  const dateOfIssue = formatTktDocDateToSabre(
+    doc.doc_issue_date || doc.vcr_create_date || doc.original_issue_date
+  );
+
+  const posClean = (doc.point_of_tkt_issuance || "").trim().toUpperCase();
+  const oacCityClean = (doc.oac_city_code || "").trim().toUpperCase();
+  const issuingStation =
+    (
+      oacCityClean ||
+      doc.home_city_code ||
+      doc.owning_city_code ||
+      doc.aaa_city_code ||
+      doc.original_issue_city ||
+      (/^[A-Z]{3}$/.test(posClean) ? posClean : "") ||
+      ""
+    )
+      .trim()
+      .toUpperCase() || undefined;
+  const oacAcct = (doc.oac_acct_code || "").trim().toUpperCase();
+  const issuingCity = issuingStation
+    ? `${issuingStation}${oacAcct}`
+    : posClean || undefined;
+  const iataNumber =
+    (
+      doc.doc_issue_aaa_iata_nbr ||
+      doc.oac_station_nbr ||
+      doc.original_iata_nbr ||
+      ""
+    ).trim() || undefined;
+  const agentSignIn = (doc.agent_sine || "").trim().toUpperCase();
+  const issuingAgent = formatCompositeAgentId(issuingStation, agentSignIn);
+
+  const pnr =
+    (doc.pnr_locator_id || doc.crs_pnr_locator || hint?.pnrs?.[0] || "")
+      .trim()
+      .toUpperCase() || undefined;
+  const purgeFmt = formatTktDocDateToSabre(doc.pnr_purge_date);
+  const pnrRaw = pnr
+    ? purgeFmt
+      ? `${pnr}/${purgeFmt}`
+      : pnr
+    : purgeFmt
+    ? `PURGED/${purgeFmt}`
+    : undefined;
+
+  const oacParts = [
+    doc.oac_default_partition_code,
+    doc.oac_city_code,
+    doc.oac_acct_code,
+    doc.oac_station_nbr,
+  ]
+    .map((s) => (s || "").trim().toUpperCase())
+    .filter(Boolean);
+  const oac = oacParts.join(" ") || undefined;
+
+  const crsParts = [doc.source_system_id, doc.point_of_tkt_issuance]
+    .map((s) => (s || "").trim().toUpperCase())
+    .filter(Boolean);
+  const crs = crsParts.join(" ") || undefined;
+
+  const passengerName =
+    (doc.customer_full_name || "").trim().toUpperCase() ||
+    (hint?.paxNames?.[0] || "").trim().toUpperCase() ||
+    "N/D";
+
+  const roe =
+    parseTktDocNum(doc.curr_conver_rate) ||
+    parseTktDocNum(doc.bank_sell_rate) ||
+    parseTktDocNum(doc.bank_buy_rate) ||
+    parseTktDocNum(doc.intl_clear_house_rate);
+  const rawFareCalc = (doc.fare_calc || "").trim();
+  const fareCalcBreakdown = rawFareCalc
+    ? parseFareCalculation(rawFareCalc, roe)
+    : undefined;
+  const effectiveRoe = roe ?? fareCalcBreakdown?.roe;
+
+  const ownerCurr = (doc.owner_curr_code || "").trim().toUpperCase();
+  const baseCurr = (doc.base_fare_curr_code || "").trim().toUpperCase();
+  const equivCurr = (doc.equiv_base_fare_curr_code || "").trim().toUpperCase();
+  const totalCurr = (
+    doc.total_fare_curr_code ||
+    equivCurr ||
+    baseCurr ||
+    ownerCurr ||
+    "XOF"
+  )
+    .trim()
+    .toUpperCase();
+
+  const baseFare = pickBestTicketMonetary([
+    makeTktDocMonetaryValue(baseCurr || totalCurr, doc.base_fare_amt),
+    ownerCurr ? makeTktDocMonetaryValue(ownerCurr, doc.base_fare_owner_amt) : undefined,
+    makeTktDocMonetaryValue("USD", doc.base_fare_amt_usd),
+  ]);
+
+  const equivPaid = pickBestTicketMonetary([
+    makeTktDocMonetaryValue(equivCurr || totalCurr, doc.equiv_base_fare_amt),
+    ownerCurr && ownerCurr !== baseFare?.currency
+      ? makeTktDocMonetaryValue(ownerCurr, doc.base_fare_owner_amt)
+      : undefined,
+  ]);
+
+  const ticketTotal = pickBestTicketMonetary([
+    makeTktDocMonetaryValue(totalCurr, doc.total_doc_amt),
+    ownerCurr ? makeTktDocMonetaryValue(ownerCurr, doc.total_doc_owner_amt) : undefined,
+    makeTktDocMonetaryValue("USD", doc.total_doc_amt_usd),
+  ]);
+  const grandTotal = ticketTotal;
+
+  // FOP entries
+  const fopEntries: TicketVcrFopEntry[] = [];
+  const pushFopTokens = (rawStr: string | undefined, kind: TicketVcrFopEntry["kind"]) => {
+    const clean = (rawStr || "").trim().toUpperCase();
+    if (!clean) return;
+    const parts = clean
+      .split(/[\/,;]+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    for (const p of parts) {
+      const tokens = p.split(/\s+/).filter(Boolean);
+      const method = tokens[0] || p;
+      let currency: string | undefined;
+      let amount: number | undefined;
+      for (const tk of tokens.slice(1)) {
+        if (/^[A-Z]{3}$/.test(tk) && !currency) currency = tk;
+        else if (/^[\d.,]+$/.test(tk)) {
+          const v = parseTktDocNum(tk);
+          if (v !== undefined) amount = v;
+        }
+      }
+      fopEntries.push({
+        kind,
+        method,
+        currency,
+        amount,
+        raw: p,
+      });
+    }
+  };
+  pushFopTokens(doc.original_fop, "FOP");
+  if ((doc.exchg_fop || "").trim()) {
+    pushFopTokens(doc.exchg_fop, "EXCHANGE");
+  }
+  const fopPrimary = fopEntries.filter((f) => f.kind === "FOP" || f.kind === "A/C");
+  const fopSummary =
+    Array.from(
+      new Set((fopPrimary.length > 0 ? fopPrimary : fopEntries).map((f) => f.method))
+    ).join(" / ") || "—";
+
+  // Fees & exchange details
+  const addCollectNum = parseTktDocNum(doc.add_collect_amt);
+  const addCollectAmount =
+    addCollectNum !== undefined && addCollectNum > 0 ? addCollectNum : undefined;
+  const origTicketNumber = normalizeTicketNumber(doc.original_tkt_nbr) || undefined;
+  const origIssueDateFmt = formatTktDocDateToSabre(doc.original_issue_date);
+  const origIssueCityClean = (doc.original_issue_city || "").trim().toUpperCase();
+  const origIssueDatePlace =
+    [origIssueDateFmt, origIssueCityClean].filter(Boolean).join("/") || undefined;
+  const origIataNumber = (doc.original_iata_nbr || "").trim() || undefined;
+  const exchgChangeFeeNum = parseTktDocNum(doc.exchg_change_fee_amt);
+  const changeFeeInfo =
+    exchgChangeFeeNum && exchgChangeFeeNum > 0
+      ? `CHGFEE ${(doc.exchg_change_fee_curr_code || totalCurr).toUpperCase()} ${doc.exchg_change_fee_amt.trim()}`
+      : undefined;
+
+  const docStatusUpper = (doc.doc_status_code || "").trim().toUpperCase();
+  const isExchange = Boolean(
+    (origTicketNumber && origTicketNumber.length >= 10) ||
+      (addCollectAmount && addCollectAmount > 0) ||
+      (exchgChangeFeeNum && exchgChangeFeeNum > 0) ||
+      (doc.exchg_fop || "").trim() ||
+      (doc.addl_exchg_tkt_data || "").trim() ||
+      docStatusUpper === "E" ||
+      docStatusUpper === "EXCH"
+  );
+
+  // Sum carrier / other / OB fees in ticketTotal currency when available
+  let sameCurrFees = 0;
+  let primaryFeeCurrency = "";
+  const feePairs: Array<[string | undefined, string | undefined]> = [
+    [doc.exchg_change_fee_curr_code, doc.exchg_change_fee_amt],
+    [doc.other_fee_curr_code, doc.other_fee_amt],
+    [doc.ob_fee_total_curr_code, doc.ob_fee_total],
+    [doc.non_ref_fee_curr_code, doc.non_ref_fee_amt],
+    [doc.pta_svc_charge_curr_code, doc.pta_svc_charge_amt],
+  ];
+  for (const [fCurrRaw, fAmtRaw] of feePairs) {
+    const val = parseTktDocNum(fAmtRaw);
+    if (!val || val <= 0) continue;
+    const fCurr = (fCurrRaw || totalCurr).trim().toUpperCase();
+    if (!primaryFeeCurrency) primaryFeeCurrency = fCurr;
+    if (fCurr === (ticketTotal?.currency || totalCurr)) {
+      sameCurrFees += val;
+    } else if (ticketTotal) {
+      const conv = convertAmountBetweenCurrencies(
+        val,
+        fCurr,
+        ticketTotal.currency,
+        DEFAULT_XOF_RATES
+      );
+      if (conv !== null) sameCurrFees += conv;
+    }
+  }
+  const feeTotal =
+    sameCurrFees > 0
+      ? {
+          currency: ticketTotal?.currency || primaryFeeCurrency || totalCurr,
+          amount: Number(sameCurrFees.toFixed(2)),
+          rawAmount: String(Number(sameCurrFees.toFixed(2))),
+        }
+      : undefined;
+
+  // Synthesize aggregate TFC tax bucket when TotalDocAmt > BaseFare (and not itemized by PTRVCR*)
+  const taxes: TicketVcrTaxItem[] = [];
+  let tfcTotal: TicketVcrMonetaryValue | undefined;
+  if (ticketTotal && ticketTotal.amount > 0) {
+    const baseSource =
+      equivPaid && equivPaid.amount > 0
+        ? equivPaid
+        : baseFare && baseFare.amount > 0
+        ? baseFare
+        : undefined;
+    let baseInTotalCurr: number | null = null;
+    if (baseSource) {
+      if (baseSource.currency === ticketTotal.currency) {
+        baseInTotalCurr = baseSource.amount;
+      } else {
+        baseInTotalCurr = convertAmountBetweenCurrencies(
+          baseSource.amount,
+          baseSource.currency,
+          ticketTotal.currency,
+          DEFAULT_XOF_RATES
+        );
+      }
+    }
+    if (baseInTotalCurr !== null && baseInTotalCurr >= 0) {
+      const gap = Number(
+        (ticketTotal.amount - baseInTotalCurr - sameCurrFees).toFixed(2)
+      );
+      if (gap > 0.01) {
+        tfcTotal = {
+          currency: ticketTotal.currency,
+          amount: gap,
+          rawAmount: String(gap),
+        };
+        taxes.push({
+          code: "TFC",
+          currency: ticketTotal.currency,
+          amount: gap,
+          rawAmount: String(gap),
+          isPaidPreviously: false,
+          category: "PAYABLE_TAX",
+        });
+      }
+    }
+  }
+
+  const docLevelStatus = mapTktDocStatusToCouponStatus(
+    doc.doc_status_code,
+    doc.consumed_at_issue_ind,
+    doc.voucher_refund_ind
+  );
+
+  const coupons = buildCouponsFromTktDocument(
+    doc,
+    fareCalcBreakdown,
+    dateOfIssue,
+    docLevelStatus,
+    hint?.legs || []
+  );
+
+  const detail: TicketVcrDetail = {
+    ticketNumber,
+    dateOfIssue: dateOfIssue || undefined,
+    issuingCity,
+    issuingStation,
+    issuingChannel: oacAcct || undefined,
+    iataNumber,
+    issuingAgent,
+    pnr,
+    pnrRaw,
+    countryCode: (doc.agent_country_code || "").trim().toUpperCase() || undefined,
+    oac,
+    crs,
+    passengerName,
+    totalCouponsCount: coupons.length,
+    coupons,
+    fareCalc: rawFareCalc || undefined,
+    fareCalcBreakdown,
+    roe: effectiveRoe,
+    fcpi: (doc.fare_calc_type || "").trim().toUpperCase() || undefined,
+    ticketedPsgrType: (doc.passenger_type || "").trim().toUpperCase() || undefined,
+    pricedPsgrType: (doc.priced_passenger_type || "").trim().toUpperCase() || undefined,
+    baseFare,
+    equivPaid,
+    tfcTotal,
+    ticketTotal,
+    feeTotal,
+    grandTotal,
+    taxes,
+    fopEntries,
+    fopSummary,
+    isExchange,
+    origTicketNumber,
+    origIssueDatePlace,
+    origIataNumber,
+    addCollectAmount,
+    changeFeeInfo,
+    endorsementsRestrictions: (doc.restrictions || "").trim() || undefined,
+    tourCode: (doc.tour_code || "").trim() || undefined,
+    docStatusCode: docStatusUpper || undefined,
+    dataSource: "TKTDOCUMENT_DB",
+    tktDocument: doc,
+    wincmd: generateVcrWincmdCommand(ticketNumber),
+    updatedAt: doc.transaction_date_time || doc.vcr_create_date || undefined,
+  };
+
+  detail.issuingChannel = classifyTicketChannel(detail);
+  return detail;
+}
+
+export function mergeTicketVcrDetailWithTktDocument(
+  existingDetail: TicketVcrDetail | undefined,
+  doc: TktDocumentRow | undefined,
+  hint?: {
+    legs?: TicketMatchedLeg[];
+    paxNames?: string[];
+    pnrs?: string[];
+  }
+): TicketVcrDetail | undefined {
+  if (!doc) return existingDetail;
+  const fromDoc = buildTicketVcrDetailFromTktDocument(doc, hint);
+  if (!existingDetail) return fromDoc;
+
+  const pickMon = (
+    primary?: TicketVcrMonetaryValue,
+    fallback?: TicketVcrMonetaryValue
+  ) => {
+    if (primary && primary.amount > 0) return primary;
+    if (fallback && fallback.amount > 0) return fallback;
+    return primary || fallback;
+  };
+
+  const mergedCity = existingDetail.issuingCity || fromDoc.issuingCity;
+  const mergedStation =
+    existingDetail.issuingStation ||
+    (mergedCity ? mergedCity.slice(0, 3) : undefined) ||
+    fromDoc.issuingStation;
+
+  const merged: TicketVcrDetail = {
+    ...existingDetail,
+    ticketNumber: existingDetail.ticketNumber || fromDoc.ticketNumber,
+    dateOfIssue: existingDetail.dateOfIssue || fromDoc.dateOfIssue,
+    issuingCity: mergedCity,
+    issuingStation: mergedStation,
+    iataNumber: existingDetail.iataNumber || fromDoc.iataNumber,
+    issuingAgent:
+      existingDetail.issuingAgent && existingDetail.issuingAgent !== "—"
+        ? existingDetail.issuingAgent
+        : fromDoc.issuingAgent,
+    pnr: existingDetail.pnr || fromDoc.pnr,
+    pnrRaw: existingDetail.pnrRaw || fromDoc.pnrRaw,
+    countryCode: existingDetail.countryCode || fromDoc.countryCode,
+    oac: existingDetail.oac || fromDoc.oac,
+    crs: existingDetail.crs || fromDoc.crs,
+    passengerName:
+      existingDetail.passengerName && existingDetail.passengerName !== "N/D"
+        ? existingDetail.passengerName
+        : fromDoc.passengerName,
+    totalCouponsCount:
+      existingDetail.totalCouponsCount || fromDoc.totalCouponsCount,
+    coupons:
+      existingDetail.coupons && existingDetail.coupons.length > 0
+        ? existingDetail.coupons
+        : fromDoc.coupons,
+    fareCalc: existingDetail.fareCalc || fromDoc.fareCalc,
+    fareCalcBreakdown:
+      existingDetail.fareCalcBreakdown || fromDoc.fareCalcBreakdown,
+    roe: existingDetail.roe ?? fromDoc.roe,
+    fcpi: existingDetail.fcpi || fromDoc.fcpi,
+    ticketedPsgrType:
+      existingDetail.ticketedPsgrType || fromDoc.ticketedPsgrType,
+    pricedPsgrType: existingDetail.pricedPsgrType || fromDoc.pricedPsgrType,
+    baseFare: pickMon(existingDetail.baseFare, fromDoc.baseFare),
+    equivPaid: pickMon(existingDetail.equivPaid, fromDoc.equivPaid),
+    tfcTotal:
+      existingDetail.taxes.length > 0
+        ? existingDetail.tfcTotal
+        : pickMon(existingDetail.tfcTotal, fromDoc.tfcTotal),
+    ticketTotal: pickMon(existingDetail.ticketTotal, fromDoc.ticketTotal),
+    feeTotal: pickMon(existingDetail.feeTotal, fromDoc.feeTotal),
+    grandTotal: pickMon(existingDetail.grandTotal, fromDoc.grandTotal),
+    taxes:
+      existingDetail.taxes && existingDetail.taxes.length > 0
+        ? existingDetail.taxes
+        : fromDoc.taxes,
+    fopEntries:
+      existingDetail.fopEntries && existingDetail.fopEntries.length > 0
+        ? existingDetail.fopEntries
+        : fromDoc.fopEntries,
+    fopSummary:
+      existingDetail.fopSummary && existingDetail.fopSummary !== "—"
+        ? existingDetail.fopSummary
+        : fromDoc.fopSummary,
+    isExchange: existingDetail.isExchange || fromDoc.isExchange,
+    origTicketNumber:
+      existingDetail.origTicketNumber || fromDoc.origTicketNumber,
+    origIssueDatePlace:
+      existingDetail.origIssueDatePlace || fromDoc.origIssueDatePlace,
+    origIataNumber: existingDetail.origIataNumber || fromDoc.origIataNumber,
+    addCollectAmount:
+      existingDetail.addCollectAmount ?? fromDoc.addCollectAmount,
+    changeFeeInfo: existingDetail.changeFeeInfo || fromDoc.changeFeeInfo,
+    endorsementsRestrictions:
+      existingDetail.endorsementsRestrictions ||
+      fromDoc.endorsementsRestrictions,
+    tourCode: existingDetail.tourCode || fromDoc.tourCode,
+    docStatusCode: existingDetail.docStatusCode || fromDoc.docStatusCode,
+    dataSource: "MANUAL_VCR+TKTDOCUMENT",
+    tktDocument: doc,
+    wincmd: existingDetail.wincmd || fromDoc.wincmd,
+    updatedAt: existingDetail.updatedAt || fromDoc.updatedAt,
+  };
+
+  merged.issuingChannel =
+    existingDetail.issuingChannel || classifyTicketChannel(merged);
+  return merged;
+}
+
+export function collectUniqueTicketNumbersFromFlights(
+  flights: ManifestFlight[],
+  existingMap?: Record<string, TicketVcrDetail>
+): string[] {
+  const nums = new Set<string>();
+  const addNum = (raw?: string) => {
+    const clean = normalizeTicketNumber(raw);
+    if (clean && clean.length >= 10) nums.add(clean);
+  };
+  for (const fl of flights) {
+    for (const pax of fl.passengers) {
+      addNum(pax.ticket?.ticketNumber || pax.ticket?.paperTicketNumber);
+      addNum(pax.infant?.ticket?.ticketNumber);
+    }
+  }
+  if (existingMap) {
+    for (const key of Object.keys(existingMap)) {
+      addNum(key);
+    }
+  }
+  return Array.from(nums);
+}
+
+export function enrichTicketDetailsMapWithTktDocuments(
+  baseMap: Record<string, TicketVcrDetail>,
+  tktDocsMap: Map<string, TktDocumentRow>,
+  manifestFlights: ManifestFlight[] = []
+): Record<string, TicketVcrDetail> {
+  if (tktDocsMap.size === 0) return baseMap;
+
+  const hintsByTicket = new Map<
+    string,
+    { legs: TicketMatchedLeg[]; paxNames: string[]; pnrs: string[] }
+  >();
+
+  for (const fl of manifestFlights) {
+    const dateNorm = normalizeDcsFlightDate(fl.date);
+    const dateSortOrder = getDcsFlightDateSortOrder(fl.date, fl.extractedYear);
+    const flightLabel = `${fl.airline} ${fl.flightNumber}`;
+
+    for (const pax of fl.passengers) {
+      const registerHint = (
+        tktRaw: string | undefined,
+        paxDisplay: string,
+        couponNumber?: string
+      ) => {
+        const clean = normalizeTicketNumber(tktRaw);
+        if (!clean || clean.length < 10) return;
+        let h = hintsByTicket.get(clean);
+        if (!h) {
+          h = { legs: [], paxNames: [], pnrs: [] };
+          hintsByTicket.set(clean, h);
+        }
+        if (paxDisplay && !h.paxNames.includes(paxDisplay)) {
+          h.paxNames.push(paxDisplay);
+        }
+        const pnrClean = (pax.pnr || "").trim().toUpperCase();
+        if (pnrClean && !h.pnrs.includes(pnrClean)) {
+          h.pnrs.push(pnrClean);
+        }
+        h.legs.push({
+          flightId: fl.id,
+          flightLabel,
+          date: dateNorm,
+          dateSortOrder,
+          origin: fl.origin,
+          destination: pax.destination || fl.primaryDestination,
+          bookingClass: pax.ticket?.bookingClass || pax.bookingClass,
+          cabinClass: pax.cabinClass,
+          manifestStatus: pax.ticket?.status,
+          couponNumber,
+          paxName: paxDisplay,
+          pnr: pax.pnr,
+        });
+      };
+
+      const primaryTkt =
+        pax.ticket?.ticketNumber || pax.ticket?.paperTicketNumber;
+      if (primaryTkt) {
+        registerHint(
+          primaryTkt,
+          pax.fullNameDisplay,
+          pax.ticket?.couponNumber
+        );
+      }
+      if (pax.infant?.ticket?.ticketNumber) {
+        registerHint(
+          pax.infant.ticket.ticketNumber,
+          `${pax.infant.fullNameDisplay} (INF)`,
+          pax.infant.ticket.couponNumber
+        );
+      }
+    }
+  }
+
+  const next: Record<string, TicketVcrDetail> = { ...baseMap };
+
+  for (const [key, rawDetail] of Object.entries(baseMap)) {
+    const clean = normalizePrimaryDocNbr(key) || normalizeTicketNumber(key);
+    const tktDoc = tktDocsMap.get(clean) || tktDocsMap.get(key);
+    if (!tktDoc) continue;
+    const merged = mergeTicketVcrDetailWithTktDocument(
+      rawDetail,
+      tktDoc,
+      hintsByTicket.get(clean)
+    );
+    if (merged) {
+      next[clean] = merged;
+    }
+  }
+
+  for (const [tktKey, tktDoc] of tktDocsMap.entries()) {
+    const clean = normalizePrimaryDocNbr(tktKey) || normalizeTicketNumber(tktKey);
+    if (!clean) continue;
+    const merged = mergeTicketVcrDetailWithTktDocument(
+      next[clean],
+      tktDoc,
+      hintsByTicket.get(clean)
+    );
+    if (merged) {
+      next[clean] = merged;
+    }
+  }
+
+  return next;
 }
 
 // ---------- Airline Revenue & Tax Analytics Engine ----------
@@ -2827,7 +3611,11 @@ export function exportTicketRevenueToExcel(params: {
     [isEn ? "Ticket Number" : "N° Billet"]: r.ticketNumber,
     [isEn ? "Passenger" : "Passager"]: r.passengerName,
     PNR: r.pnr || "",
-    [isEn ? "VCR Imported" : "VCR Importé"]: r.hasVcrDetail ? "OUI" : "NON",
+    [isEn ? "VCR Imported" : "VCR Importé"]: r.hasVcrDetail
+      ? r.vcr?.dataSource === "TKTDOCUMENT_DB"
+        ? "OUI (TktDoc)"
+        : "OUI"
+      : "NON",
     [isEn ? "Status" : "Statut"]: r.statusBadge,
     [isEn ? "Issue Date" : "Date Émission"]: r.dateOfIssue,
     [isEn ? "Flight" : "Vol"]: r.flightLabel,

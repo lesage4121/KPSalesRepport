@@ -6,7 +6,13 @@
 import jsPDF from "jspdf";
 import autoTableImport from "jspdf-autotable";
 import * as XLSX from "xlsx";
+import { TktDocumentRow } from "../types";
 import { convertAmountBetweenCurrencies } from "./emdAudit";
+import {
+  lookupRefundProtectTktDocuments,
+  lookupTktDocumentsByPrimaryNbrs,
+  normalizePrimaryDocNbr,
+} from "./tktDocumentsDb";
 
 export interface RefundProtectRecord {
   id: string; // deterministic: `${emdNumber}_${coupon}_${pnr}`
@@ -24,6 +30,10 @@ export interface RefundProtectRecord {
   passengerName?: string; // customer_full_name from Tkt_document
   issueCity?: string; // oac_city_code from Tkt_document
   channel?: string; // oac_acct_code from Tkt_document
+  dataSource?: "TKTMSR" | "TKTDOCUMENT" | "TKTMSR+TKTDOCUMENT";
+  docStatusCode?: string;
+  agentSine?: string;
+  validatingVendorCode?: string;
 }
 
 export interface TktDocumentInfo {
@@ -267,7 +277,8 @@ function parseLineToRecord(
   fileDate: string
 ): RefundProtectRecord | null {
   const trimmed = line.trim();
-  if (!trimmed || trimmed.startsWith("#")) return null;
+  if (!trimmed || trimmed.charCodeAt(0) === 35 /* '#' */) return null;
+  if (trimmed.indexOf("RPT") === -1 && !/rpt/i.test(trimmed)) return null;
   const parts = trimmed.split("|");
   if (parts.length < 17) return null;
 
@@ -423,17 +434,19 @@ export async function parseTktDocumentFileAsync(
 
     if (!headerChecked) {
       headerChecked = true;
-      const lowerParts = parts.map((p) => p.toLowerCase().trim());
-      const docHeaderIdx = lowerParts.indexOf("primary_doc_nbr");
+      const compactParts = parts.map((p) =>
+        p.toLowerCase().trim().replace(/[^a-z0-9]/g, "")
+      );
+      const docHeaderIdx = compactParts.indexOf("primarydocnbr");
       if (docHeaderIdx >= 0) {
         idxPrimaryDoc = docHeaderIdx;
-        const paxHeaderIdx = lowerParts.findIndex(
-          (h) => h === "customer_full_name" || h === "custumer_full_name"
+        const paxHeaderIdx = compactParts.findIndex(
+          (h) => h === "customerfullname" || h === "custumerfullname"
         );
         if (paxHeaderIdx >= 0) idxPassenger = paxHeaderIdx;
-        const cityHeaderIdx = lowerParts.indexOf("oac_city_code");
+        const cityHeaderIdx = compactParts.indexOf("oaccitycode");
         if (cityHeaderIdx >= 0) idxIssueCity = cityHeaderIdx;
-        const chanHeaderIdx = lowerParts.indexOf("oac_acct_code");
+        const chanHeaderIdx = compactParts.indexOf("oacacctcode");
         if (chanHeaderIdx >= 0) idxChannel = chanHeaderIdx;
         continue; // Skip header line
       }
@@ -483,6 +496,222 @@ export function enrichRecordsWithTktDocInfo(
   });
 }
 
+const RP_MONTH_MAP: Record<string, string> = {
+  JAN: "01",
+  FEB: "02",
+  MAR: "03",
+  APR: "04",
+  MAY: "05",
+  JUN: "06",
+  JUL: "07",
+  AUG: "08",
+  SEP: "09",
+  OCT: "10",
+  NOV: "11",
+  DEC: "12",
+};
+
+function normalizeTktDocIsoDate(raw?: string): string {
+  const s = (raw || "").trim().toUpperCase();
+  if (!s) return "—";
+  const iso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (iso) {
+    return `${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`;
+  }
+  const compact = s.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (compact) {
+    return `${compact[1]}-${compact[2]}-${compact[3]}`;
+  }
+  const dmy = s.match(/^(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})/);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+  }
+  const sabre = s.match(/^(\d{1,2})([A-Z]{3})(\d{2,4})/);
+  if (sabre && RP_MONTH_MAP[sabre[2]]) {
+    const yr = sabre[3].length === 2 ? `20${sabre[3]}` : sabre[3];
+    return `${yr}-${RP_MONTH_MAP[sabre[2]]}-${sabre[1].padStart(2, "0")}`;
+  }
+  return s;
+}
+
+function resolveRefundProtectMonetaryFromTktDoc(doc: TktDocumentRow): {
+  currency: string;
+  chargeAmount: number;
+} {
+  const ownerCurr = (doc.owner_curr_code || "").trim().toUpperCase();
+  const baseCurr = (
+    doc.total_fare_curr_code ||
+    doc.equiv_base_fare_curr_code ||
+    doc.base_fare_curr_code ||
+    ownerCurr ||
+    ""
+  )
+    .trim()
+    .toUpperCase();
+
+  const candidates: Array<[string, string | undefined]> = [
+    [baseCurr, doc.total_doc_amt],
+    [ownerCurr || baseCurr, doc.total_doc_owner_amt],
+    ["USD", doc.total_doc_amt_usd],
+    [doc.ob_fee_total_curr_code || baseCurr, doc.ob_fee_total],
+    ["USD", doc.ob_fee_total_usd],
+    [doc.other_fee_curr_code || baseCurr, doc.other_fee_amt],
+    [doc.add_collect_curr_code || baseCurr, doc.add_collect_amt],
+    [doc.pta_add_funds_curr_code || baseCurr, doc.pta_add_funds_amt],
+    [doc.base_fare_curr_code || baseCurr, doc.base_fare_amt],
+    [ownerCurr || baseCurr, doc.base_fare_owner_amt],
+    ["USD", doc.base_fare_amt_usd],
+  ];
+
+  let fallbackCur = baseCurr || ownerCurr || "XOF";
+  for (const [curr, rawAmt] of candidates) {
+    const cleanAmt = (rawAmt || "").trim().replace(/,/g, "");
+    if (!cleanAmt) continue;
+    const num = parseFloat(cleanAmt);
+    const cleanCurr = (curr || "").trim().toUpperCase();
+    if (cleanCurr) fallbackCur = cleanCurr;
+    if (Number.isFinite(num) && num > 0) {
+      return { currency: cleanCurr || fallbackCur, chargeAmount: num };
+    }
+  }
+  return { currency: fallbackCur || "XOF", chargeAmount: 0 };
+}
+
+function resolveTktDocIssueCity(doc: TktDocumentRow): string {
+  const pos = (doc.point_of_tkt_issuance || "").trim().toUpperCase();
+  return (
+    (
+      doc.oac_city_code ||
+      doc.home_city_code ||
+      doc.owning_city_code ||
+      doc.aaa_city_code ||
+      (/^[A-Z]{3}$/.test(pos) ? pos : "") ||
+      ""
+    )
+      .trim()
+      .toUpperCase() || "—"
+  );
+}
+
+export function buildRefundProtectRecordFromTktDocument(
+  doc: TktDocumentRow
+): RefundProtectRecord | null {
+  const emdNumber = normalizePrimaryDocNbr(doc.primary_doc_nbr);
+  if (!emdNumber) return null;
+  const pnr = (doc.pnr_locator_id || doc.crs_pnr_locator || "").trim().toUpperCase() || "N/D";
+  const emdCreateDate = normalizeTktDocIsoDate(
+    doc.doc_issue_date || doc.vcr_create_date || doc.original_issue_date
+  );
+  const pnrCreateDate = normalizeTktDocIsoDate(doc.pnr_create_date);
+  const { currency, chargeAmount } = resolveRefundProtectMonetaryFromTktDoc(doc);
+  const issueCity = resolveTktDocIssueCity(doc);
+  const channel =
+    (doc.oac_acct_code || doc.source_system_id || "").trim().toUpperCase() || "—";
+  const fileDateDigits = emdCreateDate.replace(/\D/g, "").slice(0, 8);
+
+  return {
+    id: `${emdNumber}_1_${pnr}`,
+    pnr,
+    pnrCreateDate,
+    emdNumber,
+    emdCreateDate,
+    transactionDateTime: (doc.transaction_date_time || "").trim() || "—",
+    coupon: "1",
+    description:
+      (doc.rfi_txt || doc.ob_fee_desc_text || doc.pta_add_funds_desc || "REFUND PROTECT").trim(),
+    currency,
+    chargeAmount,
+    sourceFileName: "TktDocuments (IndexedDB)",
+    fileDate: fileDateDigits.length === 8 ? fileDateDigits : "",
+    passengerName: (doc.customer_full_name || "").trim() || "—",
+    issueCity,
+    channel,
+    dataSource: "TKTDOCUMENT",
+    docStatusCode: (doc.doc_status_code || "").trim().toUpperCase() || undefined,
+    agentSine: (doc.agent_sine || "").trim().toUpperCase() || undefined,
+    validatingVendorCode:
+      (doc.validating_vendor_code || "").trim().toUpperCase() || undefined,
+  };
+}
+
+export function enrichRecordsWithTktDocuments(
+  records: RefundProtectRecord[],
+  tktDocMap: Map<string, TktDocumentRow>,
+  legacyDocMap?: Map<string, TktDocumentInfo>
+): RefundProtectRecord[] {
+  if (tktDocMap.size === 0 && (!legacyDocMap || legacyDocMap.size === 0)) {
+    return records;
+  }
+  return records.map((r) => {
+    const cleanEmd = normalizePrimaryDocNbr(r.emdNumber);
+    const tktDoc = tktDocMap.get(cleanEmd);
+    if (tktDoc) {
+      const pax = (tktDoc.customer_full_name || "").trim();
+      const city = resolveTktDocIssueCity(tktDoc);
+      const chan = (tktDoc.oac_acct_code || tktDoc.source_system_id || "").trim().toUpperCase();
+      const docPnr = (tktDoc.pnr_locator_id || tktDoc.crs_pnr_locator || "").trim().toUpperCase();
+      const docIssueIso = normalizeTktDocIsoDate(
+        tktDoc.doc_issue_date || tktDoc.vcr_create_date
+      );
+      const docPnrIso = normalizeTktDocIsoDate(tktDoc.pnr_create_date);
+      const docDesc = (tktDoc.rfi_txt || tktDoc.ob_fee_desc_text || "").trim();
+      const money = resolveRefundProtectMonetaryFromTktDoc(tktDoc);
+      const hasAmount = Number.isFinite(r.chargeAmount) && r.chargeAmount > 0;
+
+      return {
+        ...r,
+        pnr: r.pnr && r.pnr !== "N/D" ? r.pnr : docPnr || r.pnr,
+        pnrCreateDate:
+          r.pnrCreateDate && r.pnrCreateDate !== "—"
+            ? r.pnrCreateDate
+            : docPnrIso,
+        emdCreateDate:
+          r.emdCreateDate && r.emdCreateDate !== "—"
+            ? r.emdCreateDate
+            : docIssueIso,
+        transactionDateTime:
+          r.transactionDateTime && r.transactionDateTime !== "—"
+            ? r.transactionDateTime
+            : (tktDoc.transaction_date_time || "").trim() || r.transactionDateTime,
+        description:
+          r.description && r.description !== "REFUND PROTECT"
+            ? r.description
+            : docDesc || r.description,
+        currency: hasAmount && r.currency ? r.currency : money.currency,
+        chargeAmount: hasAmount ? r.chargeAmount : money.chargeAmount,
+        passengerName: pax || r.passengerName || "—",
+        issueCity: city !== "—" ? city : r.issueCity || "—",
+        channel: chan || r.channel || "—",
+        dataSource:
+          r.dataSource === "TKTDOCUMENT"
+            ? "TKTDOCUMENT"
+            : "TKTMSR+TKTDOCUMENT",
+        docStatusCode:
+          (tktDoc.doc_status_code || "").trim().toUpperCase() || r.docStatusCode,
+        agentSine:
+          (tktDoc.agent_sine || "").trim().toUpperCase() || r.agentSine,
+        validatingVendorCode:
+          (tktDoc.validating_vendor_code || "").trim().toUpperCase() ||
+          r.validatingVendorCode,
+      };
+    }
+    const legacy = legacyDocMap?.get(cleanEmd);
+    if (legacy) {
+      return {
+        ...r,
+        passengerName:
+          legacy.passengerName !== "—"
+            ? legacy.passengerName
+            : r.passengerName || "—",
+        issueCity:
+          legacy.issueCity !== "—" ? legacy.issueCity : r.issueCity || "—",
+        channel: legacy.channel !== "—" ? legacy.channel : r.channel || "—",
+      };
+    }
+    return r;
+  });
+}
+
 export function loadRefundProtectRecords(): RefundProtectRecord[] {
   try {
     if (typeof localStorage === "undefined") {
@@ -512,6 +741,104 @@ export function loadRefundProtectFiles(): RefundProtectFileMeta[] {
     return parsed;
   } catch {
     return [...memoryFilesFallback];
+  }
+}
+
+export async function loadRefundProtectLocalOnlyFromDb(): Promise<{
+  records: RefundProtectRecord[];
+  files: RefundProtectFileMeta[];
+  docInfoList: TktDocumentInfo[];
+  shares: RefundProtectShares;
+  lastFolderPath: string;
+}> {
+  const fallbackShares = loadRefundProtectShares();
+  const fallbackFolder = loadLastFolderPath();
+  const legacyRecs = loadRefundProtectRecords();
+  const legacyFiles = loadRefundProtectFiles();
+
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openRefundProtectDb();
+
+    const [dbRecords, dbFiles, dbMeta, dbDocInfo] = await Promise.all([
+      new Promise<RefundProtectRecord[]>((resolve) => {
+        const tx = db!.transaction(STORE_RECORDS, "readonly");
+        const req = tx.objectStore(STORE_RECORDS).getAll();
+        req.onsuccess = () => resolve((req.result as RefundProtectRecord[]) || []);
+        req.onerror = () => resolve([]);
+      }),
+      new Promise<RefundProtectFileMeta[]>((resolve) => {
+        const tx = db!.transaction(STORE_FILES, "readonly");
+        const req = tx.objectStore(STORE_FILES).getAll();
+        req.onsuccess = () => resolve((req.result as RefundProtectFileMeta[]) || []);
+        req.onerror = () => resolve([]);
+      }),
+      new Promise<Array<{ key: string; value: unknown }>>((resolve) => {
+        const tx = db!.transaction(STORE_META, "readonly");
+        const req = tx.objectStore(STORE_META).getAll();
+        req.onsuccess = () => resolve((req.result as Array<{ key: string; value: unknown }>) || []);
+        req.onerror = () => resolve([]);
+      }),
+      db.objectStoreNames.contains(STORE_DOC_INFO)
+        ? new Promise<TktDocumentInfo[]>((resolve) => {
+            const tx = db!.transaction(STORE_DOC_INFO, "readonly");
+            const req = tx.objectStore(STORE_DOC_INFO).getAll();
+            req.onsuccess = () => resolve((req.result as TktDocumentInfo[]) || []);
+            req.onerror = () => resolve([]);
+          })
+        : Promise.resolve([] as TktDocumentInfo[]),
+    ]);
+
+    let records = dbRecords.filter((r) => r.dataSource !== "TKTDOCUMENT");
+    let files = dbFiles;
+    if (records.length === 0 && legacyRecs.length > 0) {
+      records = legacyRecs.filter((r) => r.dataSource !== "TKTDOCUMENT");
+      files = legacyFiles;
+    }
+
+    const sharesMeta = dbMeta.find((m) => m.key === "shares")?.value as RefundProtectShares | undefined;
+    const folderMeta = dbMeta.find((m) => m.key === "lastFolderPath")?.value as string | undefined;
+    const resolvedShares =
+      sharesMeta && typeof sharesMeta.askySharePct === "number"
+        ? sharesMeta
+        : fallbackShares;
+
+    const legacyDocMap = new Map<string, TktDocumentInfo>(
+      dbDocInfo.map((d) => [normalizePrimaryDocNbr(d.primaryDocNbr), d])
+    );
+    const enrichedLocal = enrichRecordsWithTktDocInfo(records, legacyDocMap);
+
+    return {
+      records: enrichedLocal.sort((a, b) =>
+        (b.emdCreateDate || "").localeCompare(a.emdCreateDate || "")
+      ),
+      files: [...files].sort((a, b) =>
+        (b.fileDate || "").localeCompare(a.fileDate || "")
+      ),
+      docInfoList: dbDocInfo,
+      shares: resolvedShares,
+      lastFolderPath: folderMeta || fallbackFolder,
+    };
+  } catch {
+    return {
+      records: legacyRecs
+        .filter((r) => r.dataSource !== "TKTDOCUMENT")
+        .sort((a, b) => (b.emdCreateDate || "").localeCompare(a.emdCreateDate || "")),
+      files: [...legacyFiles].sort((a, b) =>
+        (b.fileDate || "").localeCompare(a.fileDate || "")
+      ),
+      docInfoList: [...memoryDocInfoFallback],
+      shares: fallbackShares,
+      lastFolderPath: fallbackFolder,
+    };
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Ignore
+      }
+    }
   }
 }
 
@@ -561,12 +888,12 @@ export async function loadRefundProtectFromDb(): Promise<{
 
     db.close();
 
-    let records = dbRecords;
+    let records = dbRecords.filter((r) => r.dataSource !== "TKTDOCUMENT");
     let files = dbFiles;
 
     // One-time migration from legacy localStorage if IndexedDB is empty
     if (records.length === 0 && legacyRecs.length > 0) {
-      records = legacyRecs;
+      records = legacyRecs.filter((r) => r.dataSource !== "TKTDOCUMENT");
       files = legacyFiles;
       await saveRefundProtectStorage(records, files, dbDocInfo);
     }
@@ -592,31 +919,178 @@ export async function loadRefundProtectFromDb(): Promise<{
       // Ignore
     }
 
+    const legacyDocMap = new Map<string, TktDocumentInfo>(
+      dbDocInfo.map((d) => [normalizePrimaryDocNbr(d.primaryDocNbr), d])
+    );
+    const [tktDocMap, rptTktDocs] = await Promise.all([
+      lookupTktDocumentsByPrimaryNbrs(records.map((r) => r.emdNumber)),
+      lookupRefundProtectTktDocuments(),
+    ]);
+    const enrichedManualRecords = enrichRecordsWithTktDocuments(
+      records,
+      tktDocMap,
+      legacyDocMap
+    );
+    const manualEmdSet = new Set(
+      enrichedManualRecords.map((r) => normalizePrimaryDocNbr(r.emdNumber)).filter(Boolean)
+    );
+    const defaultTktDocRecords: RefundProtectRecord[] = [];
+    for (const rptDoc of rptTktDocs) {
+      const cleanDocNbr = normalizePrimaryDocNbr(rptDoc.primary_doc_nbr);
+      if (!cleanDocNbr || manualEmdSet.has(cleanDocNbr)) continue;
+      const built = buildRefundProtectRecordFromTktDocument(rptDoc);
+      if (built) defaultTktDocRecords.push(built);
+    }
+    const mergedRecords = [...enrichedManualRecords, ...defaultTktDocRecords];
+
     return {
-      records: [...records].sort((a, b) => b.emdCreateDate.localeCompare(a.emdCreateDate)),
-      files: [...files].sort((a, b) => b.fileDate.localeCompare(a.fileDate)),
+      records: mergedRecords.sort((a, b) =>
+        (b.emdCreateDate || "").localeCompare(a.emdCreateDate || "")
+      ),
+      files: [...files].sort((a, b) =>
+        (b.fileDate || "").localeCompare(a.fileDate || "")
+      ),
       docInfoList: dbDocInfo,
       shares: resolvedShares,
       lastFolderPath: folderMeta || fallbackFolder,
     };
   } catch {
-    return {
-      records: [...legacyRecs].sort((a, b) => b.emdCreateDate.localeCompare(a.emdCreateDate)),
-      files: [...legacyFiles].sort((a, b) => b.fileDate.localeCompare(a.fileDate)),
-      docInfoList: [...memoryDocInfoFallback],
-      shares: fallbackShares,
-      lastFolderPath: fallbackFolder,
-    };
+    const manualFallback = legacyRecs.filter((r) => r.dataSource !== "TKTDOCUMENT");
+    try {
+      const rptTktDocs = await lookupRefundProtectTktDocuments();
+      const manualEmdSet = new Set(
+        manualFallback.map((r) => normalizePrimaryDocNbr(r.emdNumber)).filter(Boolean)
+      );
+      const tktDocMap = await lookupTktDocumentsByPrimaryNbrs(
+        manualFallback.map((r) => r.emdNumber)
+      );
+      const enrichedFallback = enrichRecordsWithTktDocuments(
+        manualFallback,
+        tktDocMap
+      );
+      const defaultRecords = rptTktDocs
+        .filter((d) => !manualEmdSet.has(normalizePrimaryDocNbr(d.primary_doc_nbr)))
+        .map((d) => buildRefundProtectRecordFromTktDocument(d))
+        .filter((r): r is RefundProtectRecord => Boolean(r));
+      return {
+        records: [...enrichedFallback, ...defaultRecords].sort((a, b) =>
+          (b.emdCreateDate || "").localeCompare(a.emdCreateDate || "")
+        ),
+        files: [...legacyFiles].sort((a, b) =>
+          (b.fileDate || "").localeCompare(a.fileDate || "")
+        ),
+        docInfoList: [...memoryDocInfoFallback],
+        shares: fallbackShares,
+        lastFolderPath: fallbackFolder,
+      };
+    } catch {
+      return {
+        records: [...manualFallback].sort((a, b) =>
+          (b.emdCreateDate || "").localeCompare(a.emdCreateDate || "")
+        ),
+        files: [...legacyFiles].sort((a, b) =>
+          (b.fileDate || "").localeCompare(a.fileDate || "")
+        ),
+        docInfoList: [...memoryDocInfoFallback],
+        shares: fallbackShares,
+        lastFolderPath: fallbackFolder,
+      };
+    }
   }
+}
+
+export async function parseTktMsrFileStreamAsync(
+  file: File,
+  onProgress?: (processedLines: number, bytesRead: number, totalBytes: number, foundCount: number) => void,
+  controls?: {
+    waitIfPaused?: () => Promise<void>;
+    shouldCancel?: () => boolean;
+  }
+): Promise<{ records: RefundProtectRecord[]; fileDate: string; totalLines: number; cancelled?: boolean }> {
+  const baseName = (file.name || "").split(/[/\\]/).pop() || file.name;
+  if (!isValidTktMsrFileName(baseName)) {
+    return { records: [], fileDate: "", totalLines: 0 };
+  }
+
+  const fileDate = extractFileDateFromName(baseName);
+  const totalBytes = file.size || 0;
+  const records: RefundProtectRecord[] = [];
+  let processedLines = 0;
+  let bytesRead = 0;
+  let lastYield = Date.now();
+  let cancelled = false;
+
+  if (typeof file.stream === "function") {
+    const reader = file.stream().getReader();
+    const decoder = new TextDecoder("utf-8");
+    let carry = "";
+
+    while (true) {
+      if (controls?.waitIfPaused) {
+        await controls.waitIfPaused();
+      }
+      if (controls?.shouldCancel?.()) {
+        cancelled = true;
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore
+        }
+        break;
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        bytesRead += value.byteLength;
+        carry += decoder.decode(value, { stream: true });
+        let start = 0;
+        while (true) {
+          const nl = carry.indexOf("\n", start);
+          if (nl === -1) break;
+          const line = carry.slice(start, nl);
+          start = nl + 1;
+          processedLines++;
+          const rec = parseLineToRecord(line, baseName, fileDate);
+          if (rec) records.push(rec);
+        }
+        carry = start > 0 ? carry.slice(start) : carry;
+      }
+
+      const now = Date.now();
+      if (now - lastYield >= 150) {
+        lastYield = now;
+        onProgress?.(processedLines, bytesRead, totalBytes, records.length);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    if (!cancelled) {
+      carry += decoder.decode();
+      if (carry.length > 0) {
+        processedLines++;
+        const rec = parseLineToRecord(carry, baseName, fileDate);
+        if (rec) records.push(rec);
+      }
+    }
+    onProgress?.(processedLines, totalBytes || bytesRead, totalBytes || bytesRead, records.length);
+    return { records, fileDate, totalLines: processedLines, cancelled };
+  }
+
+  const content = await file.text();
+  return parseTktMsrFileAsync(baseName, content, (pl, tl, fc) =>
+    onProgress?.(pl, tl, tl, fc)
+  );
 }
 
 export async function saveRefundProtectStorage(
   records: RefundProtectRecord[],
   files: RefundProtectFileMeta[],
-  docInfoList?: TktDocumentInfo[]
+  docInfoList?: TktDocumentInfo[],
+  options?: { skipDispatchEvent?: boolean }
 ): Promise<void> {
+  const manualOnlyRecords = records.filter((r) => r.dataSource !== "TKTDOCUMENT");
   const validFiles = files.filter((f) => isSupportedRefundProtectFileName(f.fileName));
-  memoryRecordsFallback = [...records];
+  memoryRecordsFallback = [...manualOnlyRecords];
   memoryFilesFallback = [...validFiles];
   if (docInfoList) {
     memoryDocInfoFallback = [...docInfoList];
@@ -633,7 +1107,7 @@ export async function saveRefundProtectStorage(
       const recStore = tx.objectStore(STORE_RECORDS);
       const fileStore = tx.objectStore(STORE_FILES);
       recStore.clear();
-      for (const r of records) {
+      for (const r of manualOnlyRecords) {
         recStore.put(r);
       }
       fileStore.clear();
@@ -662,15 +1136,53 @@ export async function saveRefundProtectStorage(
 
   try {
     if (typeof localStorage !== "undefined") {
-      localStorage.setItem(REFUND_PROTECT_RECORDS_STORAGE_KEY, JSON.stringify(records));
+      localStorage.setItem(REFUND_PROTECT_RECORDS_STORAGE_KEY, JSON.stringify(manualOnlyRecords));
       localStorage.setItem(REFUND_PROTECT_FILES_STORAGE_KEY, JSON.stringify(validFiles));
     }
   } catch {
     // Ignore quota limits (IndexedDB holds full dataset)
   }
 
-  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+  if (
+    !options?.skipDispatchEvent &&
+    typeof window !== "undefined" &&
+    typeof window.dispatchEvent === "function"
+  ) {
     window.dispatchEvent(new CustomEvent(REFUND_PROTECT_UPDATED_EVENT));
+  }
+}
+
+export async function upsertRefundProtectFileCheckpoint(
+  newRecords: RefundProtectRecord[],
+  fileMeta: RefundProtectFileMeta
+): Promise<void> {
+  if (!isSupportedRefundProtectFileName(fileMeta.fileName)) return;
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openRefundProtectDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db!.transaction([STORE_RECORDS, STORE_FILES], "readwrite");
+      const recStore = tx.objectStore(STORE_RECORDS);
+      const fileStore = tx.objectStore(STORE_FILES);
+      for (const r of newRecords) {
+        if (r.dataSource !== "TKTDOCUMENT") {
+          recStore.put(r);
+        }
+      }
+      fileStore.put(fileMeta);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Non-blocking checkpoint; final save handles full sync
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Ignore
+      }
+    }
   }
 }
 
@@ -724,20 +1236,33 @@ export function checkMissingRefundProtectFiles(files: RefundProtectFileMeta[]): 
   sortedFiles: RefundProtectFileMeta[];
   missingFiles: MissingFileReport[];
 } {
-  const supportedFiles = files.filter((f) => isSupportedRefundProtectFileName(f.fileName));
+  const supportedFiles = files.filter(
+    (f) => f && f.fileName && isSupportedRefundProtectFileName(f.fileName)
+  );
   const sortedFiles = [...supportedFiles].sort(
-    (a, b) => b.fileDate.localeCompare(a.fileDate) || a.fileName.localeCompare(b.fileName)
+    (a, b) =>
+      (b.fileDate || "").localeCompare(a.fileDate || "") ||
+      (a.fileName || "").localeCompare(b.fileName || "")
   );
   const validFiles = supportedFiles.filter((f) => isValidTktMsrFileName(f.fileName));
   if (validFiles.length === 0) {
     return { sortedFiles, missingFiles: [] };
   }
 
-  const fileDateSet = new Set(validFiles.map((f) => f.fileDate));
-  const dateStrs = validFiles.map((f) => f.fileDate).filter((d) => /^\d{8}$/.test(d)).sort();
+  const dateStrs = validFiles
+    .map((f) => f.fileDate || "")
+    .filter((d) => {
+      if (!/^\d{8}$/.test(d)) return false;
+      const y = parseInt(d.substring(0, 4), 10);
+      const m = parseInt(d.substring(4, 6), 10);
+      const day = parseInt(d.substring(6, 8), 10);
+      return y >= 2000 && y <= 2099 && m >= 1 && m <= 12 && day >= 1 && day <= 31;
+    })
+    .sort();
   if (dateStrs.length === 0) {
     return { sortedFiles, missingFiles: [] };
   }
+  const fileDateSet = new Set(dateStrs);
 
   const minStr = dateStrs[0];
   const maxStr = dateStrs[dateStrs.length - 1];
@@ -755,8 +1280,10 @@ export function checkMissingRefundProtectFiles(files: RefundProtectFileMeta[]): 
 
   const missingFiles: MissingFileReport[] = [];
   const curr = new Date(startDate);
+  let guard = 0;
 
-  while (curr <= endDate) {
+  while (curr <= endDate && guard < 3660) {
+    guard++;
     const y = curr.getFullYear();
     const m = String(curr.getMonth() + 1).padStart(2, "0");
     const d = String(curr.getDate()).padStart(2, "0");

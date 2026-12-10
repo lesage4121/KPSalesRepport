@@ -29,6 +29,8 @@ import {
   Wallet,
   TrendingUp,
   PieChart as PieChartIcon,
+  Database,
+  Loader2,
 } from "lucide-react";
 import {
   Bar,
@@ -45,6 +47,7 @@ import {
   EmdDocumentDetail,
   ManifestParseResult,
   ManifestFlight,
+  TktDocumentRow,
 } from "../../types";
 import {
   normalizeEmdNumber,
@@ -52,6 +55,8 @@ import {
   isEmdUsed,
   buildTicketUsageIndex,
   resolveEmdUsageInfo,
+  resolveDefaultEmdStatusFromUsage,
+  getEmdRfiCodeInfo,
   classifyEmdBaggagePieces,
   convertEmdDetailToCurrency,
   convertEmdDetailToXof,
@@ -65,10 +70,18 @@ import {
   getEmdRouteCouponPairs,
   loadDisplayCurrency,
   loadXofRates,
+  mergeEmdDetailWithTktDocument,
   normalizeCouponCode,
   parseWemdOutputFile,
   formatFopMethodLabel,
 } from "../../utils/emdAudit";
+import {
+  TKT_DOCUMENTS_UPDATED_EVENT,
+  checkMissingTktDocumentFiles,
+  getTktDocumentsStats,
+  lookupTktDocumentsByPrimaryNbrs,
+} from "../../utils/tktDocumentsDb";
+import { EmdTktDocumentsSubMenu } from "./EmdTktDocumentsSubMenu";
 import {
   EmdAnalyticsFilterState,
   computeEmdAnalytics,
@@ -106,7 +119,7 @@ interface EmdManagementModuleProps {
   onSelectFlight?: (flightId: string) => void;
 }
 
-type EmdViewMode = "LIST" | "ANALYTICS";
+type EmdViewMode = "LIST" | "ANALYTICS" | "TKT_DOCUMENTS";
 type DateFilterMode = "SINGLE" | "RANGE" | "ALL";
 type UsageStatusFilter = "ALL" | "USED" | "UNUSED";
 type AnalyticsSubTab = "BY_FLIGHT_STATION" | "BY_AGENT" | "EMD_LIST";
@@ -184,7 +197,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
   const [isStationRankOpen, setIsStationRankOpen] = useState<boolean>(false);
 
   // UI interaction states
-  const [selectedEmdDetail, setSelectedEmdDetail] = useState<
+  const [rawSelectedEmdDetail, setSelectedEmdDetail] = useState<
     EmdDocumentDetail | null | undefined
   >(null);
   const [copiedCmd, setCopiedCmd] = useState<boolean>(false);
@@ -308,7 +321,58 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     return Array.from(map.values());
   }, [effectiveFlights]);
 
-  // Combined list of EMD records (manifest EMDs + audited EMD details map) with ticket usage date
+  const [tktDocsByPrimaryNbr, setTktDocsByPrimaryNbr] = useState<
+    Map<string, TktDocumentRow>
+  >(() => new Map());
+  const [tktDocFilesCount, setTktDocFilesCount] = useState<number>(0);
+  const [tktDocMissingCount, setTktDocMissingCount] = useState<number>(0);
+  const [isLoadingTktDocs, setIsLoadingTktDocs] = useState<boolean>(true);
+
+  const displayedEmdNumbers = useMemo(() => {
+    const s = new Set<string>();
+    for (const me of manifestEmdEntries) {
+      if (me.emdNumber) s.add(me.emdNumber);
+    }
+    for (const num of Object.keys(emdDetailsMap)) {
+      const clean = normalizeEmdNumber(num);
+      if (clean) s.add(clean);
+    }
+    return Array.from(s);
+  }, [manifestEmdEntries, emdDetailsMap]);
+
+  useEffect(() => {
+    let active = true;
+    const loadMatches = async () => {
+      if (active) setIsLoadingTktDocs(true);
+      try {
+        const [map, stats] = await Promise.all([
+          lookupTktDocumentsByPrimaryNbrs(displayedEmdNumbers),
+          getTktDocumentsStats(),
+        ]);
+        if (!active) return;
+        setTktDocsByPrimaryNbr(map);
+        setTktDocFilesCount(stats.files.length);
+        setTktDocMissingCount(
+          checkMissingTktDocumentFiles(stats.files).missingFiles.length
+        );
+      } catch (err) {
+        console.error("Error loading TktDocuments for EMD management:", err);
+      } finally {
+        if (active) setIsLoadingTktDocs(false);
+      }
+    };
+    void loadMatches();
+    const onUpdated = () => {
+      void loadMatches();
+    };
+    window.addEventListener(TKT_DOCUMENTS_UPDATED_EVENT, onUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener(TKT_DOCUMENTS_UPDATED_EVENT, onUpdated);
+    };
+  }, [displayedEmdNumbers]);
+
+  // Combined list of EMD records (manifest EMDs + audited EMD details map + TktDocuments IndexedDB enrichment)
   const allEmdRecords = useMemo(() => {
     const recordsMap = new Map<
       string,
@@ -331,8 +395,22 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     >();
 
     for (const me of manifestEmdEntries) {
-      const detail = emdDetailsMap[me.emdNumber];
+      const rawDetail = emdDetailsMap[me.emdNumber];
+      const tktDoc = tktDocsByPrimaryNbr.get(me.emdNumber);
+      const detail = mergeEmdDetailWithTktDocument(
+        rawDetail,
+        tktDoc,
+        {
+          routes: Array.from(me.routes),
+          coupons: Array.from(me.coupons),
+          passengers: Array.from(me.passengers),
+        },
+        ticketUsageIndex
+      );
       const usage = detail ? resolveEmdUsageInfo(detail, ticketUsageIndex) : null;
+      const fallbackUsage = !detail
+        ? resolveDefaultEmdStatusFromUsage(me.emdNumber, [], ticketUsageIndex)
+        : null;
       const dates = new Set<string>();
       me.dates.forEach((d) => dates.add(d));
       if (dates.size === 0 && usage?.usageDateKey && usage.usageDateKey !== "N/D") {
@@ -373,12 +451,17 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
       recordsMap.set(me.emdNumber, {
         emdNumber: me.emdNumber,
         detail,
-        isUsed: usage ? usage.isUsed : false,
-        statusCode: usage ? usage.statusCode : "PENDING",
+        isUsed: usage ? usage.isUsed : fallbackUsage ? fallbackUsage.isUsed : false,
+        statusCode: usage
+          ? usage.statusCode
+          : fallbackUsage
+          ? fallbackUsage.statusCode
+          : "OPEN",
         usageDate: resolvedUsageDate,
         issueDate: detail?.dateOfIssue || "—",
         usageDateSource: usage?.usageDateSource || "NONE",
-        linkedTicketNumber: usage?.linkedTicketNumber || "",
+        linkedTicketNumber:
+          usage?.linkedTicketNumber || fallbackUsage?.linkedTicketNumber || "",
         flights: flightsMerged,
         flightOrigins: originsMerged,
         dates: Array.from(dates),
@@ -390,13 +473,23 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
 
     // Also include any audited EMD details not explicitly listed on manifest EMD- lines (linked via ticket!)
     for (const [num, detailRaw] of Object.entries(emdDetailsMap)) {
-      const detail = detailRaw as EmdDocumentDetail;
       const clean = normalizeEmdNumber(num);
       if (!clean || recordsMap.has(clean)) continue;
+      const tktDoc = tktDocsByPrimaryNbr.get(clean);
+      const detail =
+        mergeEmdDetailWithTktDocument(
+          detailRaw as EmdDocumentDetail,
+          tktDoc,
+          undefined,
+          ticketUsageIndex
+        ) ||
+        (detailRaw as EmdDocumentDetail);
       const usage = resolveEmdUsageInfo(detail, ticketUsageIndex);
       const dates =
         usage.usageDateKey && usage.usageDateKey !== "N/D"
           ? [usage.usageDateKey]
+          : detail.dateOfIssue
+          ? [normalizeDcsFlightDate(detail.dateOfIssue)].filter(Boolean)
           : [];
       const linkedFlights = usage.matchedFlights.map(
         (mf) => `${mf.flightLabel} (${normalizeDcsFlightDate(mf.date)})`
@@ -433,7 +526,29 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     }
 
     return Array.from(recordsMap.values());
-  }, [manifestEmdEntries, emdDetailsMap, ticketUsageIndex]);
+  }, [manifestEmdEntries, emdDetailsMap, ticketUsageIndex, tktDocsByPrimaryNbr]);
+
+  const selectedEmdDetail = useMemo(() => {
+    if (!rawSelectedEmdDetail) return rawSelectedEmdDetail;
+    const cleanNum = normalizeEmdNumber(rawSelectedEmdDetail.emdNumber);
+    const matched = allEmdRecords.find((r) => r.emdNumber === cleanNum)?.detail;
+    if (matched) return matched;
+    const doc = tktDocsByPrimaryNbr.get(cleanNum);
+    return (
+      mergeEmdDetailWithTktDocument(
+        rawSelectedEmdDetail,
+        doc,
+        undefined,
+        ticketUsageIndex
+      ) ||
+      rawSelectedEmdDetail
+    );
+  }, [rawSelectedEmdDetail, allEmdRecords, tktDocsByPrimaryNbr, ticketUsageIndex]);
+
+  const matchedTktDocCount = useMemo(
+    () => allEmdRecords.filter((r) => Boolean(r.detail?.tktDocument)).length,
+    [allEmdRecords]
+  );
 
   // Extract all chronologically sorted available dates
   const availableDates = useMemo(() => {
@@ -597,10 +712,10 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
       }
 
       // 7b. Usage status filter
-      if (usageStatusFilter === "USED" && (!rec.detail || !rec.isUsed)) {
+      if (usageStatusFilter === "USED" && !rec.isUsed) {
         return false;
       }
-      if (usageStatusFilter === "UNUSED" && (!rec.detail || rec.isUsed)) {
+      if (usageStatusFilter === "UNUSED" && rec.isUsed) {
         return false;
       }
 
@@ -963,13 +1078,12 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
 
   const currenciesInUse = useMemo(() => {
     const set = new Set<string>(Object.keys(financialSummary.currencyTotals));
-    for (const d of Object.values(emdDetailsMap) as EmdDocumentDetail[]) {
-      if (d?.totalValue?.currency) {
-        set.add(d.totalValue.currency.trim().toUpperCase());
-      }
+    for (const rec of allEmdRecords) {
+      const cur = rec.detail?.totalValue?.currency;
+      if (cur) set.add(cur.trim().toUpperCase());
     }
     return Array.from(set).sort();
-  }, [financialSummary.currencyTotals, emdDetailsMap]);
+  }, [financialSummary.currencyTotals, allEmdRecords]);
 
   const reasonPieSlices = useMemo(
     () =>
@@ -1252,7 +1366,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
       {/* Top Menu Bar (Clean header with only navigation menus and action buttons) */}
       <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-3 sm:p-4 shadow-sm flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
         {/* Left: View Mode Navigation Tabs */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setViewMode("LIST")}
@@ -1263,11 +1377,9 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
             }`}
           >
             <CreditCard className="w-4 h-4" />
-            <span>
-              {pick(
-                `EMD List & Détails (${filteredRecords.length})`,
-                `EMD List & Details (${filteredRecords.length})`
-              )}
+            <span>{pick("List", "List")}</span>
+            <span className="px-1.5 py-0.5 rounded-md bg-black/10 dark:bg-white/15 font-mono text-[11px]">
+              {filteredRecords.length}
             </span>
           </button>
 
@@ -1281,7 +1393,32 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
             }`}
           >
             <DollarSign className="w-4 h-4" />
-            <span>{pick("Étude Financière & Gains", "Financial Study & Revenue")}</span>
+            <span>{pick("Statistiques", "Statistics")}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setViewMode("TKT_DOCUMENTS")}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer inline-flex items-center gap-2 ${
+              viewMode === "TKT_DOCUMENTS"
+                ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
+                : "bg-[#FAF7F2] dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
+            }`}
+          >
+            {isLoadingTktDocs ? (
+              <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
+            ) : (
+              <Database className="w-4 h-4" />
+            )}
+            <span>{pick("Import", "Import")}</span>
+            <span className="px-1.5 py-0.5 rounded-md bg-black/10 dark:bg-white/15 font-mono text-[11px]">
+              {isLoadingTktDocs ? "..." : tktDocFilesCount}
+            </span>
+            {!isLoadingTktDocs && tktDocMissingCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                {tktDocMissingCount} {pick("manquant(s)", "missing")}
+              </span>
+            )}
           </button>
         </div>
 
@@ -1390,15 +1527,6 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
               <Trash2 className="w-4 h-4" />
             </button>
           )}
-
-          {/* Audit Coverage Pill */}
-          <div className="px-3 py-1.5 rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] whitespace-nowrap">
-            {pick("Audités :", "Audited:")}{" "}
-            <strong className="text-[#321B0A] dark:text-[#FAF7F2]">
-              {financialSummary.auditedCount}
-            </strong>
-            /{financialSummary.totalEmdCount}
-          </div>
         </div>
       </div>
 
@@ -1433,7 +1561,9 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
         </div>
       )}
 
-      {/* Complete Filter Toolbar (Date, Flight, Station, Agent, STA#, Reason, Search) */}
+      {/* Complete Filter Toolbar + Shared KPI Strip (Hidden when importing TktDocuments) */}
+      {(viewMode === "LIST" || viewMode === "ANALYTICS") && (
+        <>
       <div className="bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 space-y-3 shadow-sm">
         {/* Row 1: Date Filter Control (Date Unique vs Intervalle de dates vs Toutes les dates) */}
         <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E6D7C3]/70 dark:border-[#4C2812]/70">
@@ -1679,7 +1809,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
         </div>
       </div>
 
-      {/* Shared 5-Card KPI Strip (Visible in BOTH EMD List & Details and Financial Study & Revenue) */}
+      {/* Shared 5-Card KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
         {/* 1. Total EMDs KPI */}
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 shadow-sm space-y-1">
@@ -1689,13 +1819,6 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
           </div>
           <div className="text-2xl font-black font-mono text-[#321B0A] dark:text-[#FAF7F2] tabular-nums">
             {financialSummary.totalEmdCount}
-          </div>
-          <div className="text-[11px] font-mono text-[#8C5214] dark:text-[#F7BA42] tabular-nums">
-            {financialSummary.usedCount} USED ·{" "}
-            {financialSummary.unusedCount} {pick("non utilisés", "unused")}
-            {financialSummary.unauditedCount > 0
-              ? ` · ${financialSummary.unauditedCount} ${pick("en attente", "pending")}`
-              : ""}
           </div>
         </div>
 
@@ -1717,20 +1840,6 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
               locale
             )}
           </div>
-          <div
-            className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] truncate tabular-nums"
-            title={formatCurrencyTotals(
-              dashboardAnalytics.kpis.totalsByCurrency,
-              locale
-            )}
-          >
-            {dashboardAnalytics.kpis.totalsByCurrency.length > 0
-              ? formatCurrencyTotals(
-                  dashboardAnalytics.kpis.totalsByCurrency,
-                  locale
-                )
-              : pick("Seuls les EMDs USED génèrent un revenu", "Only USED EMDs count as revenue")}
-          </div>
         </div>
 
         {/* 3. Excess Baggage Pieces */}
@@ -1745,13 +1854,6 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
               financialSummary.specialBagCount}{" "}
             <span className="text-xs font-bold">pcs</span>
           </div>
-          <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] tabular-nums">
-            {financialSummary.excess32kgCount}×32kg ·{" "}
-            {financialSummary.excess23kgCount}×23kg
-            {financialSummary.specialBagCount > 0
-              ? ` · ${financialSummary.specialBagCount}×Spéc`
-              : ""}
-          </div>
         </div>
 
         {/* 4. Paid Upgrades */}
@@ -1762,9 +1864,6 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
           </div>
           <div className="text-2xl font-black font-mono text-indigo-700 dark:text-indigo-400 tabular-nums">
             {financialSummary.upgradeCount}
-          </div>
-          <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1]">
-            {pick("Services de cabine rendus", "Cabin services rendered")}
           </div>
         </div>
 
@@ -1783,18 +1882,26 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                 )}%`
               : "0%"}
           </div>
-          <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] tabular-nums">
-            {dashboardAnalytics.kpis.cardPaymentsCount}{" "}
-            {pick("Cartes", "Card")} ·{" "}
-            {dashboardAnalytics.kpis.cashPaymentsCount} Cash
-          </div>
         </div>
       </div>
+        </>
+      )}
 
-      {/* Main Content: EMD List & Details VS Financial Analytics */}
-      {viewMode === "LIST" ? (
+      {/* Main Content: TktDocuments Import VS EMD List & Details VS Financial Analytics */}
+      {viewMode === "TKT_DOCUMENTS" ? (
+        <EmdTktDocumentsSubMenu
+          displayedEmdCount={allEmdRecords.length}
+          matchedEmdCount={matchedTktDocCount}
+          isLoadingEmdMatches={isLoadingTktDocs}
+        />
+      ) : viewMode === "LIST" ? (
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-sm">
-          {filteredRecords.length === 0 ? (
+          {isLoadingTktDocs && filteredRecords.length === 0 ? (
+            <div className="p-10 text-center text-xs text-[#6E472B] dark:text-[#DECAB1] flex items-center justify-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
+              <span>{pick("Chargement...", "Loading...")}</span>
+            </div>
+          ) : filteredRecords.length === 0 ? (
             <div className="p-12 text-center space-y-3">
               <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#8C5214] dark:text-[#F7BA42]">
                 <CreditCard className="w-6 h-6" />
@@ -1863,7 +1970,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                                 <Copy className="w-3 h-3" />
                               )}
                             </button>
-                            {detail && (
+                            {rec.statusCode && rec.statusCode !== "N/D" && (
                               <span
                                 className={`px-1.5 py-0.5 rounded text-[10px] font-sans font-bold ${
                                   rec.isUsed
@@ -1946,7 +2053,15 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                         {/* Reason / Ancillary Service */}
                         <td className="py-3 px-3 font-sans text-[11px]">
                           {detail?.reasonForIssuance ? (
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#8C5214] dark:text-[#F7BA42] font-semibold">
+                            <span
+                              title={
+                                detail.tktDocument
+                                  ? getEmdRfiCodeInfo(detail.tktDocument.emd_rfi_code)
+                                      .description
+                                  : detail.reasonForIssuance
+                              }
+                              className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#8C5214] dark:text-[#F7BA42] font-semibold"
+                            >
                               {detail.reasonForIssuance}
                             </span>
                           ) : (
@@ -2763,21 +2878,21 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                     if (analyticsSubTab === "BY_FLIGHT_STATION") {
                       exportEmdFlightStationToPDF({
                         rows: dashboardAnalytics.byFlightStationRevenue,
-                        scopeLabel: pick("Gestion EMD", "EMD Management"),
+                        scopeLabel: pick("Ancilliaries", "Ancilliaries"),
                         targetCurrency: displayCurrency,
                         language,
                       });
                     } else if (analyticsSubTab === "BY_AGENT") {
                       exportEmdAgentStatsToPDF({
                         rows: dashboardAnalytics.byAgentStation,
-                        scopeLabel: pick("Gestion EMD", "EMD Management"),
+                        scopeLabel: pick("Ancilliaries", "Ancilliaries"),
                         targetCurrency: displayCurrency,
                         language,
                       });
                     } else {
                       exportEmdAuditListToPDF({
                         details: dashboardAnalytics.filteredDetails,
-                        scopeLabel: pick("Gestion EMD", "EMD Management"),
+                        scopeLabel: pick("Ancilliaries", "Ancilliaries"),
                         xofRates,
                         targetCurrency: displayCurrency,
                         language,
@@ -3123,7 +3238,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                   onClick={() =>
                     exportEmdStationsRankingToPDF({
                       stations: dashboardAnalytics.byStation,
-                      scopeLabel: pick("Gestion EMD", "EMD Management"),
+                      scopeLabel: pick("Ancilliaries", "Ancilliaries"),
                       targetCurrency: displayCurrency,
                       language,
                     })
@@ -3346,6 +3461,15 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                         ? pick("Revenu comptabilisé", "Revenue counted")
                         : pick("Non utilisé (exclu)", "Not used (excluded)")}
                     </span>
+                    {selectedEmdDetail.dataSource && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#E6D7C3]/70 dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-[9.5px] font-sans font-bold">
+                        {selectedEmdDetail.dataSource === "TKTDOCUMENT_DB"
+                          ? "TktDocuments"
+                          : selectedEmdDetail.dataSource === "MANUAL_WEMD"
+                          ? "W*EMD"
+                          : "WEMD* + TktDocuments"}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -3390,6 +3514,11 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                   <div className="font-bold text-[#4C2812] dark:text-[#F7BA42] mt-0.5">
                     {selectedEmdDetail.reasonForIssuance || "—"}
                   </div>
+                  {selectedEmdDetail.tktDocument && (
+                    <div className="text-[10px] font-sans text-[#6E472B] dark:text-[#DECAB1] mt-0.5">
+                      {getEmdRfiCodeInfo(selectedEmdDetail.tktDocument.emd_rfi_code).description}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -3559,6 +3688,96 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* IndexedDB TktDocuments Metadata Section */}
+              {selectedEmdDetail.tktDocument && (() => {
+                const td = selectedEmdDetail.tktDocument;
+                const candidateFields: Array<[string, string]> = [
+                  ["primary_doc_nbr", td.primary_doc_nbr],
+                  ["end_doc_nbr", td.end_doc_nbr],
+                  ["record_indicator", td.record_indicator],
+                  ["vcr_create_date", td.vcr_create_date],
+                  ["doc_issue_date", td.doc_issue_date],
+                  ["transaction_date_time", td.transaction_date_time],
+                  ["pnr_locator_id", td.pnr_locator_id],
+                  ["crs_pnr_locator", td.crs_pnr_locator],
+                  ["pnr_create_date", td.pnr_create_date],
+                  ["pnr_purge_date", td.pnr_purge_date],
+                  ["customer_full_name", td.customer_full_name],
+                  ["passenger_type / priced", [td.passenger_type, td.priced_passenger_type].filter(Boolean).join(" / ")],
+                  ["airline_accounting_code", td.airline_accounting_code],
+                  ["validating_vendor", [td.validating_vendor_code, td.validating_vendor_nbr, td.vendor_name].filter(Boolean).join(" · ")],
+                  ["doc_type / doc_status", [td.doc_type_code, td.doc_status_code].filter(Boolean).join(" / ")],
+                  ["emd_type / consumed", [td.emd_type, td.consumed_at_issue_ind].filter(Boolean).join(" · ")],
+                  ["emd_rfi_code", td.emd_rfi_code ? `${td.emd_rfi_code} — ${getEmdRfiCodeInfo(td.emd_rfi_code).description}` : "(Blank) — EMD not issued"],
+                  ["rfi_code", td.rfi_code],
+                  ["rfi_txt", td.rfi_txt],
+                  ["ob_fee_desc_text", [td.ob_fee_pricing_code, td.ob_fee_desc_text, td.ob_fee_waiver_code].filter(Boolean).join(" · ")],
+                  ["oac_city / acct / partition", [td.oac_city_code, td.oac_acct_code, td.oac_default_partition_code].filter(Boolean).join(" · ")],
+                  ["oac_station_nbr / iata", [td.oac_station_nbr, td.doc_issue_aaa_iata_nbr].filter(Boolean).join(" · ")],
+                  ["owning / home / aaa city", [td.owning_city_code, td.home_city_code, td.aaa_city_code].filter(Boolean).join(" · ")],
+                  ["point_of_tkt_issuance / intl", [td.point_of_tkt_issuance, td.intl_doc_sale_code, td.agent_country_code].filter(Boolean).join(" · ")],
+                  ["agent_sine / source_system", [td.agent_sine, td.source_system_id].filter(Boolean).join(" · ")],
+                  ["tour_code / auto_price", [td.tour_code, td.auto_price_code, td.settlement_auth_code].filter(Boolean).join(" · ")],
+                  ["base_fare", [td.base_fare_amt, td.base_fare_curr_code].filter(Boolean).join(" ")],
+                  ["equiv_base_fare", [td.equiv_base_fare_amt, td.equiv_base_fare_curr_code].filter(Boolean).join(" ")],
+                  ["total_doc_amt", [td.total_doc_amt, td.total_fare_curr_code].filter(Boolean).join(" ")],
+                  ["owner_curr / base / total", [td.owner_curr_code, td.base_fare_owner_amt, td.total_doc_owner_amt].filter(Boolean).join(" · ")],
+                  ["usd (base / total)", [td.base_fare_amt_usd ? `Base $${td.base_fare_amt_usd}` : "", td.total_doc_amt_usd ? `Total $${td.total_doc_amt_usd}` : ""].filter(Boolean).join(" · ")],
+                  ["add_collect / other_fee", [[td.add_collect_amt, td.add_collect_curr_code].filter(Boolean).join(" "), [td.other_fee_amt, td.other_fee_curr_code].filter(Boolean).join(" ")].filter(Boolean).join(" · ")],
+                  ["exchg_change / non_ref_fee", [[td.exchg_change_fee_amt, td.exchg_change_fee_curr_code].filter(Boolean).join(" "), [td.non_ref_fee_amt, td.non_ref_fee_curr_code].filter(Boolean).join(" ")].filter(Boolean).join(" · ")],
+                  ["pta_svc / pta_add_funds", [[td.pta_svc_charge_amt, td.pta_svc_charge_curr_code].filter(Boolean).join(" "), [td.pta_add_funds_amt, td.pta_add_funds_curr_code, td.pta_add_funds_desc].filter(Boolean).join(" ")].filter(Boolean).join(" · ")],
+                  ["ob_fee_total / usd", [[td.ob_fee_total, td.ob_fee_total_curr_code].filter(Boolean).join(" "), td.ob_fee_total_usd ? `${td.ob_fee_total_usd} USD` : ""].filter(Boolean).join(" · ")],
+                  ["original_fop / exchg_fop", [td.original_fop, td.exchg_fop].filter(Boolean).join(" · ")],
+                  ["original_tkt / issue", [td.original_tkt_nbr, td.original_issue_date, td.original_issue_city, td.original_iata_nbr].filter(Boolean).join(" · ")],
+                  ["exchg_tkt / cpn / addl", [td.exchg_tkt_amt, td.exchg_coupon, td.addl_exchg_tkt_data].filter(Boolean).join(" · ")],
+                  ["rates (conv / sell / buy / ich)", [td.curr_conver_rate, td.bank_sell_rate, td.bank_buy_rate, td.intl_clear_house_rate].filter(Boolean).join(" / ")],
+                  ["fare_calc", [td.fare_calc, td.fare_calc_type].filter(Boolean).join(" · ")],
+                  ["restrictions", td.restrictions],
+                  [
+                    "indicators (ref/comm/intl/elec/man/tax/vouch)",
+                    [
+                      td.refundable_ind ? `REF:${td.refundable_ind}` : "",
+                      td.commissionable_ind ? `COMM:${td.commissionable_ind}` : "",
+                      td.interline_ind ? `INTL:${td.interline_ind}` : "",
+                      td.electronic_document_ind ? `ETKT:${td.electronic_document_ind}` : "",
+                      td.manual_document_ind ? `MAN:${td.manual_document_ind}` : "",
+                      td.tax_ex_ind ? `TAXEX:${td.tax_ex_ind}` : "",
+                      td.voucher_refund_ind ? `VOUCH:${td.voucher_refund_ind}` : "",
+                      td.data_ind ? `DATA:${td.data_ind}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · "),
+                  ],
+                ];
+                const populatedFields = candidateFields.filter(([, val]) =>
+                  Boolean(val && val.trim())
+                );
+
+                return (
+                  <div className="space-y-2">
+                    <div className="font-sans font-bold text-xs text-[#4C2812] dark:text-[#F7BA42] flex items-center gap-1.5 uppercase tracking-wider">
+                      <Database className="w-3.5 h-3.5" />
+                      <span>{pick("Données TktDocuments (IndexedDB)", "TktDocuments Data (IndexedDB)")}</span>
+                    </div>
+                    <div className="bg-[#FAF7F2] dark:bg-[#28170C] p-4 rounded-xl border border-[#E6D7C3] dark:border-[#4C2812] grid grid-cols-2 gap-3 text-[11px]">
+                      {populatedFields.map(([label, val]) => (
+                        <div
+                          key={label}
+                          className={val.length > 36 ? "col-span-2" : ""}
+                        >
+                          <span className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase block">
+                            {label}
+                          </span>
+                          <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2] break-words">
+                            {val}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* WINCMD Command */}
               <div className="space-y-1">

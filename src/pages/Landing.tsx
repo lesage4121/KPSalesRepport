@@ -3,24 +3,82 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { LayoutDashboard, Globe, ShieldAlert, ChevronRight, Plane } from "lucide-react";
 import { motion } from "motion/react";
 import { PageWrapper } from "../components/layout/PageWrapper";
+import { PageLoader } from "../components/ui/PageLoader";
 import { LanguageToggleButton, useLanguage } from "../context/LanguageContext";
 import { ThemeToggleButton } from "../context/ThemeContext";
+
+const preloadRouteChunk = (path: string) => {
+  if (path === "/flight-operations") {
+    return import("./FlightOperationsPage");
+  }
+  if (path === "/import-station") {
+    return import("./StationImporterPage");
+  }
+  if (path === "/import-online") {
+    return import("./OnlineImporterPage");
+  }
+  return Promise.resolve();
+};
 
 export const Landing: React.FC = () => {
   const navigate = useNavigate();
   const { pick } = useLanguage();
 
+  const [pendingNav, setPendingNav] = useState<{
+    path: string;
+    label: string;
+    sublabel: string;
+  } | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
+
+  const handleOpenModule = useCallback(
+    (path: string, label: string, sublabel: string) => {
+      if (pendingNav) return;
+      setPendingNav({ path, label, sublabel });
+      void preloadRouteChunk(path);
+
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+      // Yield two animation frames so the non-blocking loading screen paints
+      // immediately before React Router starts the lazy route transition.
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = window.requestAnimationFrame(() => {
+          rafRef.current = null;
+          navigate(path);
+        });
+      });
+    },
+    [navigate, pendingNav]
+  );
+
   return (
     <PageWrapper className="relative flex-1 min-h-screen w-full flex flex-col justify-between overflow-hidden">
+      {pendingNav && (
+        <PageLoader
+          variant="fullscreen"
+          label={pendingNav.label}
+          sublabel={pendingNav.sublabel}
+        />
+      )}
+
       {/* Full-bleed ASKY Aircraft Background Photo */}
       <div className="absolute inset-0 z-0 pointer-events-none select-none">
         <img
-          src=""
+          src="/assets/aistudio/Commercial_Airliner_Above_the_Clouds_8af4614d.png"
           alt="ASKY Airlines Boeing 737-8 above the clouds"
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover object-center blur-[1px] scale-105"
@@ -70,7 +128,15 @@ export const Landing: React.FC = () => {
           <motion.button
             whileHover={{ scale: 1.02, translateY: -4 }}
             whileTap={{ scale: 0.98 }}
-            onClick={() => navigate("/import-station")}
+            onMouseEnter={() => void preloadRouteChunk("/import-station")}
+            onFocus={() => void preloadRouteChunk("/import-station")}
+            onClick={() =>
+              handleOpenModule(
+                "/import-station",
+                pick("Ouverture de Stations Reports...", "Opening Stations Reports..."),
+                pick("Clôture de caisse ATO/CTO", "Station cash closure ATO/CTO")
+              )
+            }
             className="group relative bg-white/92 dark:bg-[#1F1209]/92 backdrop-blur-md p-7 rounded-3xl border border-[#E6D7C3] dark:border-[#4C2812] shadow-xl hover:border-[#8C5214] dark:hover:border-[#E89C1D] transition-all text-left flex flex-col justify-between cursor-pointer overflow-hidden"
           >
             <div className="flex items-start gap-4">
@@ -102,7 +168,15 @@ export const Landing: React.FC = () => {
           <motion.button
             whileHover={{ scale: 1.02, translateY: -4 }}
             whileTap={{ scale: 0.98 }}
-            onClick={() => navigate("/import-online")}
+            onMouseEnter={() => void preloadRouteChunk("/import-online")}
+            onFocus={() => void preloadRouteChunk("/import-online")}
+            onClick={() =>
+              handleOpenModule(
+                "/import-online",
+                pick("Ouverture de Online Reports...", "Opening Online Reports..."),
+                pick("Consolidation des flux digitaux", "Consolidation of digital channels")
+              )
+            }
             className="group relative bg-[#321B0A]/92 dark:bg-[#28170C]/94 backdrop-blur-md p-7 rounded-3xl border border-[#4C2812] dark:border-[#5C351B] shadow-xl hover:border-[#E89C1D] transition-all text-left flex flex-col justify-between cursor-pointer overflow-hidden"
           >
             <div className="flex items-start gap-4">
@@ -134,7 +208,15 @@ export const Landing: React.FC = () => {
           <motion.button
             whileHover={{ scale: 1.02, translateY: -4 }}
             whileTap={{ scale: 0.98 }}
-            onClick={() => navigate("/flight-operations")}
+            onMouseEnter={() => void preloadRouteChunk("/flight-operations")}
+            onFocus={() => void preloadRouteChunk("/flight-operations")}
+            onClick={() =>
+              handleOpenModule(
+                "/flight-operations",
+                pick("Chargement de Vols & Manifestes ASKY...", "Loading ASKY Flights & Manifests..."),
+                pick("Préparation du programme des vols et des manifestes", "Preparing flight schedule and manifests")
+              )
+            }
             className="group relative bg-white/95 dark:bg-[#1F1209]/95 backdrop-blur-md p-7 rounded-3xl border-2 border-[#E89C1D] dark:border-[#E89C1D]/80 shadow-xl hover:border-[#4C2812] dark:hover:border-[#F7BA42] transition-all text-left flex flex-col justify-between cursor-pointer overflow-hidden"
           >
             <div>

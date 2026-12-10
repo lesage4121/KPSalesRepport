@@ -454,6 +454,110 @@ export interface EmdFopEntry {
   raw: string;
 }
 
+export interface TktDocumentRow {
+  record_indicator: string;
+  pnr_locator_id: string;
+  pnr_create_date: string;
+  primary_doc_nbr: string;
+  vcr_create_date: string;
+  transaction_date_time: string;
+  airline_accounting_code: string;
+  end_doc_nbr: string;
+  vendor_name: string;
+  point_of_tkt_issuance: string;
+  validating_vendor_code: string;
+  validating_vendor_nbr: string;
+  pnr_purge_date: string;
+  crs_pnr_locator: string;
+  doc_issue_date: string;
+  customer_full_name: string;
+  agent_country_code: string;
+  intl_doc_sale_code: string;
+  tour_code: string;
+  agent_sine: string;
+  owning_city_code: string;
+  aaa_city_code: string;
+  doc_issue_aaa_iata_nbr: string;
+  home_city_code: string;
+  restrictions: string;
+  curr_conver_rate: string;
+  bank_sell_rate: string;
+  bank_buy_rate: string;
+  intl_clear_house_rate: string;
+  exchg_tkt_amt: string;
+  settlement_auth_code: string;
+  base_fare_curr_code: string;
+  base_fare_amt: string;
+  total_fare_curr_code: string;
+  total_doc_amt: string;
+  equiv_base_fare_curr_code: string;
+  equiv_base_fare_amt: string;
+  data_ind: string;
+  fare_calc: string;
+  fare_calc_type: string;
+  original_issue_date: string;
+  original_issue_city: string;
+  original_iata_nbr: string;
+  original_fop: string;
+  original_tkt_nbr: string;
+  exchg_fop: string;
+  addl_exchg_tkt_data: string;
+  exchg_coupon: string;
+  auto_price_code: string;
+  doc_type_code: string;
+  doc_status_code: string;
+  passenger_type: string;
+  source_system_id: string;
+  oac_station_nbr: string;
+  refundable_ind: string;
+  commissionable_ind: string;
+  interline_ind: string;
+  emd_rfi_code: string;
+  emd_type: string;
+  tax_ex_ind: string;
+  consumed_at_issue_ind: string;
+  electronic_document_ind: string;
+  manual_document_ind: string;
+  voucher_refund_ind: string;
+  rfi_code: string;
+  rfi_txt: string;
+  pta_svc_charge_curr_code: string;
+  pta_svc_charge_amt: string;
+  pta_add_funds_desc: string;
+  pta_add_funds_curr_code: string;
+  pta_add_funds_amt: string;
+  exchg_change_fee_curr_code: string;
+  exchg_change_fee_amt: string;
+  other_fee_curr_code: string;
+  other_fee_amt: string;
+  add_collect_curr_code: string;
+  add_collect_amt: string;
+  oac_default_partition_code: string;
+  oac_city_code: string;
+  oac_acct_code: string;
+  non_ref_fee_curr_code: string;
+  non_ref_fee_amt: string;
+  ob_fee_desc_text: string;
+  ob_fee_pricing_code: string;
+  ob_fee_waiver_code: string;
+  ob_fee_total_curr_code: string;
+  ob_fee_total: string;
+  ob_fee_total_usd: string;
+  priced_passenger_type: string;
+  owner_curr_code: string;
+  base_fare_owner_amt: string;
+  base_fare_amt_usd: string;
+  total_doc_owner_amt: string;
+  total_doc_amt_usd: string;
+}
+
+export type DetailDataSource =
+  | "MANUAL_WEMD"
+  | "MANUAL_VCR"
+  | "TKTDOCUMENT_DB"
+  | "MANUAL_WEMD+TKTDOCUMENT"
+  | "MANUAL_VCR+TKTDOCUMENT";
+
 export interface EmdDocumentDetail {
   emdNumber: string;
   passengerName: string;
@@ -479,6 +583,8 @@ export interface EmdDocumentDetail {
   issuedInConnectionWith?: string;
   updatedAt?: string;
   wincmd?: string;
+  tktDocument?: TktDocumentRow;
+  dataSource?: "MANUAL_WEMD" | "TKTDOCUMENT_DB" | "MANUAL_WEMD+TKTDOCUMENT";
 }
 
 export interface PnrBagRoutingLeg {
@@ -664,6 +770,9 @@ export interface TicketVcrDetail {
   changeFeeInfo?: string;
   endorsementsRestrictions?: string;
   tourCode?: string;
+  docStatusCode?: string;
+  dataSource?: "MANUAL_VCR" | "TKTDOCUMENT_DB" | "MANUAL_VCR+TKTDOCUMENT";
+  tktDocument?: TktDocumentRow;
   wincmd: string;
   updatedAt?: string;
 }
@@ -711,5 +820,3 @@ export interface AgentEprParseResult {
   sourceFileName?: string;
   importedAt: string;
 }
-
-

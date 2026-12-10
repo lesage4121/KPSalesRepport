@@ -88,6 +88,7 @@ import {
   saveStoredEmdDetails,
   upsertEmdDetails,
 } from "../../utils/emdAudit";
+import { useTktDocumentsEmdMap } from "../../utils/useTktDocumentsEmdMap";
 import { EmdAnalyticsScopeContext } from "../../utils/emdAnalytics";
 import {
   ForecastMethod,
@@ -213,12 +214,12 @@ export const FlightAnalyticsDashboardView: React.FC<
 
   const hasInitializedDefaultDateRef = useRef<boolean>(false);
 
-  const [emdDetailsMap, setEmdDetailsMap] = useState<
+  const [rawEmdDetailsMap, setRawEmdDetailsMap] = useState<
     Record<string, EmdDocumentDetail>
   >(() => loadStoredEmdDetails());
 
   useEffect(() => {
-    const syncEmd = () => setEmdDetailsMap(loadStoredEmdDetails());
+    const syncEmd = () => setRawEmdDetailsMap(loadStoredEmdDetails());
     window.addEventListener("kp-emd-details-updated", syncEmd);
     window.addEventListener("storage", syncEmd);
     return () => {
@@ -228,7 +229,7 @@ export const FlightAnalyticsDashboardView: React.FC<
   }, []);
 
   const handleImportEmdDetails = (incoming: EmdDocumentDetail[]) => {
-    setEmdDetailsMap((prev) => {
+    setRawEmdDetailsMap((prev) => {
       const next = upsertEmdDetails(prev, incoming);
       saveStoredEmdDetails(next);
       return next;
@@ -237,7 +238,7 @@ export const FlightAnalyticsDashboardView: React.FC<
 
   const handleClearEmdDetails = () => {
     clearStoredEmdDetails();
-    setEmdDetailsMap({});
+    setRawEmdDetailsMap({});
   };
 
   // Combined deduplicated flight corpus (DB + active manifest)
@@ -255,6 +256,11 @@ export const FlightAnalyticsDashboardView: React.FC<
     if (bucket.length === 0) return [];
     return aggregateManifestFlights(bucket).flights;
   }, [savedRecords, activeManifest]);
+
+  const { enrichedMap: emdDetailsMap } = useTktDocumentsEmdMap(
+    rawEmdDetailsMap,
+    baseFlights
+  );
 
   const effectiveScheduleSegments = useMemo(() => {
     const activeSegs = scheduleData?.segments || [];

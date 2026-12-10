@@ -97,6 +97,7 @@ import {
   extractUniqueEmdsFromFlights,
   loadStoredEmdDetails,
 } from "../../utils/emdAudit";
+import { useTktDocumentsEmdMap } from "../../utils/useTktDocumentsEmdMap";
 import { ManifestFlightDetailView } from "./ManifestFlightDetailView";
 import { MultiFlightPassengersView } from "./MultiFlightPassengersView";
 import { ManifestAuditView } from "./ManifestAuditView";
@@ -369,9 +370,13 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     scope: "SINGLE" | "ALL";
     flight: ManifestFlight | null;
   }>({ isOpen: false, scope: "ALL", flight: null });
-  const [emdDetailsMap] = useState<
+  const [rawEmdDetailsMap, setRawEmdDetailsMap] = useState<
     Record<string, EmdDocumentDetail>
   >(() => loadStoredEmdDetails());
+  const { enrichedMap: emdDetailsMap } = useTktDocumentsEmdMap(
+    rawEmdDetailsMap,
+    parsedResult?.flights || []
+  );
   const [bagDetailsMap, setBagDetailsMap] = useState<
     Record<string, PnrBagCheckinRecord>
   >(() => loadStoredBagDetails());
@@ -379,8 +384,13 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
 
   useEffect(() => {
     const syncBags = () => setBagDetailsMap(loadStoredBagDetails());
+    const syncEmds = () => setRawEmdDetailsMap(loadStoredEmdDetails());
     window.addEventListener("kp-bag-details-updated", syncBags);
-    return () => window.removeEventListener("kp-bag-details-updated", syncBags);
+    window.addEventListener("kp-emd-details-updated", syncEmds);
+    return () => {
+      window.removeEventListener("kp-bag-details-updated", syncBags);
+      window.removeEventListener("kp-emd-details-updated", syncEmds);
+    };
   }, []);
 
   const filteredQuickSavedDays = useMemo(() => {
