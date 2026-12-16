@@ -422,11 +422,17 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
                     </label>
                     <input
                       type="text"
+                      maxLength={8}
                       value={draft.password}
                       onChange={(e) =>
-                        updateDraft(draft.localId, { password: e.target.value.toUpperCase() })
+                        updateDraft(draft.localId, {
+                          password: e.target.value
+                            .toUpperCase()
+                            .replace(/[^A-Z0-9]/g, "")
+                            .slice(0, 8),
+                        })
                       }
-                      placeholder="AAAABBBB"
+                      placeholder="ABCD1234"
                       className="w-full px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] font-mono text-xs font-bold uppercase text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
                     />
                   </div>

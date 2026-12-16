@@ -288,11 +288,25 @@ export function validateSabreUserDrafts(
         messageEn: "Channel (AC) required (2 chars, e.g. AP, CT).",
       });
     }
-    if (!d.password.trim()) {
+    const pwd = d.password.trim();
+    if (!pwd) {
       list.push({
         field: "password",
         messageFr: "Mot de passe par défaut requis.",
         messageEn: "Default password required.",
+      });
+    } else if (
+      pwd.length !== 8 ||
+      !/^[A-Z0-9]{8}$/i.test(pwd) ||
+      !/[A-Z]/i.test(pwd) ||
+      !/\d/.test(pwd)
+    ) {
+      list.push({
+        field: "password",
+        messageFr:
+          "Le mot de passe doit contenir exactement 8 caractères (lettres et chiffres uniquement, sans caractère spécial).",
+        messageEn:
+          "Password must be exactly 8 characters (letters and digits only, no special characters).",
       });
     }
     if (!/^\d{3}$/.test(d.scr.trim())) {
