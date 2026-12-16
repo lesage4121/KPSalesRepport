@@ -862,4 +862,5 @@ export interface SabreUserDraft {
   isDefaultOac: boolean; // DEF-Y / DEF-N
   password: string; // default password e.g. "AAAABBBB"
   scr: string; // 3-digit SCR e.g. "025"
+  creatorSignIn: string; // sign-in of the admin creating the user e.g. "HEA"
 }

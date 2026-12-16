@@ -48,6 +48,7 @@ function createEmptyDraft(city = ""): SabreUserDraft {
     isDefaultOac: true,
     password: "",
     scr: "025",
+    creatorSignIn: "HEA",
   };
 }
 
@@ -211,6 +212,7 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
       isDefaultOac: ref.isDefaultOac,
       password: ref.password,
       scr: ref.scr,
+      creatorSignIn: ref.creatorSignIn,
     };
 
     setDrafts((prev) => [...prev, nextDraft]);
@@ -400,7 +402,7 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
                   </div>
 
                   {/* Full Name */}
-                  <div className="sm:col-span-6">
+                  <div className="sm:col-span-5">
                     <label className="block text-[10px] font-bold uppercase text-[#6E472B] dark:text-[#F7BA42] mb-1">
                       {pick("Nom complet (H/NAM.../A) *", "Full name (H/NAM.../A) *")}
                     </label>
@@ -416,9 +418,9 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
                   </div>
 
                   {/* Default Password */}
-                  <div className="sm:col-span-4">
+                  <div className="sm:col-span-3">
                     <label className="block text-[10px] font-bold uppercase text-[#6E472B] dark:text-[#F7BA42] mb-1">
-                      {pick("Mot de passe (H/PASS) *", "Password (H/PASS) *")}
+                      {pick("Mot de passe *", "Password *")}
                     </label>
                     <input
                       type="text"
@@ -433,6 +435,28 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
                         })
                       }
                       placeholder="ABCD1234"
+                      className="w-full px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] font-mono text-xs font-bold uppercase text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
+                    />
+                  </div>
+
+                  {/* Creator Sign-In (H/AUT...) */}
+                  <div className="sm:col-span-2">
+                    <label className="block text-[10px] font-bold uppercase text-[#6E472B] dark:text-[#F7BA42] mb-1">
+                      {pick("S/I créateur *", "Creator S/I *")}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={5}
+                      value={draft.creatorSignIn}
+                      onChange={(e) =>
+                        updateDraft(draft.localId, {
+                          creatorSignIn: e.target.value
+                            .toUpperCase()
+                            .replace(/[^A-Z0-9]/g, "")
+                            .slice(0, 5),
+                        })
+                      }
+                      placeholder="HEA"
                       className="w-full px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] font-mono text-xs font-bold uppercase text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
                     />
                   </div>

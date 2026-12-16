@@ -26,6 +26,7 @@ export function buildUserSabreCommands(draft: SabreUserDraft): string[] {
   const defFlag = draft.isDefaultOac ? "Y" : "N";
   const password = (draft.password || "").trim().toUpperCase();
   const scr = (draft.scr || "025").trim().toUpperCase();
+  const creatorSignIn = (draft.creatorSignIn || "HEA").trim().toUpperCase();
 
   const duties = Array.from(
     new Set(
@@ -50,14 +51,14 @@ export function buildUserSabreCommands(draft: SabreUserDraft): string[] {
   lines.push(
     `WINCMD("H/OAC-A/CT-${city}/AC-${ac}/OC-${oc}/DEF-${defFlag}")`,
     `WINCMD("H/PASS${password}")`,
-    'WINCMD("H/AUTHEA")',
+    `WINCMD("H/AUT${creatorSignIn}")`,
     `WINCMD("H/SCR${scr}")`,
     'WINCMD("HE")',
     `WINCMD("HK${agentId}")`,
-    'WINCMD("H/AUTHHEA")',
+    `WINCMD("H/AUTH${creatorSignIn}")`,
     'WINCMD("HXACTIVE")',
     `WINCMD("HB${agentId}")`,
-    'WINCMD("H/AUTHEA")'
+    `WINCMD("H/AUT${creatorSignIn}")`
   );
 
   return lines;
@@ -314,6 +315,13 @@ export function validateSabreUserDrafts(
         field: "scr",
         messageFr: "SCR requis (3 chiffres, ex: 025).",
         messageEn: "SCR required (3 digits, e.g. 025).",
+      });
+    }
+    if (!d.creatorSignIn.trim()) {
+      list.push({
+        field: "creatorSignIn",
+        messageFr: "Sign-In créateur (H/AUT) requis.",
+        messageEn: "Creator Sign-In (H/AUT) required.",
       });
     }
     if (d.dutyCodes.length === 0) {
