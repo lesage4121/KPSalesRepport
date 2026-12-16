@@ -246,15 +246,12 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
           </div>
           <div>
             <h3 className="text-sm font-extrabold text-[#4C2812] dark:text-[#F7BA42]">
-              {pick(
-                "Création d'utilisateurs Sabre (Commandes WINCMD)",
-                "Sabre User Creation (WINCMD Commands)"
-              )}
+              {pick("Créer des utilisateurs", "Create users")}
             </h3>
             <p className="text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
               {pick(
-                `Cliquez sur + pour dupliquer les paramètres avec incrémentation automatique de l'ID et du Sign-In · ${officeCodes.length} office code(s) chargés`,
-                `Click + to duplicate settings with automatic ID & Sign-In increment · ${officeCodes.length} office code(s) loaded`
+                `${officeCodes.length} office code(s) disponibles`,
+                `${officeCodes.length} office code(s) available`
               )}
             </p>
           </div>
@@ -268,7 +265,7 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
               className="px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[#4C2812] dark:text-[#F7BA42] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Database className="w-3.5 h-3.5" />
-              <span>{pick("Gérer office_code", "Manage office_code")}</span>
+              <span>{pick("Office Codes", "Office Codes")}</span>
             </button>
           )}
           <button
@@ -277,7 +274,7 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
             className="px-3 py-1.5 rounded-xl bg-[#4C2812] hover:bg-[#321B0A] dark:bg-[#E89C1D] dark:hover:bg-[#F7BA42] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>{pick("Ajouter utilisateur (+)", "Add user (+)")}</span>
+            <span>{pick("Ajouter", "Add")}</span>
           </button>
         </div>
       </div>
@@ -607,12 +604,7 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
             className="w-full py-2.5 rounded-2xl border-2 border-dashed border-[#E6D7C3] dark:border-[#5C351B] hover:border-[#E89C1D] text-xs font-bold text-[#4C2812] dark:text-[#F7BA42] inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
-            <span>
-              {pick(
-                "Ajouter un autre utilisateur (auto-rempli + incrémente ID & S/I)",
-                "Add another user (auto-fill + increment ID & S/I)"
-              )}
-            </span>
+            <span>{pick("Ajouter un utilisateur", "Add a user")}</span>
           </button>
 
           <datalist id="kp-cities-datalist">
@@ -651,32 +643,26 @@ export const SabreUserCreatorModule: React.FC<SabreUserCreatorModuleProps> = ({
             <pre className="whitespace-pre select-all leading-relaxed">{scriptText}</pre>
           </div>
 
-          <div className="px-4 py-3 border-t border-[#E6D7C3] dark:border-[#4C2812] bg-[#FAF7F2] dark:bg-[#28170C] flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
-              {pick("Encodage ANSI (.txt)", "ANSI encoding (.txt)")}
-            </span>
+          <div className="px-4 py-3 border-t border-[#E6D7C3] dark:border-[#4C2812] bg-[#FAF7F2] dark:bg-[#28170C] flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={handleCopy}
+              disabled={!scriptText}
+              className="px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#1F1209] text-xs font-bold text-[#4C2812] dark:text-[#FAF7F2] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+            >
+              {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{copied ? pick("Copié !", "Copied!") : pick("Copier", "Copy")}</span>
+            </button>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleCopy}
-                disabled={!scriptText}
-                className="px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#1F1209] text-xs font-bold text-[#4C2812] dark:text-[#FAF7F2] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-              >
-                {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copied ? pick("Copié !", "Copied!") : pick("Copier", "Copy")}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleDownloadAnsi}
-                disabled={!scriptText || totalErrors > 0}
-                className="px-3.5 py-1.5 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#d48b13] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>{pick("Exporter ANSI (.txt)", "Export ANSI (.txt)")}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={handleDownloadAnsi}
+              disabled={!scriptText || totalErrors > 0}
+              className="px-3.5 py-1.5 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#d48b13] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{pick("Exporter", "Export")}</span>
+            </button>
           </div>
         </div>
       </div>

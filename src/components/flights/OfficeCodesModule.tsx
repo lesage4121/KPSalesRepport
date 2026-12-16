@@ -74,7 +74,6 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
   const [feedback, setFeedback] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [cityFilter, setCityFilter] = useState("ALL");
-  const [importMode, setImportMode] = useState<"merge" | "replace">("merge");
   const [isImporting, setIsImporting] = useState(false);
 
   // Manual Add/Edit form state
@@ -151,7 +150,7 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
 
   const ptrCommandsText = useMemo(() => {
     if (ptrStations.length === 0) return "";
-    return ptrStations.map((code) => `WINCMD("PTRWJ${code}")`).join("\r\n") + "\r\n";
+    return ptrStations.map((code) => `WINCMD("PTRWJ*${code}")`).join("\r\n") + "\r\n";
   }, [ptrStations]);
 
   const handleOpenAdd = () => {
@@ -239,7 +238,7 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
     setIsImporting(true);
     try {
       const rawText = await file.text();
-      const result = await importOfficeCodesFile(rawText, importMode);
+      const result = await importOfficeCodesFile(rawText);
       setRecords(result.records);
       onOfficeCodesChange?.(result.records);
       setFeedback(
@@ -284,7 +283,7 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-extrabold text-[#4C2812] dark:text-[#F7BA42]">
-                {pick("Table office_code (Local)", "office_code Table (Local)")}
+                {pick("Office Codes", "Office Codes")}
               </h3>
               <p className="text-[11px] text-[#6E472B] dark:text-[#DECAB1] font-mono tabular-nums">
                 {records.length} {pick("office code(s)", "office code(s)")} ·{" "}
@@ -294,23 +293,13 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={importMode}
-              onChange={(e) => setImportMode(e.target.value as "merge" | "replace")}
-              className="min-h-[34px] px-2.5 py-1 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[11px] font-semibold text-[#321B0A] dark:text-[#FAF7F2] cursor-pointer"
-              title={pick("Mode d'importation", "Import mode")}
-            >
-              <option value="merge">{pick("Fusionner / Mettre à jour", "Merge / Update")}</option>
-              <option value="replace">{pick("Remplacer la table", "Replace table")}</option>
-            </select>
-
             <button
               type="button"
               onClick={() => setIsPtrModalOpen(true)}
               className="px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Terminal className="w-3.5 h-3.5" />
-              <span>{pick("Extraire PTRWJ (.txt)", "Export PTRWJ (.txt)")}</span>
+              <span>{pick("Commandes stations", "Station commands")}</span>
             </button>
 
             <label className="px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#321B0A] dark:text-[#FAF7F2] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
@@ -318,7 +307,7 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
               <span>
                 {isImporting
                   ? pick("Import...", "Importing...")
-                  : pick("Importer fichier WJ (.txt)", "Import WJ file (.txt)")}
+                  : pick("Importer", "Import")}
               </span>
               <input
                 ref={fileInputRef}
@@ -590,8 +579,8 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
                     </div>
                     <div>
                       {pick(
-                        "Extrayez les commandes PTRWJ (.txt), exécutez-les dans Sabre puis importez le fichier résultat ici, ou ajoutez un office code manuellement.",
-                        "Export PTRWJ (.txt) commands, run them in Sabre, then import the result file here, or add an office code manually."
+                        "Exportez les commandes des stations, exécutez-les dans Sabre puis importez le fichier ici, ou ajoutez un office code manuellement.",
+                        "Export station commands, run them in Sabre, then import the file here, or add an office code manually."
                       )}
                     </div>
                   </td>
@@ -667,12 +656,12 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
             <div className="px-6 py-4 border-b border-[#E6D7C3] dark:border-[#4C2812] bg-[#FAF7F2] dark:bg-[#28170C] flex items-center justify-between gap-3">
               <div>
                 <h4 className="text-base font-extrabold text-[#321B0A] dark:text-[#FAF7F2]">
-                  {pick("Commandes PTRWJ pour les stations KP", "PTRWJ Commands for KP Stations")}
+                  {pick("Commandes stations KP", "KP station commands")}
                 </h4>
                 <p className="text-xs text-[#6E472B] dark:text-[#DECAB1]">
                   {pick(
-                    `Fichier ANSI (.txt) contenant ${ptrStations.length} commande(s) WINCMD("PTRWJXXX")`,
-                    `ANSI (.txt) file with ${ptrStations.length} WINCMD("PTRWJXXX") command(s)`
+                    `${ptrStations.length} station(s) · WINCMD("PTRWJ*XXX")`,
+                    `${ptrStations.length} station(s) · WINCMD("PTRWJ*XXX")`
                   )}
                 </p>
               </div>
@@ -708,7 +697,7 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
                 className="px-4 py-2 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
               >
                 <Download className="w-4 h-4" />
-                <span>{pick("Télécharger (.txt ANSI)", "Download (.txt ANSI)")}</span>
+                <span>{pick("Télécharger", "Download")}</span>
               </button>
             </div>
           </div>

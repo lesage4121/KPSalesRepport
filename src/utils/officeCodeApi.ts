@@ -5,7 +5,10 @@
 
 import { OfficeCodeImportResult, OfficeCodeRecord } from "../types";
 
-const STORAGE_KEY = "kp_office_codes_v1";
+const DB_NAME = "kp_office_codes_db";
+const DB_VERSION = 1;
+const STORE_NAME = "office_codes";
+const LEGACY_STORAGE_KEY = "kp_office_codes_v1";
 export const OFFICE_CODES_UPDATED_EVENT = "kp-office-codes-updated";
 
 export interface OfficeCodeInput {
@@ -23,6 +26,9 @@ export interface OfficeCodeInput {
   asr: boolean;
   isDefault: boolean;
 }
+
+let memoryCache: OfficeCodeRecord[] | null = null;
+let dbPromise: Promise<IDBDatabase> | null = null;
 
 function formatOfficeCode(digits: string): string {
   const clean = digits.replace(/\D/g, "");
@@ -50,10 +56,34 @@ function notifyUpdated(): void {
   }
 }
 
-function readStoredRecords(): OfficeCodeRecord[] {
+function openDb(): Promise<IDBDatabase> {
+  if (typeof indexedDB === "undefined") {
+    return Promise.reject(new Error("IndexedDB non disponible dans ce navigateur."));
+  }
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error("Impossible d'ouvrir la base IndexedDB."));
+    };
+  });
+
+  return dbPromise;
+}
+
+function readLegacyLocalStorage(): OfficeCodeRecord[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as OfficeCodeRecord[]) : [];
@@ -62,15 +92,69 @@ function readStoredRecords(): OfficeCodeRecord[] {
   }
 }
 
-function writeStoredRecords(records: OfficeCodeRecord[]): OfficeCodeRecord[] {
-  const sorted = sortRecords(records);
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(sorted));
-    } catch {
-      // Ignore quota overflow gracefully
-    }
+function clearLegacyLocalStorage(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+  } catch {
+    // ignore
   }
+}
+
+async function readAllFromDb(): Promise<OfficeCodeRecord[]> {
+  try {
+    const db = await openDb();
+    const rows = await new Promise<OfficeCodeRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.getAll();
+      req.onsuccess = () =>
+        resolve(Array.isArray(req.result) ? (req.result as OfficeCodeRecord[]) : []);
+      req.onerror = () => reject(req.error || new Error("Erreur de lecture IndexedDB."));
+    });
+
+    if (rows.length > 0) {
+      const sorted = sortRecords(rows);
+      memoryCache = sorted;
+      return sorted;
+    }
+
+    // One-time migration from legacy localStorage if present
+    const legacy = readLegacyLocalStorage();
+    if (legacy.length > 0) {
+      const saved = await writeAllToDb(legacy);
+      clearLegacyLocalStorage();
+      return saved;
+    }
+
+    memoryCache = [];
+    return [];
+  } catch {
+    if (memoryCache) return memoryCache;
+    return readLegacyLocalStorage();
+  }
+}
+
+async function writeAllToDb(records: OfficeCodeRecord[]): Promise<OfficeCodeRecord[]> {
+  const sorted = sortRecords(records);
+  const db = await openDb();
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    store.clear();
+    for (const rec of sorted) {
+      store.put(rec);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(tx.error || new Error("Impossible d'enregistrer dans IndexedDB."));
+    tx.onabort = () =>
+      reject(tx.error || new Error("Enregistrement IndexedDB interrompu."));
+  });
+
+  memoryCache = sorted;
+  clearLegacyLocalStorage();
   notifyUpdated();
   return sorted;
 }
@@ -100,8 +184,8 @@ export function parseOfficeCodesFile(rawText: string): {
     const cleaned = rawLine.replace(/\f+/g, "").trim();
     if (!cleaned) continue;
 
-    // Station header line: e.g. WJABJ or PTRWJABJ
-    const headerMatch = cleaned.match(/^(?:PTR)?WJ([A-Z0-9]{3})$/i);
+    // Station header line: e.g. WJ*ABJ, WJABJ or PTRWJABJ
+    const headerMatch = cleaned.match(/^(?:PTR)?WJ\*?([A-Z0-9]{3})$/i);
     if (headerMatch) {
       currentCity = headerMatch[1].toUpperCase();
       stationsSet.add(currentCity);
@@ -299,7 +383,7 @@ function buildValidatedRecord(input: OfficeCodeInput): OfficeCodeRecord {
 }
 
 export async function fetchOfficeCodes(city?: string): Promise<OfficeCodeRecord[]> {
-  const all = sortRecords(readStoredRecords());
+  const all = await readAllFromDb();
   if (!city) return all;
   const target = city.trim().toUpperCase();
   return all.filter((r) => r.city === target);
@@ -310,26 +394,25 @@ export async function saveOfficeCode(
   existingId?: string
 ): Promise<OfficeCodeRecord[]> {
   const record = buildValidatedRecord(input);
-  const existing = readStoredRecords();
+  const existing = await readAllFromDb();
   const next = existing.filter((r) =>
     existingId ? r.id !== existingId && r.id !== record.id : r.id !== record.id
   );
   next.push(record);
-  return writeStoredRecords(next);
+  return writeAllToDb(next);
 }
 
 export async function deleteOfficeCode(id: string): Promise<OfficeCodeRecord[]> {
-  const existing = readStoredRecords();
+  const existing = await readAllFromDb();
   const next = existing.filter((r) => r.id !== id);
   if (next.length === existing.length) {
     throw new Error("Office code introuvable.");
   }
-  return writeStoredRecords(next);
+  return writeAllToDb(next);
 }
 
 export async function importOfficeCodesFile(
-  rawText: string,
-  mode: "merge" | "replace" = "merge"
+  rawText: string
 ): Promise<OfficeCodeImportResult> {
   if (!rawText || !rawText.trim()) {
     throw new Error("Le contenu du fichier est vide.");
@@ -342,7 +425,7 @@ export async function importOfficeCodesFile(
     );
   }
 
-  const existing = mode === "replace" ? [] : readStoredRecords();
+  const existing = await readAllFromDb();
   const map = new Map<string, OfficeCodeRecord>();
   for (const rec of existing) {
     map.set(rec.id, rec);
@@ -359,7 +442,7 @@ export async function importOfficeCodesFile(
     map.set(rec.id, rec);
   }
 
-  const saved = writeStoredRecords(Array.from(map.values()));
+  const saved = await writeAllToDb(Array.from(map.values()));
   return {
     records: saved,
     importedCount: parsedRecords.length,
