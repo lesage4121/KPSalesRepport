@@ -135,7 +135,7 @@ type OpsTab =
 
 const SIDEBAR_COLLAPSE_STORAGE_KEY = "kp_ops_sidebar_collapsed_v1";
 
-const VALID_AGENTS_SUBS: AgentsSubTab[] = ["LIST", "ANALYTICS"];
+const VALID_AGENTS_SUBS: AgentsSubTab[] = ["LIST", "ANALYTICS", "CREATE", "OFFICE_CODES"];
 
 const VALID_MANIFEST_SUBS: ManifestPageTab[] = [
   "OVERVIEW",

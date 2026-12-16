@@ -820,3 +820,46 @@ export interface AgentEprParseResult {
   sourceFileName?: string;
   importedAt: string;
 }
+
+export interface OfficeCodeRecord {
+  id: string; // unique key: `${city}_${ac}_${officeCode}`
+  officeCode: string; // 8 digits e.g. "03222516"
+  officeCodeFormatted: string; // e.g. "032 22 51 6"
+  airline: string; // e.g. "KP"
+  city: string; // 3-letter IATA code e.g. "ABJ"
+  ac: string; // accounting/channel code e.g. "CT", "AP", "IB", "MB", "IC"
+  oac: string; // channel/OAC label e.g. "CTO", "ATO", "WEB"
+  oacFull: string; // e.g. "0322251 CTO"
+  tkt: boolean;
+  bill: boolean;
+  ntkt: boolean;
+  ndc: boolean;
+  asr: boolean;
+  isDefault: boolean;
+  vxcr: string; // e.g. "KP"
+  source: "IMPORT" | "MANUAL";
+  updatedAt: string;
+}
+
+export interface OfficeCodeImportResult {
+  records: OfficeCodeRecord[];
+  importedCount: number;
+  createdCount: number;
+  updatedCount: number;
+  stationsFound: string[];
+}
+
+export interface SabreUserDraft {
+  localId: string;
+  city: string; // station / city e.g. "BJL"
+  agentId: string; // numeric ID e.g. "925555"
+  signIn: string; // S/I e.g. "28N"
+  name: string; // full name e.g. "AAAA BBBBB"
+  aso: string; // default "063"
+  dutyCodes: string[]; // e.g. ["1"]
+  ac: string; // e.g. "AP", "CT"
+  oc: string; // 8-digit office code e.g. "03222004"
+  isDefaultOac: boolean; // DEF-Y / DEF-N
+  password: string; // default password e.g. "AAAABBBB"
+  scr: string; // 3-digit SCR e.g. "025"
+}

@@ -20,6 +20,7 @@ import {
   BarChart3,
   Building2,
   CheckCircle2,
+  Database,
   FileSpreadsheet,
   KeyRound,
   RotateCcw,
@@ -28,6 +29,7 @@ import {
   Terminal,
   Trash2,
   Upload,
+  UserPlus,
   Users,
   XCircle,
 } from "lucide-react";
@@ -48,8 +50,10 @@ import { ExpandableChartCard } from "../ui/ExpandableChartCard";
 import { FilterCombobox } from "../ui/FilterCombobox";
 import { TablePagination } from "../ui/TablePagination";
 import { AgentStationsCommandsModal } from "./AgentStationsCommandsModal";
+import { OfficeCodesModule } from "./OfficeCodesModule";
+import { SabreUserCreatorModule } from "./SabreUserCreatorModule";
 
-export type AgentsSubTab = "LIST" | "ANALYTICS";
+export type AgentsSubTab = "LIST" | "ANALYTICS" | "CREATE" | "OFFICE_CODES";
 
 interface AgentsModuleProps {
   activeSubPage?: AgentsSubTab;
@@ -795,6 +799,30 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
                 <BarChart3 className="w-3.5 h-3.5" />
                 <span>{pick("Analytiques 3D", "3D Analytics")}</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setSubTab("CREATE")}
+                className={`px-3 py-1.5 rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                  subTab === "CREATE"
+                    ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
+                    : "text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A]"
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{pick("Créer Utilisateurs", "Create Users")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubTab("OFFICE_CODES")}
+                className={`px-3 py-1.5 rounded-lg inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap ${
+                  subTab === "OFFICE_CODES"
+                    ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
+                    : "text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A]"
+                }`}
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>{pick("Office Codes (OC)", "Office Codes (OC)")}</span>
+              </button>
             </div>
           </div>
 
@@ -873,7 +901,7 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
         )}
 
         {/* Full Multi-Field Filter Bar */}
-        {agents.length > 0 && (
+        {agents.length > 0 && (subTab === "LIST" || subTab === "ANALYTICS") && (
           <div className="pt-2.5 border-t border-[#E6D7C3] dark:border-[#4C2812] flex flex-wrap items-center gap-2">
             {/* Free search */}
             <div className="relative w-52">
@@ -1063,8 +1091,15 @@ export const AgentsModule: React.FC<AgentsModuleProps> = ({
         )}
       </div>
 
-      {/* Empty State */}
-      {agents.length === 0 ? (
+      {/* Tab Content */}
+      {subTab === "CREATE" ? (
+        <SabreUserCreatorModule
+          existingAgents={agents}
+          onGoToOfficeCodes={() => setSubTab("OFFICE_CODES")}
+        />
+      ) : subTab === "OFFICE_CODES" ? (
+        <OfficeCodesModule />
+      ) : agents.length === 0 ? (
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-10 text-center space-y-3">
           <Users className="w-9 h-9 text-[#8C5214] dark:text-[#F7BA42] mx-auto" />
           <div className="text-sm font-bold text-[#321B0A] dark:text-[#FAF7F2]">
