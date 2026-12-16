@@ -32,6 +32,7 @@ import {
   FlightScheduleParseResult,
   FlightSegment,
   FlightStatusDetail,
+  ManifestFlight,
 } from "../../types";
 import {
   downloadPtrgDetailCommandsAnsi,
@@ -93,6 +94,7 @@ interface ScheduledFlightsViewerProps {
   savedSchedules?: StoredFlightScheduleRecord[];
   onSelectSavedScheduleDate?: (dateKey: string) => void;
   onDeleteSavedScheduleDate?: (dateKey: string) => void;
+  manifestFlights?: ManifestFlight[];
 }
 
 export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
@@ -105,8 +107,20 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   savedSchedules: savedSchedulesProp,
   onSelectSavedScheduleDate,
   onDeleteSavedScheduleDate,
+  manifestFlights = [],
 }) => {
   const savedSchedules: StoredFlightScheduleRecord[] = savedSchedulesProp ?? [];
+  const manifestFlightMap = useMemo(() => {
+    const map = new Map<string, ManifestFlight>();
+    for (const mf of manifestFlights) {
+      const fn = (mf.flightNumber || "").trim().replace(/^0+/, "") || "0";
+      const dt = (mf.date || "").trim().toUpperCase();
+      const org = (mf.origin || "").trim().toUpperCase();
+      if (!fn || !dt || !org) continue;
+      map.set(`${fn}|${dt}|${org}`, mf);
+    }
+    return map;
+  }, [manifestFlights]);
   const { language, pick } = useLanguage();
   const [rawContent, setRawContent] = useState<string>("");
   const [internalParsedData, setInternalParsedData] = useState<FlightScheduleParseResult | null>(null);
@@ -1487,7 +1501,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                     <th className="py-3.5 px-3">{pick("Avion / Immat.", "Aircraft / Reg.")}</th>
                     <th className="py-3.5 px-3">{pick("Statut", "Status")}</th>
                     <th className="py-3.5 px-3">{pick("Estimé", "Sched.")}</th>
-                    <th className="py-3.5 px-3">{pick("Réel", "Actual")}</th>
+                    <th className="py-3.5 px-3 min-w-[140px]">{pick("Load Factor", "Load Factor")}</th>
                     <th className="py-3.5 px-3 text-center">Actions</th>
                   </tr>
                 </thead>
@@ -1795,19 +1809,83 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                             </div>
                           </td>
 
-                          {/* Actual Times Saisi Système */}
-                          <td className="py-3 px-3 whitespace-nowrap">
-                            {segment.hasSystemAdjustment ? (
-                              <div className="flex items-center gap-1 font-mono text-[#8C5214] dark:text-[#F7BA42] font-extrabold">
-                                <span>{segment.actualDepFormatted || "--:--"}</span>
-                                <span className="text-[#6E472B] dark:text-[#DECAB1] font-normal">/</span>
-                                <span>{segment.actualArrFormatted || "--:--"}</span>
-                              </div>
-                            ) : (
-                              <span className="text-[#6E472B]/70 dark:text-[#DECAB1]/70 font-mono text-[11px] italic">
-                                {pick("Non renseigné", "Not entered")}
-                              </span>
-                            )}
+                          {/* Load Factor (Manifest pax / Aircraft capacity) */}
+                          <td className="py-3 px-3 whitespace-nowrap min-w-[140px]">
+                            {(() => {
+                              const normFn =
+                                (segment.flightNumber || "").trim().replace(/^0+/, "") || "0";
+                              const normDate = (segment.date || "").trim().toUpperCase();
+                              const normOrig = (segment.origin || "").trim().toUpperCase();
+                              const mf = manifestFlightMap.get(
+                                `${normFn}|${normDate}|${normOrig}`
+                              );
+
+                              if (!mf) {
+                                return (
+                                  <span className="text-[#6E472B]/60 dark:text-[#DECAB1]/60 font-mono text-[11px] italic">
+                                    —
+                                  </span>
+                                );
+                              }
+
+                              const transported = mf.passengers.filter(
+                                (p) => !p.isOffloadedOrNoSeat
+                              ).length;
+                              const capacity =
+                                detail && detail.totalCapacity > 0
+                                  ? detail.totalCapacity
+                                  : null;
+
+                              if (!capacity) {
+                                return (
+                                  <div className="font-mono text-[11px] font-bold text-[#321B0A] dark:text-[#FAF7F2] tabular-nums">
+                                    <span>{transported}</span>
+                                    <span className="text-[#6E472B] dark:text-[#DECAB1] font-normal">
+                                      {" "}
+                                      / — pax
+                                    </span>
+                                  </div>
+                                );
+                              }
+
+                              const rawPct = (transported / capacity) * 100;
+                              const displayPct = Number(rawPct.toFixed(1));
+                              const barWidth = Math.min(100, Math.max(0, rawPct));
+                              const barColor =
+                                rawPct >= 85
+                                  ? "bg-emerald-500"
+                                  : rawPct >= 60
+                                  ? "bg-[#E89C1D]"
+                                  : "bg-sky-500";
+                              const textColor =
+                                rawPct >= 85
+                                  ? "text-emerald-700 dark:text-emerald-400"
+                                  : rawPct >= 60
+                                  ? "text-[#8C5214] dark:text-[#F7BA42]"
+                                  : "text-sky-700 dark:text-sky-400";
+
+                              return (
+                                <div className="space-y-1 min-w-[120px]">
+                                  <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums leading-none">
+                                    <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                                      {transported}
+                                      <span className="text-[#6E472B] dark:text-[#DECAB1] font-normal">
+                                        /{capacity}
+                                      </span>
+                                    </span>
+                                    <span className={`font-extrabold ${textColor}`}>
+                                      {displayPct}%
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-2 rounded-full bg-[#E6D7C3]/70 dark:bg-[#3A2212] overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                                      style={{ width: `${barWidth}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           {/* Action */}

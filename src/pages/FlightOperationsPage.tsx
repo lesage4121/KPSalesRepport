@@ -1032,6 +1032,11 @@ export const FlightOperationsPage: React.FC = () => {
                         savedSchedules={savedSchedules}
                         onSelectSavedScheduleDate={handleSelectSavedScheduleDate}
                         onDeleteSavedScheduleDate={handleDeleteSavedScheduleDate}
+                        manifestFlights={
+                          allArchiveFlights.length > 0
+                            ? allArchiveFlights
+                            : manifestData?.flights || []
+                        }
                       />
                     ) : renderedTab === "emd-management" ? (
                       <EmdManagementModule
