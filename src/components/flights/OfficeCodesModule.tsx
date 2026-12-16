@@ -195,8 +195,8 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
       setEditingId(null);
       setFeedback(
         editingId
-          ? pick("Office code mis à jour côté serveur.", "Office code updated on backend.")
-          : pick("Office code ajouté côté serveur.", "Office code added on backend.")
+          ? pick("Office code mis à jour en local.", "Office code updated locally.")
+          : pick("Office code ajouté en local.", "Office code added locally.")
       );
     } catch (err) {
       setError(
@@ -252,7 +252,7 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
       setError(
         err instanceof Error
           ? err.message
-          : pick("Échec de l'import côté serveur.", "Server import failed.")
+          : pick("Échec de l'import du fichier.", "File import failed.")
       );
     } finally {
       setIsImporting(false);
@@ -284,7 +284,7 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
             </div>
             <div>
               <h3 className="text-sm font-extrabold text-[#4C2812] dark:text-[#F7BA42]">
-                {pick("Table office_code (Backend)", "office_code Table (Backend)")}
+                {pick("Table office_code (Local)", "office_code Table (Local)")}
               </h3>
               <p className="text-[11px] text-[#6E472B] dark:text-[#DECAB1] font-mono tabular-nums">
                 {records.length} {pick("office code(s)", "office code(s)")} ·{" "}
