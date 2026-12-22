@@ -79,11 +79,16 @@ import {
   TicketVcrDetail,
 } from "../types";
 import {
+  buildScheduleFlightMatchKey,
+  loadDeletedScheduleFlightKeys,
   loadStoredScheduleData,
   loadStoredScheduleSegments,
   normalizeDcsScheduleDate,
+  removeSegmentFromSchedule,
+  saveDeletedScheduleFlightKeys,
   saveStoredScheduleData,
 } from "../utils/flightParser";
+import { aggregateManifestFlights } from "../utils/manifestParser";
 import {
   enrichScheduleResultWithStatusDetails,
   enrichScheduleSegmentsWithStatusDetails,
@@ -373,6 +378,9 @@ export const FlightOperationsPage: React.FC = () => {
   const [flightStatusDetails, setFlightStatusDetails] = useState<
     FlightStatusDetail[]
   >([]);
+  const [deletedScheduleFlightKeys, setDeletedScheduleFlightKeys] = useState<
+    string[]
+  >(() => loadDeletedScheduleFlightKeys());
   const [isStorageHydrating, setIsStorageHydrating] = useState<boolean>(true);
 
   const mergeAllScheduleSegments = useCallback(
@@ -501,6 +509,16 @@ export const FlightOperationsPage: React.FC = () => {
       const nextAll = saveStoredScheduleData(data);
       setStoredScheduleSegments(nextAll);
       if (data && data.segments.length > 0) {
+        const reloadedKeys = new Set(
+          data.segments.map((s) =>
+            buildScheduleFlightMatchKey(s.flightNumber, s.date, s.origin)
+          )
+        );
+        setDeletedScheduleFlightKeys((prev) => {
+          const next = prev.filter((k) => !reloadedKeys.has(k));
+          if (next.length !== prev.length) saveDeletedScheduleFlightKeys(next);
+          return next;
+        });
         void saveFlightScheduleToDb(data)
           .then((records) => {
             setSavedSchedules(records);
@@ -545,6 +563,93 @@ export const FlightOperationsPage: React.FC = () => {
         .catch(() => {});
     },
     [mergeAllScheduleSegments, scheduleData]
+  );
+
+  const handleDeleteScheduleSegment = useCallback(
+    (segment: FlightSegment) => {
+      if (!scheduleData) return;
+      const updated = removeSegmentFromSchedule(scheduleData, segment.id);
+      const normKey = normalizeDcsScheduleDate(scheduleData.date);
+
+      const deletedKey = buildScheduleFlightMatchKey(
+        segment.flightNumber,
+        segment.date,
+        segment.origin
+      );
+      setDeletedScheduleFlightKeys((prev) => {
+        if (prev.includes(deletedKey)) return prev;
+        const next = [...prev, deletedKey];
+        saveDeletedScheduleFlightKeys(next);
+        return next;
+      });
+
+      const normFn = (fn: string) =>
+        (fn || "").trim().toUpperCase().replace(/^KP/, "").replace(/^0+/, "") || "0";
+      const targetFn = normFn(segment.flightNumber);
+      const targetDate = normalizeDcsScheduleDate(segment.date);
+      const targetOrigin = (segment.origin || "").trim().toUpperCase();
+
+      const stillUsedByAnotherSegment = updated.segments.some(
+        (s) =>
+          normFn(s.flightNumber) === targetFn &&
+          normalizeDcsScheduleDate(s.date) === targetDate &&
+          (s.origin || "").trim().toUpperCase() === targetOrigin
+      );
+
+      if (!stillUsedByAnotherSegment) {
+        setFlightStatusDetails((prev) => {
+          const next = prev.filter(
+            (d) =>
+              !(
+                normFn(d.flightNumber) === targetFn &&
+                normalizeDcsScheduleDate(d.date) === targetDate &&
+                (d.origin || "").trim().toUpperCase() === targetOrigin
+              )
+          );
+          if (next.length !== prev.length) {
+            saveStoredFlightStatusDetails(next);
+          }
+          return next;
+        });
+      }
+
+      if (updated.segments.length === 0) {
+        void deleteFlightScheduleFromDb(normKey)
+          .then((remaining) => {
+            setSavedSchedules(remaining);
+            setStoredScheduleSegments(
+              mergeAllScheduleSegments(remaining, loadStoredScheduleSegments())
+            );
+            const nextDefault = remaining[0]?.data || null;
+            setScheduleData(nextDefault);
+            saveStoredScheduleData(nextDefault);
+          })
+          .catch(() => {
+            setScheduleData(null);
+            saveStoredScheduleData(null);
+          });
+        return;
+      }
+
+      hasUserSelectedScheduleRef.current = true;
+      setScheduleData(updated);
+      const nextAll = saveStoredScheduleData(updated);
+      setStoredScheduleSegments(
+        mergeAllScheduleSegments(
+          savedSchedules.map((rec) =>
+            rec.dateKey === normKey ? { ...rec, data: updated } : rec
+          ),
+          nextAll
+        )
+      );
+      void saveFlightScheduleToDb(updated)
+        .then((records) => {
+          setSavedSchedules(records);
+          setStoredScheduleSegments(mergeAllScheduleSegments(records, nextAll));
+        })
+        .catch(() => {});
+    },
+    [mergeAllScheduleSegments, savedSchedules, scheduleData]
   );
 
   // Manifests State (defaults to the most recent manifest date available in DB)
@@ -687,20 +792,114 @@ export const FlightOperationsPage: React.FC = () => {
     setTicketDetailsMap({});
   }, []);
 
+  const scheduleFilterIndex = useMemo(() => {
+    const scheduleDates = new Set<string>();
+    const scheduledFlightKeys = new Set<string>();
+    const deletedKeys = new Set<string>(deletedScheduleFlightKeys);
+
+    const activeDate = enrichedScheduleData?.date
+      ? normalizeDcsScheduleDate(enrichedScheduleData.date)
+      : "";
+    if (activeDate && enrichedScheduleData && enrichedScheduleData.segments.length > 0) {
+      scheduleDates.add(activeDate);
+    }
+    for (const rec of savedSchedules) {
+      if (rec.data.segments.length > 0) {
+        const dk = normalizeDcsScheduleDate(rec.dateKey);
+        if (dk) scheduleDates.add(dk);
+      }
+    }
+    for (const s of enrichedStoredSegments) {
+      const dk = normalizeDcsScheduleDate(s.date);
+      if (dk) scheduleDates.add(dk);
+      scheduledFlightKeys.add(
+        buildScheduleFlightMatchKey(s.flightNumber, s.date, s.origin)
+      );
+    }
+    if (enrichedScheduleData) {
+      for (const s of enrichedScheduleData.segments) {
+        const dk = normalizeDcsScheduleDate(s.date);
+        if (dk) scheduleDates.add(dk);
+        scheduledFlightKeys.add(
+          buildScheduleFlightMatchKey(s.flightNumber, s.date, s.origin)
+        );
+      }
+    }
+
+    return { scheduleDates, scheduledFlightKeys, deletedKeys };
+  }, [deletedScheduleFlightKeys, enrichedScheduleData, enrichedStoredSegments, savedSchedules]);
+
+  const isManifestFlightAllowedBySchedule = useCallback(
+    (fl: ManifestFlight, fallbackDate?: string) => {
+      const effectiveDate = normalizeDcsScheduleDate(fl.date || fallbackDate || "");
+      const key = buildScheduleFlightMatchKey(
+        fl.flightNumber,
+        effectiveDate,
+        fl.origin
+      );
+      if (scheduleFilterIndex.deletedKeys.has(key)) return false;
+      if (
+        effectiveDate &&
+        scheduleFilterIndex.scheduleDates.has(effectiveDate) &&
+        !scheduleFilterIndex.scheduledFlightKeys.has(key)
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [scheduleFilterIndex]
+  );
+
+  const effectiveSavedRecords = useMemo<StoredManifestDayRecord[]>(() => {
+    const out: StoredManifestDayRecord[] = [];
+    for (const rec of savedRecords) {
+      const filtered = rec.data.flights.filter((fl) =>
+        isManifestFlightAllowedBySchedule(fl, rec.dateKey)
+      );
+      if (filtered.length === rec.data.flights.length) {
+        out.push(rec);
+      } else if (filtered.length > 0) {
+        out.push({
+          ...rec,
+          data: {
+            ...aggregateManifestFlights(filtered),
+            manifestDate: rec.data.manifestDate || rec.dateKey,
+          },
+        });
+      }
+    }
+    return out;
+  }, [savedRecords, isManifestFlightAllowedBySchedule]);
+
+  const effectiveManifestData = useMemo<ManifestParseResult | null>(() => {
+    if (!manifestData) return null;
+    const filtered = manifestData.flights.filter((fl) =>
+      isManifestFlightAllowedBySchedule(fl, manifestData.manifestDate)
+    );
+    if (filtered.length === manifestData.flights.length) {
+      return manifestData;
+    }
+    const aggregated = aggregateManifestFlights(filtered);
+    return {
+      ...aggregated,
+      manifestDate: aggregated.manifestDate || manifestData.manifestDate,
+    };
+  }, [manifestData, isManifestFlightAllowedBySchedule]);
+
   const allArchiveFlights = useMemo<ManifestFlight[]>(() => {
     const byId = new Map<string, ManifestFlight>();
-    for (const rec of savedRecords) {
+    for (const rec of effectiveSavedRecords) {
       for (const fl of rec.data.flights) {
         if (!byId.has(fl.id)) byId.set(fl.id, fl);
       }
     }
-    if (manifestData) {
-      for (const fl of manifestData.flights) {
+    if (effectiveManifestData) {
+      for (const fl of effectiveManifestData.flights) {
         byId.set(fl.id, fl);
       }
     }
     return Array.from(byId.values());
-  }, [savedRecords, manifestData]);
+  }, [effectiveSavedRecords, effectiveManifestData]);
 
   const { enrichedMap: enrichedEmdDetailsMap } = useTktDocumentsEmdMap(
     emdDetailsMap,
@@ -750,8 +949,8 @@ export const FlightOperationsPage: React.FC = () => {
       {
         id: "manifest",
         label: "Flights Manifest",
-        subtitle: manifestData
-          ? `${manifestData.manifestDate || latestManifestDate || "DCS"} · ${manifestData.totalFlights} ${pick("vols", "flt")}`
+        subtitle: effectiveManifestData
+          ? `${effectiveManifestData.manifestDate || latestManifestDate || "DCS"} · ${effectiveManifestData.totalFlights} ${pick("vols", "flt")}`
           : savedDaysCount > 0
           ? `${latestManifestDate} · ${savedDaysCount}j`
           : pick("Manifestes DCS", "All Manifests"),
@@ -800,7 +999,7 @@ export const FlightOperationsPage: React.FC = () => {
         ),
       },
     ],
-    [latestManifestDate, scheduleData, manifestData, savedDaysCount, pick]
+    [latestManifestDate, scheduleData, effectiveManifestData, savedDaysCount, pick]
   );
 
   const activeNavMeta =
@@ -1010,8 +1209,8 @@ export const FlightOperationsPage: React.FC = () => {
                   >
                     {renderedTab === "analytics" ? (
                       <FlightAnalyticsDashboardView
-                        savedRecords={savedRecords}
-                        activeManifest={manifestData}
+                        savedRecords={effectiveSavedRecords}
+                        activeManifest={effectiveManifestData}
                         flightStatusDetails={flightStatusDetails}
                         scheduleData={enrichedScheduleData}
                         storedScheduleSegments={enrichedStoredSegments}
@@ -1032,15 +1231,16 @@ export const FlightOperationsPage: React.FC = () => {
                         savedSchedules={savedSchedules}
                         onSelectSavedScheduleDate={handleSelectSavedScheduleDate}
                         onDeleteSavedScheduleDate={handleDeleteSavedScheduleDate}
+                        onDeleteSegment={handleDeleteScheduleSegment}
                         manifestFlights={
                           allArchiveFlights.length > 0
                             ? allArchiveFlights
-                            : manifestData?.flights || []
+                            : effectiveManifestData?.flights || []
                         }
                       />
                     ) : renderedTab === "emd-management" ? (
                       <EmdManagementModule
-                        parsedResult={manifestData}
+                        parsedResult={effectiveManifestData}
                         allArchiveFlights={allArchiveFlights}
                         emdDetailsMap={enrichedEmdDetailsMap}
                         onImportEmdDetails={handleImportEmdDetails}
@@ -1048,8 +1248,8 @@ export const FlightOperationsPage: React.FC = () => {
                       />
                     ) : renderedTab === "bag-excess" ? (
                       <BagExcessModule
-                        savedRecords={savedRecords}
-                        activeManifest={manifestData}
+                        savedRecords={effectiveSavedRecords}
+                        activeManifest={effectiveManifestData}
                         allArchiveFlights={allArchiveFlights}
                         bagDetailsMap={bagDetailsMap}
                         onImportBagDetails={handleImportBagDetails}
@@ -1058,8 +1258,8 @@ export const FlightOperationsPage: React.FC = () => {
                       />
                     ) : renderedTab === "ticket-revenue" ? (
                       <TicketRevenueModule
-                        savedRecords={savedRecords}
-                        activeManifest={manifestData}
+                        savedRecords={effectiveSavedRecords}
+                        activeManifest={effectiveManifestData}
                         allArchiveFlights={allArchiveFlights}
                         ticketDetailsMap={enrichedTicketDetailsMap}
                         onImportTicketDetails={handleImportTicketDetails}
@@ -1082,7 +1282,7 @@ export const FlightOperationsPage: React.FC = () => {
                         flightStatusDetails={flightStatusDetails}
                         onUpsertFlightStatusDetail={handleUpsertFlightStatusDetail}
                         onRemoveManualFlightStatusDetail={handleRemoveManualFlightStatusDetail}
-                        manifestData={manifestData}
+                        manifestData={effectiveManifestData}
                         manifestFileMeta={manifestFileMeta}
                         onManifestLoaded={handleManifestLoaded}
                         requestedFlightId={requestedManifestFlightId}
@@ -1096,7 +1296,7 @@ export const FlightOperationsPage: React.FC = () => {
                         selectedFlightId={manifestFlightId}
                         onChangeSelectedFlightId={handleChangeManifestFlightId}
                         onOpenEmdAudit={() => setActiveTab("emd-management")}
-                        savedRecords={savedRecords}
+                        savedRecords={effectiveSavedRecords}
                       />
                     )}
                   </motion.div>

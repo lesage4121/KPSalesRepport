@@ -55,6 +55,7 @@ import {
   generateWincmdText,
   getTodayDcsDate,
   normalizeDcsScheduleDate,
+  removeSegmentFromSchedule,
   splitSegmentsIntoTwoHalves,
 } from "../../utils/flightParser";
 import {
@@ -94,6 +95,7 @@ interface ScheduledFlightsViewerProps {
   savedSchedules?: StoredFlightScheduleRecord[];
   onSelectSavedScheduleDate?: (dateKey: string) => void;
   onDeleteSavedScheduleDate?: (dateKey: string) => void;
+  onDeleteSegment?: (segment: FlightSegment) => void;
   manifestFlights?: ManifestFlight[];
 }
 
@@ -107,6 +109,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   savedSchedules: savedSchedulesProp,
   onSelectSavedScheduleDate,
   onDeleteSavedScheduleDate,
+  onDeleteSegment,
   manifestFlights = [],
 }) => {
   const savedSchedules: StoredFlightScheduleRecord[] = savedSchedulesProp ?? [];
@@ -198,6 +201,39 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   const [editingEquipmentSegment, setEditingEquipmentSegment] = useState<FlightSegment | null>(null);
   const [isCodeshareModalOpen, setIsCodeshareModalOpen] = useState(false);
   const [codeshareVersion, setCodeshareVersion] = useState(0);
+  const [segmentToDelete, setSegmentToDelete] = useState<FlightSegment | null>(null);
+
+  useEffect(() => {
+    if (!segmentToDelete) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSegmentToDelete(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [segmentToDelete]);
+
+  const handleConfirmDeleteSegment = () => {
+    if (!segmentToDelete) return;
+    const target = segmentToDelete;
+    setSegmentToDelete(null);
+    if (selectedDetailSegment?.id === target.id) setSelectedDetailSegment(null);
+    if (editingEquipmentSegment?.id === target.id) setEditingEquipmentSegment(null);
+
+    if (onDeleteSegment) {
+      onDeleteSegment(target);
+    } else if (rawParsedData) {
+      const updated = removeSegmentFromSchedule(rawParsedData, target.id);
+      updateParsedData(updated.segments.length > 0 ? updated : null);
+    }
+
+    setStatusFeedback({
+      type: "success",
+      message: pick(
+        `Le vol ${target.flightNumber} (${target.origin} → ${target.destination}, ${target.date}) a été supprimé et exclu des statistiques.`,
+        `Flight ${target.flightNumber} (${target.origin} → ${target.destination}, ${target.date}) has been deleted and excluded from statistics.`
+      ),
+    });
+  };
 
   useEffect(() => {
     const sync = () => setCodeshareVersion((v) => v + 1);
@@ -1890,22 +1926,39 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
 
                           {/* Action */}
                           <td className="py-3 px-3 text-center whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedDetailSegment(segment)}
-                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
-                                detail
-                                  ? "border-[#E89C1D]/60 bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#4C2812] dark:text-[#F7BA42] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
-                                  : "border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A]"
-                              }`}
-                              title={pick(
-                                "Explorer les détails complets du vol (embarquement, porte, escales, règles DCS)",
-                                "Explore full flight details (boarding time, gate, itinerary, DCS rules)"
-                              )}
-                            >
-                              <Eye className="w-3 h-3" />
-                              <span>{pick("Détails", "Details")}</span>
-                            </button>
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedDetailSegment(segment)}
+                                className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 transition cursor-pointer ${
+                                  detail
+                                    ? "border-[#E89C1D]/60 bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#4C2812] dark:text-[#F7BA42] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
+                                    : "border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:text-[#321B0A]"
+                                }`}
+                                title={pick(
+                                  "Explorer les détails complets du vol (embarquement, porte, escales, règles DCS)",
+                                  "Explore full flight details (boarding time, gate, itinerary, DCS rules)"
+                                )}
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>{pick("Détails", "Details")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSegmentToDelete(segment)}
+                                className="p-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:border-rose-300 dark:hover:border-rose-700 hover:text-rose-700 dark:hover:text-rose-400 transition cursor-pointer"
+                                aria-label={pick(
+                                  `Supprimer le vol ${segment.flightNumber}`,
+                                  `Delete flight ${segment.flightNumber}`
+                                )}
+                                title={pick(
+                                  "Supprimer ce vol (non opéré) des statistiques",
+                                  "Delete this flight (not operated) from statistics"
+                                )}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1965,6 +2018,81 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
         isOpen={isCodeshareModalOpen}
         onClose={() => setIsCodeshareModalOpen(false)}
       />
+
+      {/* Delete Flight Confirmation Modal */}
+      {segmentToDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4"
+          onClick={() => setSegmentToDelete(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-flight-modal-title"
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#5C351B] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-5 sm:p-6 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="space-y-1 min-w-0">
+                  <h3
+                    id="delete-flight-modal-title"
+                    className="text-base font-extrabold text-[#321B0A] dark:text-[#FAF7F2]"
+                  >
+                    {pick("Supprimer ce vol ?", "Delete this flight?")}
+                  </h3>
+                  <p className="text-xs leading-relaxed text-[#6E472B] dark:text-[#DECAB1]">
+                    {pick(
+                      "Êtes-vous sûr de vouloir supprimer ce vol ? Il sera retiré de la liste des vols et ne sera plus pris en compte dans les statistiques.",
+                      "Are you sure you want to delete this flight? It will be removed from the flight list and excluded from statistics."
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] px-4 py-3 flex items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="font-mono text-sm font-black text-[#4C2812] dark:text-[#F7BA42]">
+                    {segmentToDelete.flightNumber}
+                  </div>
+                  <div className="inline-flex items-center gap-1.5 font-mono text-xs font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                    <span>{segmentToDelete.origin}</span>
+                    <ArrowRight className="w-3 h-3 text-[#8C5214] dark:text-[#F7BA42]" />
+                    <span>{segmentToDelete.destination}</span>
+                  </div>
+                </div>
+                <div className="text-right font-mono text-[11px] text-[#6E472B] dark:text-[#DECAB1] tabular-nums">
+                  <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                    {segmentToDelete.date}
+                  </div>
+                  <div>{segmentToDelete.schedDepFormatted || "--:--"}</div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setSegmentToDelete(null)}
+                  className="px-4 py-2 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] text-xs font-bold text-[#4C2812] dark:text-[#FAF7F2] transition cursor-pointer"
+                >
+                  {pick("Annuler", "Cancel")}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteSegment}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-bold text-white transition inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{pick("Oui, supprimer", "Yes, delete")}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -916,6 +916,71 @@ export function saveStoredScheduleData(
   }
 }
 
+export function removeSegmentFromSchedule(
+  data: FlightScheduleParseResult,
+  segmentId: string
+): FlightScheduleParseResult {
+  const segments = data.segments.filter((s) => s.id !== segmentId);
+  const kpSegments = segments.filter((s) => s.isKpOperated);
+  const codeshareSegments = segments.filter((s) => !s.isKpOperated);
+  const uniqueFlightNumbers = Array.from(
+    new Set(segments.map((s) => s.flightNumber))
+  );
+  const origins = Array.from(new Set(segments.map((s) => s.origin))).sort();
+  const destinations = Array.from(
+    new Set(segments.map((s) => s.destination))
+  ).sort();
+
+  return {
+    ...data,
+    segments,
+    uniqueFlightNumbers,
+    uniqueFlightsCount: uniqueFlightNumbers.length,
+    kpOperatedSegmentsCount: kpSegments.length,
+    codeshareSegmentsCount: codeshareSegments.length,
+    kpUniqueFlightsCount: new Set(kpSegments.map((s) => s.flightNumber)).size,
+    codeshareUniqueFlightsCount: new Set(
+      codeshareSegments.map((s) => s.flightNumber)
+    ).size,
+    origins,
+    destinations,
+  };
+}
+
+const DELETED_SCHEDULE_FLIGHTS_KEY = "kp_deleted_schedule_flights_v1";
+
+export function buildScheduleFlightMatchKey(
+  flightNumber: string,
+  date: string,
+  origin: string
+): string {
+  const normDate = normScheduleDateKey(date);
+  const normNum =
+    (flightNumber || "").trim().toUpperCase().replace(/^KP/, "").replace(/^0+/, "") || "0";
+  const normOrigin = (origin || "").trim().toUpperCase();
+  return `${normDate}|${normNum}|${normOrigin}`;
+}
+
+export function loadDeletedScheduleFlightKeys(): string[] {
+  try {
+    const raw = localStorage.getItem(DELETED_SCHEDULE_FLIGHTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string" && item.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function saveDeletedScheduleFlightKeys(keys: string[]): void {
+  try {
+    localStorage.setItem(DELETED_SCHEDULE_FLIGHTS_KEY, JSON.stringify(Array.from(new Set(keys))));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 const DCS_MONTHS = [
   "JAN",
   "FEB",
