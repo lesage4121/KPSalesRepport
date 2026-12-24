@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
+
 import {
   FlightScheduleParseResult,
   FlightSegment,
@@ -849,7 +851,7 @@ function readLegacyLocalStorageSchedules(): StoredFlightScheduleRecord[] {
   const now = new Date().toISOString();
 
   try {
-    const rawHist = window.localStorage.getItem(LEGACY_SCHEDULE_HISTORY_KEY);
+    const rawHist = idbGetItem(LEGACY_SCHEDULE_HISTORY_KEY);
     if (rawHist) {
       const parsedHist = JSON.parse(rawHist) as Record<string, FlightSegment[]>;
       if (parsedHist && typeof parsedHist === "object") {
@@ -871,7 +873,7 @@ function readLegacyLocalStorageSchedules(): StoredFlightScheduleRecord[] {
   }
 
   try {
-    const rawActive = window.localStorage.getItem(LEGACY_SCHEDULE_KEY);
+    const rawActive = idbGetItem(LEGACY_SCHEDULE_KEY);
     if (rawActive) {
       const parsedActive = JSON.parse(rawActive) as FlightScheduleParseResult;
       if (parsedActive && Array.isArray(parsedActive.segments) && parsedActive.segments.length > 0) {
@@ -1029,29 +1031,29 @@ export async function deleteFlightScheduleFromDb(
 
   if (typeof window !== "undefined") {
     try {
-      const rawHist = window.localStorage.getItem(LEGACY_SCHEDULE_HISTORY_KEY);
+      const rawHist = idbGetItem(LEGACY_SCHEDULE_HISTORY_KEY);
       if (rawHist) {
         const parsedHist = JSON.parse(rawHist) as Record<string, FlightSegment[]>;
         if (parsedHist && typeof parsedHist === "object") {
           delete parsedHist[normKey];
-          window.localStorage.setItem(
+          idbSetItem(
             LEGACY_SCHEDULE_HISTORY_KEY,
             JSON.stringify(parsedHist)
           );
         }
       }
-      const rawActive = window.localStorage.getItem(LEGACY_SCHEDULE_KEY);
+      const rawActive = idbGetItem(LEGACY_SCHEDULE_KEY);
       if (rawActive) {
         const parsedActive = JSON.parse(rawActive) as FlightScheduleParseResult;
         if (
           parsedActive &&
           normalizeDcsDateKey(parsedActive.date) === normKey
         ) {
-          window.localStorage.removeItem(LEGACY_SCHEDULE_KEY);
+          idbRemoveItem(LEGACY_SCHEDULE_KEY);
         }
       }
     } catch {
-      // Ignore localStorage cleanup errors
+      // Ignore IndexedDB cleanup errors
     }
   }
 

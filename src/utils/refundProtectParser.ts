@@ -8,6 +8,7 @@ import autoTableImport from "jspdf-autotable";
 import * as XLSX from "xlsx";
 import { TktDocumentRow } from "../types";
 import { convertAmountBetweenCurrencies } from "./emdAudit";
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
 import {
   lookupRefundProtectTktDocuments,
   lookupTktDocumentsByPrimaryNbrs,
@@ -139,10 +140,7 @@ function openRefundProtectDb(): Promise<IDBDatabase> {
 
 export function loadRefundProtectShares(): RefundProtectShares {
   try {
-    if (typeof localStorage === "undefined") {
-      return { askySharePct: 0.4, refundProtectSharePct: 0.6 };
-    }
-    const raw = localStorage.getItem(REFUND_PROTECT_SHARES_STORAGE_KEY);
+    const raw = idbGetItem(REFUND_PROTECT_SHARES_STORAGE_KEY);
     if (!raw) return { askySharePct: 0.4, refundProtectSharePct: 0.6 };
     const parsed = JSON.parse(raw);
     const asky = typeof parsed.askySharePct === "number" && parsed.askySharePct >= 0 && parsed.askySharePct <= 1
@@ -163,9 +161,7 @@ export async function saveRefundProtectShares(askySharePct: number): Promise<Ref
     refundProtectSharePct: cleanRef,
   };
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(REFUND_PROTECT_SHARES_STORAGE_KEY, JSON.stringify(shares));
-    }
+    idbSetItem(REFUND_PROTECT_SHARES_STORAGE_KEY, JSON.stringify(shares));
   } catch {
     // Ignore storage error
   }
@@ -194,8 +190,7 @@ export async function saveRefundProtectShares(askySharePct: number): Promise<Ref
 
 export function loadLastFolderPath(): string {
   try {
-    if (typeof localStorage === "undefined") return "";
-    return localStorage.getItem(REFUND_PROTECT_FOLDER_PATH_KEY) || "";
+    return idbGetItem(REFUND_PROTECT_FOLDER_PATH_KEY) || "";
   } catch {
     return "";
   }
@@ -204,9 +199,7 @@ export function loadLastFolderPath(): string {
 export async function saveLastFolderPath(folderPath: string): Promise<void> {
   const clean = (folderPath || "").trim();
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(REFUND_PROTECT_FOLDER_PATH_KEY, clean);
-    }
+    idbSetItem(REFUND_PROTECT_FOLDER_PATH_KEY, clean);
   } catch {
     // Ignore
   }
@@ -714,10 +707,7 @@ export function enrichRecordsWithTktDocuments(
 
 export function loadRefundProtectRecords(): RefundProtectRecord[] {
   try {
-    if (typeof localStorage === "undefined") {
-      return [...memoryRecordsFallback];
-    }
-    const raw = localStorage.getItem(REFUND_PROTECT_RECORDS_STORAGE_KEY);
+    const raw = idbGetItem(REFUND_PROTECT_RECORDS_STORAGE_KEY);
     if (!raw) return [...memoryRecordsFallback];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -730,10 +720,7 @@ export function loadRefundProtectRecords(): RefundProtectRecord[] {
 
 export function loadRefundProtectFiles(): RefundProtectFileMeta[] {
   try {
-    if (typeof localStorage === "undefined") {
-      return [...memoryFilesFallback];
-    }
-    const raw = localStorage.getItem(REFUND_PROTECT_FILES_STORAGE_KEY);
+    const raw = idbGetItem(REFUND_PROTECT_FILES_STORAGE_KEY);
     if (!raw) return [...memoryFilesFallback];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -911,9 +898,9 @@ export async function loadRefundProtectFromDb(): Promise<{
         : fallbackShares;
 
     try {
-      localStorage.setItem(REFUND_PROTECT_SHARES_STORAGE_KEY, JSON.stringify(resolvedShares));
+      idbSetItem(REFUND_PROTECT_SHARES_STORAGE_KEY, JSON.stringify(resolvedShares));
       if (folderMeta) {
-        localStorage.setItem(REFUND_PROTECT_FOLDER_PATH_KEY, folderMeta);
+        idbSetItem(REFUND_PROTECT_FOLDER_PATH_KEY, folderMeta);
       }
     } catch {
       // Ignore
@@ -1135,10 +1122,8 @@ export async function saveRefundProtectStorage(
   }
 
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(REFUND_PROTECT_RECORDS_STORAGE_KEY, JSON.stringify(manualOnlyRecords));
-      localStorage.setItem(REFUND_PROTECT_FILES_STORAGE_KEY, JSON.stringify(validFiles));
-    }
+    idbSetItem(REFUND_PROTECT_RECORDS_STORAGE_KEY, JSON.stringify(manualOnlyRecords));
+    idbSetItem(REFUND_PROTECT_FILES_STORAGE_KEY, JSON.stringify(validFiles));
   } catch {
     // Ignore quota limits (IndexedDB holds full dataset)
   }
@@ -1215,10 +1200,8 @@ export async function clearRefundProtectStorage(): Promise<void> {
     // Ignore
   }
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.removeItem(REFUND_PROTECT_RECORDS_STORAGE_KEY);
-      localStorage.removeItem(REFUND_PROTECT_FILES_STORAGE_KEY);
-    }
+    idbRemoveItem(REFUND_PROTECT_RECORDS_STORAGE_KEY);
+    idbRemoveItem(REFUND_PROTECT_FILES_STORAGE_KEY);
   } catch {
     // Ignore
   }

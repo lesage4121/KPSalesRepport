@@ -6,7 +6,9 @@
 import jsPDF from "jspdf";
 import autoTableImport from "jspdf-autotable";
 import * as XLSX from "xlsx";
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
 import {
+  EmdDocumentDetail,
   ManifestBagItem,
   ManifestFlight,
   ManifestPassenger,
@@ -21,6 +23,11 @@ import {
   normalizeDcsFlightDate,
 } from "./manifestParser";
 import { resolveAgentDisplayName } from "./agentDirectory";
+import {
+  classifyEmdBaggagePieces,
+  normalizeEmdNumber,
+  summarizeBaggageAncillariesForEmd,
+} from "./emdAudit";
 
 const BAG_PNR_BT_STORAGE_KEY = "kp_bag_pnr_bt_details_v1";
 
@@ -161,11 +168,37 @@ function parseRoutingLegs(routingLine: string): PnrBagRoutingLeg[] {
   return legs;
 }
 
+function deduplicateSectionBags(bags: PnrCheckedBagDetail[]): PnrCheckedBagDetail[] {
+  const byTag = new Map<string, PnrCheckedBagDetail>();
+  for (const bag of bags) {
+    const prev = byTag.get(bag.tag);
+    if (!prev) {
+      byTag.set(bag.tag, bag);
+      continue;
+    }
+    // Same tag re-checked later (or later in the same output block) replaces the previous status.
+    if (bag.checkinTimestamp >= prev.checkinTimestamp) {
+      byTag.set(bag.tag, {
+        ...bag,
+        weight: bag.weight !== null ? bag.weight : prev.weight,
+      });
+    } else if (prev.weight === null && bag.weight !== null) {
+      byTag.set(bag.tag, {
+        ...prev,
+        weight: bag.weight,
+      });
+    }
+  }
+  return Array.from(byTag.values());
+}
+
 function parseSinglePnrBtBlock(lines: string[]): PnrBagCheckinRecord | null {
   let pnr = "";
   const sections: PnrBagRoutingSection[] = [];
   let currentSection: PnrBagRoutingSection | null = null;
   let currentBag: PnrCheckedBagDetail | null = null;
+  let lastRoutings: string[] = [];
+  let lastRoutingLegs: PnrBagRoutingLeg[] = [];
 
   const ensureSection = (): PnrBagRoutingSection => {
     if (currentSection) return currentSection;
@@ -212,8 +245,11 @@ function parseSinglePnrBtBlock(lines: string[]): PnrBagCheckinRecord | null {
       const sec = ensureSection();
       currentSection = sec;
       const cleanedRouting = trimmed.replace(/^ROUTING-\s*/i, "").replace(/\s+/g, " ").trim();
+      const parsedLegs = parseRoutingLegs(trimmed);
       sec.routings.push(cleanedRouting);
-      sec.routingLegs.push(...parseRoutingLegs(trimmed));
+      sec.routingLegs.push(...parsedLegs);
+      lastRoutings = [...sec.routings];
+      lastRoutingLegs = [...sec.routingLegs];
       continue;
     }
 
@@ -314,14 +350,39 @@ function parseSinglePnrBtBlock(lines: string[]): PnrBagCheckinRecord | null {
       continue;
     }
 
-    // Passenger name line (e.g. "DAO/DAOUDA MR" or "ATABEDU/ALVIN CHRISTIAN")
+    // Passenger name line (e.g. "DAO/DAOUDA MR", "NNAJI/EVANS CHIGOZIRIM", "GEORGE/MONICAVIRGINIABAMEKE")
+    const isLikelyPassengerName =
+      /^[A-Z][A-Z\s'.,-]*\/[A-Z][A-Z\s'.,-]*$/i.test(trimmed) &&
+      !/^(?:ROUTING|CHECKED-IN|TOTAL|CABIN|BAG\s+STATUS|NO\s+BAGGAGE|UNABLE|INVALID)/i.test(
+        trimmed
+      );
     if (
-      /^[A-Z][A-Z\s'-]*\/[A-Z\s'-]+$/i.test(trimmed) ||
+      isLikelyPassengerName ||
       (currentSection &&
         !currentSection.passengerName &&
         currentSection.bags.length === 0 &&
         !/^(NO\s+BAGGAGE|UNABLE|INVALID)/i.test(trimmed))
     ) {
+      // Multi-passenger record: a new passenger name starts a new section inheriting the active routing
+      if (
+        isLikelyPassengerName &&
+        currentSection &&
+        (currentSection.passengerName ||
+          currentSection.bags.length > 0 ||
+          currentSection.checkedInPiecesDeclared !== undefined)
+      ) {
+        const nextSec: PnrBagRoutingSection = {
+          routings: [...lastRoutings],
+          routingLegs: [...lastRoutingLegs],
+          passengerName: trimmed.replace(/\s+/g, " ").trim().toUpperCase(),
+          bags: [],
+        };
+        sections.push(nextSec);
+        currentSection = nextSec;
+        currentBag = null;
+        continue;
+      }
+
       const sec = ensureSection();
       currentSection = sec;
       if (!sec.passengerName) {
@@ -333,15 +394,21 @@ function parseSinglePnrBtBlock(lines: string[]): PnrBagCheckinRecord | null {
 
   if (!pnr) return null;
 
+  // Collapse repeated occurrences of the same bag tag (e.g. cancelled then re-checked) to its latest status
+  const normalizedSections = sections.map((sec) => ({
+    ...sec,
+    bags: deduplicateSectionBags(sec.bags),
+  }));
+
   const passengerNames = Array.from(
-    new Set(sections.map((s) => s.passengerName).filter(Boolean))
+    new Set(normalizedSections.map((s) => s.passengerName).filter(Boolean))
   );
-  const allBags = sections.flatMap((s) => s.bags);
+  const allBags = normalizedSections.flatMap((s) => s.bags);
 
   return {
     pnr,
     passengerNames,
-    sections,
+    sections: normalizedSections,
     allBags,
     wincmd: generatePnrBtWincmdCommand(pnr),
     updatedAt: new Date().toISOString(),
@@ -392,23 +459,24 @@ export function parsePnrBtOutputFile(content: string): PnrBtParseResult {
       byPnr.set(parsed.pnr, parsed);
     } else {
       // Merge sections across blocks if the same PNR appears multiple times
-      const seenTags = new Set(existing.allBags.map((b) => `${b.tag}|${b.routingSummary || ""}`));
       const mergedSections = [...existing.sections];
       for (const sec of parsed.sections) {
-        const key = `${sec.routings.join("|")}::${sec.bags.map((b) => b.tag).join(",")}`;
-        const dup = mergedSections.some(
-          (es) => `${es.routings.join("|")}::${es.bags.map((b) => b.tag).join(",")}` === key
+        const key = `${sec.passengerName}|${sec.routings.join("|")}::${sec.bags.map((b) => b.tag).join(",")}`;
+        const dupIdx = mergedSections.findIndex(
+          (es) =>
+            `${es.passengerName}|${es.routings.join("|")}::${es.bags.map((b) => b.tag).join(",")}` ===
+            key
         );
-        if (!dup) mergedSections.push(sec);
-      }
-      const mergedBags = [...existing.allBags];
-      for (const b of parsed.allBags) {
-        const k = `${b.tag}|${b.routingSummary || ""}`;
-        if (!seenTags.has(k)) {
-          seenTags.add(k);
-          mergedBags.push(b);
+        if (dupIdx === -1) {
+          mergedSections.push(sec);
+        } else {
+          mergedSections[dupIdx] = {
+            ...sec,
+            bags: deduplicateSectionBags([...mergedSections[dupIdx].bags, ...sec.bags]),
+          };
         }
       }
+      const mergedBags = mergedSections.flatMap((s) => s.bags);
       byPnr.set(parsed.pnr, {
         ...parsed,
         passengerNames: Array.from(
@@ -446,7 +514,7 @@ export function parsePnrBtOutputFile(content: string): PnrBtParseResult {
 export function loadStoredBagDetails(): Record<string, PnrBagCheckinRecord> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(BAG_PNR_BT_STORAGE_KEY);
+    const raw = idbGetItem(BAG_PNR_BT_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -463,7 +531,7 @@ export function saveStoredBagDetails(
 ): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(BAG_PNR_BT_STORAGE_KEY, JSON.stringify(map));
+    idbSetItem(BAG_PNR_BT_STORAGE_KEY, JSON.stringify(map));
     window.dispatchEvent(new CustomEvent("kp-bag-details-updated"));
   } catch {
     // Ignore storage quota errors cleanly
@@ -486,7 +554,7 @@ export function upsertBagDetails(
 export function clearStoredBagDetails(): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(BAG_PNR_BT_STORAGE_KEY);
+    idbRemoveItem(BAG_PNR_BT_STORAGE_KEY);
     window.dispatchEvent(new CustomEvent("kp-bag-details-updated"));
   } catch {
     // Ignore
@@ -497,11 +565,63 @@ function normalizeFlightNum(num?: string): string {
   return (num || "").trim().replace(/^0+(?=\d)/, "").toUpperCase();
 }
 
-function normalizePersonName(name?: string): string {
-  return (name || "")
+function stripTitleTokens(part: string): string {
+  return (part || "")
     .toUpperCase()
-    .replace(/\b(MR|MRS|MS|MISS|MSTR|DR|PROF)\b/g, "")
+    .replace(/\b(MR|MRS|MS|MISS|MSTR|DR|PROF|M)\b/g, " ")
     .replace(/[^A-Z]/g, "");
+}
+
+function splitNameParts(raw?: string): { last: string; first: string } {
+  const cleaned = (raw || "").trim().toUpperCase();
+  if (!cleaned) return { last: "", first: "" };
+  const slashIdx = cleaned.indexOf("/");
+  if (slashIdx === -1) {
+    return { last: stripTitleTokens(cleaned), first: "" };
+  }
+  return {
+    last: stripTitleTokens(cleaned.slice(0, slashIdx)),
+    first: stripTitleTokens(cleaned.slice(slashIdx + 1)),
+  };
+}
+
+function doesSectionMatchPassenger(
+  secPassengerName: string,
+  pax: ManifestPassenger
+): boolean {
+  const secParts = splitNameParts(secPassengerName);
+  if (!secParts.last) return false;
+
+  const paxParts = pax.lastName
+    ? {
+        last: stripTitleTokens(pax.lastName),
+        first: stripTitleTokens(pax.firstName),
+      }
+    : splitNameParts(pax.fullNameDisplay);
+
+  if (!paxParts.last) return false;
+
+  const lastMatches =
+    secParts.last === paxParts.last ||
+    (secParts.last.length >= 4 &&
+      paxParts.last.length >= 4 &&
+      (secParts.last.startsWith(paxParts.last) ||
+        paxParts.last.startsWith(secParts.last)));
+  if (!lastMatches) return false;
+
+  if (!secParts.first || !paxParts.first) {
+    return true;
+  }
+
+  return (
+    secParts.first === paxParts.first ||
+    secParts.first.startsWith(paxParts.first) ||
+    paxParts.first.startsWith(secParts.first) ||
+    (secParts.first.length >= 4 &&
+      paxParts.first.length >= 4 &&
+      (secParts.first.includes(paxParts.first.slice(0, 4)) ||
+        paxParts.first.includes(secParts.first.slice(0, 4))))
+  );
 }
 
 function selectRelevantPnrSections(
@@ -510,40 +630,55 @@ function selectRelevantPnrSections(
   pax: ManifestPassenger
 ): PnrBagRoutingSection[] {
   if (record.sections.length === 0) return [];
-  if (record.sections.length === 1) return record.sections;
 
   const targetFlightNum = normalizeFlightNum(flight.flightNumber);
   const targetAirline = (flight.airline || "KP").toUpperCase();
   const paxTags = new Set((pax.bags || []).map((b) => b.tag));
+  const hasNamedSections = record.sections.some((sec) => Boolean(sec.passengerName));
 
-  // Prefer sections whose bag tags match manifest bag tags OR whose routing includes current flight
-  const tagMatched = record.sections.filter((sec) =>
-    sec.bags.some((b) => paxTags.has(b.tag))
-  );
-  if (tagMatched.length > 0) return tagMatched;
+  const narrowByFlightOrTag = (pool: PnrBagRoutingSection[]) => {
+    if (pool.length <= 1) return pool;
+    const tagMatched = pool.filter((sec) => sec.bags.some((b) => paxTags.has(b.tag)));
+    if (tagMatched.length > 0) return tagMatched;
+    const flightMatched = pool.filter((sec) =>
+      sec.routingLegs.some(
+        (leg) =>
+          leg.airline === targetAirline &&
+          normalizeFlightNum(leg.flightNumber) === targetFlightNum
+      )
+    );
+    if (flightMatched.length > 0) return flightMatched;
+    const dest = (pax.baggageDestination || pax.destination || "").toUpperCase();
+    if (dest) {
+      const destMatched = pool.filter((sec) =>
+        sec.bags.some((b) => b.destination === dest)
+      );
+      if (destMatched.length > 0) return destMatched;
+    }
+    return pool;
+  };
 
-  const flightMatched = record.sections.filter((sec) =>
-    sec.routingLegs.some(
-      (leg) =>
-        leg.airline === targetAirline &&
-        normalizeFlightNum(leg.flightNumber) === targetFlightNum
-    )
-  );
-  if (flightMatched.length > 0) return flightMatched;
+  // Multi-passenger PNR: prioritize exact passenger name matching so bags never bleed between travelers
+  if (hasNamedSections) {
+    const nameMatched = record.sections.filter(
+      (sec) => sec.passengerName && doesSectionMatchPassenger(sec.passengerName, pax)
+    );
+    if (nameMatched.length > 0) {
+      return narrowByFlightOrTag(nameMatched);
+    }
+    const tagMatched = record.sections.filter((sec) =>
+      sec.bags.some((b) => paxTags.has(b.tag))
+    );
+    if (tagMatched.length > 0) {
+      return tagMatched;
+    }
+    // If every section belongs to another named passenger, this passenger has no matching baggage section
+    if (record.sections.every((sec) => Boolean(sec.passengerName))) {
+      return [];
+    }
+  }
 
-  const dest = (pax.baggageDestination || pax.destination || "").toUpperCase();
-  const destMatched = record.sections.filter((sec) =>
-    sec.bags.some((b) => b.destination === dest)
-  );
-  if (destMatched.length > 0) return destMatched;
-
-  // Fallback: match by passenger name if multiple passengers share PNR
-  const paxNorm = normalizePersonName(`${pax.lastName}${pax.firstName}`);
-  const nameMatched = record.sections.filter((sec) => {
-    const sn = normalizePersonName(sec.passengerName);
-    return sn && paxNorm && (sn.includes(paxNorm.slice(0, 6)) || paxNorm.includes(sn.slice(0, 6)));
-  });
-  return nameMatched.length > 0 ? nameMatched : record.sections;
+  return narrowByFlightOrTag(record.sections);
 }
 
 export interface ReconciledPassengerBaggage {
@@ -625,7 +760,7 @@ export function reconcilePassengerBaggage(
 
   const combinedMap = new Map<string, ManifestBagItem>();
 
-  // 1. Start with manifest bags enriched with *PNR*BT metadata
+  // 1. Start with manifest bags enriched with imported baggage metadata
   for (const mb of manifestBags) {
     const bt = pnrBagsByTag.get(mb.tag);
     combinedMap.set(mb.tag, {
@@ -644,7 +779,7 @@ export function reconcilePassengerBaggage(
     });
   }
 
-  // 2. Inject bags from matched *PNR*BT sections that were deleted (CXLD) or absent from manifest
+  // 2. Inject bags from matched passenger sections that were deleted (CXLD) or absent from manifest
   for (const bt of pnrBagsByTag.values()) {
     if (combinedMap.has(bt.tag)) continue;
     // Inject CXLD bags explicitly (and VOLSEP if absent from active leg manifest)
@@ -710,8 +845,8 @@ export function reconcilePassengerBaggage(
     activeBagsCount: activeBags.length,
     activeTotalWeight,
     cancelledBagsCount: finalBags.filter((b) => b.isCancelled).length,
-    volSepBagsCount: finalBags.filter((b) => b.isVolSep).length,
-    priorityBagsCount: finalBags.filter((b) => b.isPriority).length,
+    volSepBagsCount: activeBags.filter((b) => b.isVolSep).length,
+    priorityBagsCount: activeBags.filter((b) => b.isPriority).length,
     excessMarkedCount: excessEval.excessBagTags.size,
     excessMarkedWeight: finalBags
       .filter((b) => b.isExcessMarked)
@@ -738,6 +873,85 @@ export interface BagExcessAuditRow {
   reconciled: ReconciledPassengerBaggage;
 }
 
+export type DynamicBaggageCompliance =
+  | "CONFORME"
+  | "COUVERT_EMD"
+  | "ECART_NON_COUVERT";
+
+export interface PassengerDynamicCompliance {
+  compliance: DynamicBaggageCompliance;
+  excessRequired: number;
+  excessWeightKg: number;
+  emdExcessQty: number;
+  emdExcessWeightKg: number;
+  emdNumbers: string[];
+  hasEmdDiscrepancy: boolean;
+}
+
+export function computePassengerDynamicCompliance(
+  pax: ManifestPassenger,
+  reconciled: ReconciledPassengerBaggage,
+  emdDetailsMap: Record<string, EmdDocumentDetail>
+): PassengerDynamicCompliance {
+  const dossierEmds = Array.from(
+    new Set([
+      ...(pax.emdNumbers || []).map(normalizeEmdNumber).filter(Boolean),
+      ...(pax.ancillaries || [])
+        .map((a) => normalizeEmdNumber(a.emdNumber))
+        .filter(Boolean),
+    ])
+  );
+
+  let emdExcessQty = 0;
+  let emdExcessWeightKg = 0;
+  for (const cleanEmd of dossierEmds) {
+    const detail = emdDetailsMap[cleanEmd];
+    const matchingAnc = (pax.ancillaries || []).filter(
+      (a) => normalizeEmdNumber(a.emdNumber) === cleanEmd
+    );
+    const ancSummary = summarizeBaggageAncillariesForEmd(matchingAnc);
+
+    if (detail) {
+      const cls = classifyEmdBaggagePieces(detail);
+      if (cls.isExcessBaggage) {
+        const detailQty = cls.pieces32kg + cls.pieces23kg + cls.specialBagPieces;
+        const useAncQty = (detail.coupons || []).length === 0 && ancSummary.qty > 0;
+        emdExcessQty += useAncQty ? ancSummary.qty : detailQty;
+        emdExcessWeightKg +=
+          cls.excessWeightKg > 0 ? cls.excessWeightKg : ancSummary.paidWeightKg;
+      }
+      continue;
+    }
+
+    if (ancSummary.qty > 0) {
+      emdExcessQty += ancSummary.qty;
+      emdExcessWeightKg += ancSummary.paidWeightKg;
+    }
+  }
+
+  const excessRequired = Math.max(0, reconciled.excessMarkedCount || 0);
+  const excessWeightKg = Math.max(0, reconciled.excessMarkedWeight || 0);
+
+  let compliance: DynamicBaggageCompliance = "CONFORME";
+  if (excessRequired > 0) {
+    compliance =
+      emdExcessQty >= excessRequired ? "COUVERT_EMD" : "ECART_NON_COUVERT";
+  }
+
+  const hasEmdDiscrepancy =
+    excessRequired !== emdExcessQty && (excessRequired > 0 || emdExcessQty > 0);
+
+  return {
+    compliance,
+    excessRequired,
+    excessWeightKg,
+    emdExcessQty,
+    emdExcessWeightKg,
+    emdNumbers: dossierEmds,
+    hasEmdDiscrepancy,
+  };
+}
+
 export interface BagItemAuditRow {
   id: string;
   bagTag: string;
@@ -749,7 +963,15 @@ export interface BagItemAuditRow {
   legFlights?: string[];
   origin: string;
   destination: string;
+  paxDestination?: string;
+  bagDestination?: string;
+  hasDestMismatch?: boolean;
   fullRouting?: string;
+  dynamicCompliance?: DynamicBaggageCompliance;
+  excessRequiredCount?: number;
+  emdExcessQty?: number;
+  emdExcessWeightKg?: number;
+  hasEmdDiscrepancy?: boolean;
   pax: ManifestPassenger;
   flight: ManifestFlight;
   reconciled: ReconciledPassengerBaggage;
@@ -785,8 +1007,8 @@ export function exportBagExcessListToPDF(params: {
   doc.setFontSize(14);
   doc.text(
     isEn
-      ? "ASKY Airlines - Baggage & Excess List (*PNR*BT)"
-      : "ASKY Airlines - Liste Bagages & Excédents (*PNR*BT)",
+      ? "ASKY Airlines - Baggage & Excess List"
+      : "ASKY Airlines - Liste Bagages & Excédents",
     14,
     13
   );
@@ -808,7 +1030,8 @@ export function exportBagExcessListToPDF(params: {
         isEn ? "Status" : "Statut",
         isEn ? "Weight" : "Poids",
         isEn ? "Origin" : "Origine",
-        isEn ? "Final Dest." : "Destination finale",
+        "Pax Dest",
+        "Bag Dest",
         isEn ? "Passenger / PNR" : "Passager / PNR",
         isEn ? "Flight / Date" : "Vol / Date",
         isEn ? "Check-in" : "Enregistrement",
@@ -832,7 +1055,8 @@ export function exportBagExcessListToPDF(params: {
         statuses || (b.fromPnrBt ? "OK" : isEn ? "Manifest" : "Manifeste"),
         b.hasMissingWeight ? "N/D" : `${b.weight} kg`,
         r.origin || "-",
-        b.destination || r.destination || "-",
+        r.paxDestination || r.destination || "-",
+        r.bagDestination || b.destination || r.destination || "-",
         `${p.fullNameDisplay}\n${p.pnr || "-"}`,
         `${r.flightLabel}\n${normalizeDcsFlightDate(r.date)}`,
         b.checkinAgent
@@ -1096,8 +1320,10 @@ export function exportBagExcessStationSummaryToPDF(params: {
 export function exportBagExcessListToExcel(params: {
   rows: BagItemAuditRow[];
   language?: "fr" | "en";
+  filePrefix?: string;
+  sheetName?: string;
 }) {
-  const { rows, language = "fr" } = params;
+  const { rows, language = "fr", filePrefix = "ASKY_Bagages", sheetName } = params;
   const isEn = language === "en";
   const wb = XLSX.utils.book_new();
 
@@ -1105,15 +1331,24 @@ export function exportBagExcessListToExcel(params: {
     const p = r.pax;
     const b = r.bag;
     const rec = r.reconciled;
+    const paxD = r.paxDestination || r.destination || "";
+    const bagD = r.bagDestination || b.destination || r.destination || "";
+    const isDiff =
+      r.hasDestMismatch !== undefined
+        ? r.hasDestMismatch
+        : Boolean(paxD && bagD && paxD.toUpperCase() !== bagD.toUpperCase());
     return {
       [isEn ? "Bag Number" : "N° Bagage"]: b.tag,
       [isEn ? "Carrier" : "Compagnie"]: b.carrier || "KP",
       [isEn ? "Weight (kg)" : "Poids (kg)"]: b.weight,
-      [isEn ? "Bag Dest." : "Dest. Bagage"]: b.destination || r.destination,
+      [isEn ? "Bag Dest" : "Bag Dest"]: bagD,
+      [isEn ? "Pax Dest" : "Pax Dest"]: paxD,
+      [isEn ? "Dest Mismatch" : "Écart Dest."]: isDiff ? "OUI" : "NON",
       CXLD: b.isCancelled ? "OUI" : "NON",
       VOLSEP: b.isVolSep ? "OUI" : "NON",
       PRIORITY: b.isPriority ? "OUI" : "NON",
-      [isEn ? "Excess Flag" : "Excédent"]: b.isExcessMarked && !b.isCancelled ? "OUI" : "NON",
+      [isEn ? "Excess Flag" : "Excédent"]:
+        b.isExcessMarked && !b.isCancelled ? "OUI" : "NON",
       [isEn ? "Excess Reason" : "Motif Excédent"]: b.excessReason || "",
       [isEn ? "Check-in Station" : "Station Enreg."]: b.checkinStation || "",
       [isEn ? "Check-in Agent" : "Agent Enreg."]: b.checkinAgent
@@ -1133,12 +1368,16 @@ export function exportBagExcessListToExcel(params: {
       [isEn ? "Flight" : "Vol"]: r.flightLabel,
       [isEn ? "Flight Date" : "Date Vol"]: normalizeDcsFlightDate(r.date),
       [isEn ? "Origin" : "Départ"]: r.origin,
-      [isEn ? "Pax Dest." : "Dest. Pax"]: r.destination,
       [isEn ? "Pax Active Bags" : "Total Bagages Pax"]: rec.activeBagsCount,
       [isEn ? "Pax Total Kg" : "Total Poids Pax"]: rec.activeTotalWeight,
       [isEn ? "Allowed Pcs" : "Franchise Pcs"]: p.allowedBagsCount,
       [isEn ? "Allowed Kg" : "Franchise Kg"]: p.allowedTotalWeight,
-      [isEn ? "Compliance" : "Conformité"]: p.baggageCompliance,
+      [isEn ? "Dynamic Compliance" : "Conformité"]:
+        r.dynamicCompliance || p.baggageCompliance,
+      [isEn ? "Excess Req." : "Excédents Req."]: r.excessRequiredCount ?? rec.excessMarkedCount,
+      [isEn ? "EMD Excess QTY" : "QTY Excédent EMD"]: r.emdExcessQty ?? 0,
+      [isEn ? "EMD Paid Weight (kg)" : "Poids EMD Payé (kg)"]: r.emdExcessWeightKg ?? 0,
+      [isEn ? "EMD Discrepancy" : "Écart EMD"]: r.hasEmdDiscrepancy ? "OUI" : "NON",
       EMDs: p.emdNumbers.join(", "),
     };
   });
@@ -1146,10 +1385,256 @@ export function exportBagExcessListToExcel(params: {
   XLSX.utils.book_append_sheet(
     wb,
     XLSX.utils.json_to_sheet(sheetRows.length > 0 ? sheetRows : [{ Info: "-" }]),
-    isEn ? "Bags & Excess" : "Bagages & Excédents"
+    sheetName || (isEn ? "Bags & Excess" : "Bagages & Excédents")
   );
   XLSX.writeFile(
     wb,
-    `ASKY_Bagages_${new Date().toISOString().slice(0, 10)}.xlsx`
+    `${filePrefix}_${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
+}
+
+export function exportCancelledBagsToPDF(params: {
+  rows: BagItemAuditRow[];
+  scopeLabel: string;
+  language?: "fr" | "en";
+}) {
+  const { rows, scopeLabel, language = "fr" } = params;
+  const isEn = language === "en";
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+
+  doc.setFillColor(127, 29, 29);
+  doc.rect(0, 0, 297, 30, "F");
+  doc.setFillColor(244, 63, 94);
+  doc.rect(0, 28, 297, 2, "F");
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(14);
+  doc.text(
+    isEn
+      ? "ASKY Airlines - Audit of Cancelled Bags (CXLD)"
+      : "ASKY Airlines - Audit des Bagages Supprimés (CXLD)",
+    14,
+    13
+  );
+
+  doc.setTextColor(254, 226, 226);
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9);
+  doc.text(
+    `${scopeLabel} · ${rows.length} CXLD (${
+      isEn ? "excluded from excess totals" : "exclus des calculs d'excédents"
+    })`,
+    14,
+    21
+  );
+
+  pdfAutoTable(doc, {
+    startY: 36,
+    margin: { left: 12, right: 12 },
+    theme: "striped",
+    styles: { fontSize: 7.5, cellPadding: 2, textColor: [31, 18, 9] },
+    headStyles: { fillColor: [136, 19, 55], textColor: [255, 255, 255], fontStyle: "bold" },
+    head: [
+      [
+        isEn ? "Bag No." : "N° Bagage",
+        isEn ? "Weight" : "Poids",
+        isEn ? "Origin" : "Origine",
+        "Pax Dest",
+        "Bag Dest",
+        isEn ? "Passenger / PNR" : "Passager / PNR",
+        isEn ? "Flight / Date" : "Vol / Date",
+        isEn ? "Station / Agent / Time" : "Station / Agent / Heure",
+        isEn ? "Active Bags on Dossier" : "Réenregistrés",
+      ],
+    ],
+    body: rows.map((r) => {
+      const p = r.pax;
+      const b = r.bag;
+      const activeCount = r.reconciled.activeBagsCount || 0;
+      return [
+        `${b.carrier || "KP"} ${b.tag}`,
+        b.hasMissingWeight ? "N/D" : `${b.weight} kg`,
+        r.origin || "-",
+        r.paxDestination || r.destination || "-",
+        r.bagDestination || b.destination || r.destination || "-",
+        `${p.fullNameDisplay}\n${p.pnr || "-"}`,
+        `${r.flightLabel}\n${normalizeDcsFlightDate(r.date)}`,
+        b.checkinAgent
+          ? `${b.checkinStation || r.origin} (${resolveAgentDisplayName({
+              compositeCode: b.checkinAgent,
+              station: b.checkinStation || r.origin,
+            })})\n${b.checkinTime || ""} ${b.checkinDate || ""}`.trim()
+          : `${r.origin} (-)`,
+        activeCount > 0
+          ? `${activeCount} ${isEn ? "active" : "actif(s)"}`
+          : isEn
+          ? "None"
+          : "Aucun",
+      ];
+    }),
+  });
+
+  const pageCount = doc.getNumberOfPages();
+  for (let i = 1; i <= pageCount; i++) {
+    doc.setPage(i);
+    doc.setFontSize(8);
+    doc.setTextColor(120, 90, 65);
+    doc.text(
+      `ASKY Airlines · Audit CXLD · Page ${i}/${pageCount}`,
+      14,
+      203
+    );
+  }
+
+  doc.save(`ASKY_Bagages_CXLD_${new Date().toISOString().slice(0, 10)}.pdf`);
+}
+
+export function exportCancelledBagsToExcel(params: {
+  rows: BagItemAuditRow[];
+  language?: "fr" | "en";
+}) {
+  const { rows, language = "fr" } = params;
+  const isEn = language === "en";
+  const wb = XLSX.utils.book_new();
+
+  const sheetRows = rows.map((r) => {
+    const p = r.pax;
+    const b = r.bag;
+    const rec = r.reconciled;
+    return {
+      [isEn ? "Bag Number" : "N° Bagage"]: `${b.carrier || "KP"} ${b.tag}`,
+      [isEn ? "Weight (kg)" : "Poids (kg)"]: b.hasMissingWeight ? "N/D" : b.weight,
+      [isEn ? "Origin" : "Origine"]: r.origin || "",
+      "Pax Dest": r.paxDestination || r.destination || "",
+      "Bag Dest": r.bagDestination || b.destination || r.destination || "",
+      [isEn ? "Passenger" : "Passager"]: p.fullNameDisplay,
+      PNR: p.pnr || "",
+      [isEn ? "Flight" : "Vol"]: r.flightLabel,
+      [isEn ? "Flight Date" : "Date Vol"]: normalizeDcsFlightDate(r.date),
+      [isEn ? "Station" : "Station"]: b.checkinStation || r.origin || "",
+      [isEn ? "Agent" : "Agent"]: b.checkinAgent
+        ? resolveAgentDisplayName({
+            compositeCode: b.checkinAgent,
+            station: b.checkinStation || r.origin,
+          })
+        : "",
+      [isEn ? "Time" : "Heure"]: b.checkinTime || "",
+      [isEn ? "Date" : "Date"]: b.checkinDate || "",
+      [isEn ? "Active Bags on Dossier" : "Bagages actifs sur dossier"]:
+        rec.activeBagsCount,
+      [isEn ? "Active Weight (kg)" : "Poids actif (kg)"]: rec.activeTotalWeight,
+      [isEn ? "Statuses" : "Statuts"]: (b.statuses || ["CXLD"]).join(", "),
+    };
+  });
+
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(sheetRows.length > 0 ? sheetRows : [{ Info: "-" }]),
+    isEn ? "Cancelled CXLD" : "Supprimés CXLD"
+  );
+  XLSX.writeFile(
+    wb,
+    `ASKY_Bagages_CXLD_${new Date().toISOString().slice(0, 10)}.xlsx`
+  );
+}
+
+export function exportDestMismatchToPDF(params: {
+  rows: BagItemAuditRow[];
+  scopeLabel: string;
+  language?: "fr" | "en";
+}) {
+  const { rows, scopeLabel, language = "fr" } = params;
+  const isEn = language === "en";
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+
+  doc.setFillColor(120, 53, 15);
+  doc.rect(0, 0, 297, 30, "F");
+  doc.setFillColor(245, 158, 11);
+  doc.rect(0, 28, 297, 2, "F");
+
+  doc.setTextColor(254, 243, 199);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(14);
+  doc.text(
+    isEn
+      ? "ASKY Airlines - Pax Dest vs Bag Dest Mismatch Audit"
+      : "ASKY Airlines - Audit des Écarts Pax Dest / Bag Dest",
+    14,
+    13
+  );
+
+  doc.setTextColor(254, 243, 199);
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9);
+  doc.text(
+    `${scopeLabel} · ${rows.length} ${isEn ? "mismatched bag(s)" : "bagage(s) avec écart"}`,
+    14,
+    21
+  );
+
+  pdfAutoTable(doc, {
+    startY: 36,
+    margin: { left: 12, right: 12 },
+    theme: "striped",
+    styles: { fontSize: 7.5, cellPadding: 2, textColor: [31, 18, 9] },
+    headStyles: { fillColor: [146, 64, 14], textColor: [255, 255, 255], fontStyle: "bold" },
+    head: [
+      [
+        isEn ? "Bag No." : "N° Bagage",
+        isEn ? "Status" : "Statut",
+        isEn ? "Weight" : "Poids",
+        isEn ? "Origin" : "Origine",
+        "Pax Dest",
+        "Bag Dest",
+        isEn ? "Passenger / PNR" : "Passager / PNR",
+        isEn ? "Flight / Date" : "Vol / Date",
+        isEn ? "Check-in" : "Enregistrement",
+      ],
+    ],
+    body: rows.map((r) => {
+      const p = r.pax;
+      const b = r.bag;
+      const statuses = [
+        b.isCancelled ? "CXLD" : "",
+        b.isVolSep ? "VOLSEP" : "",
+        b.isPriority ? "PRIORITY" : "",
+        b.isExcessMarked && !b.isCancelled ? (isEn ? "EXCESS" : "EXCES") : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      return [
+        `${b.carrier || "KP"} ${b.tag}`,
+        statuses || (b.fromPnrBt ? "OK" : isEn ? "Manifest" : "Manifeste"),
+        b.hasMissingWeight ? "N/D" : `${b.weight} kg`,
+        r.origin || "-",
+        r.paxDestination || r.destination || "-",
+        r.bagDestination || b.destination || "-",
+        `${p.fullNameDisplay}\n${p.pnr || "-"}`,
+        `${r.flightLabel}\n${normalizeDcsFlightDate(r.date)}`,
+        b.checkinAgent
+          ? `${b.checkinStation || r.origin} (${resolveAgentDisplayName({
+              compositeCode: b.checkinAgent,
+              station: b.checkinStation || r.origin,
+            })})\n${b.checkinTime || ""} ${b.checkinDate || ""}`.trim()
+          : `${r.origin} (${isEn ? "Manifest" : "Manifeste"})`,
+      ];
+    }),
+  });
+
+  const pageCount = doc.getNumberOfPages();
+  for (let i = 1; i <= pageCount; i++) {
+    doc.setPage(i);
+    doc.setFontSize(8);
+    doc.setTextColor(120, 90, 65);
+    doc.text(
+      `ASKY Airlines · Audit Écarts Destinations · Page ${i}/${pageCount}`,
+      14,
+      203
+    );
+  }
+
+  doc.save(
+    `ASKY_Ecarts_Destinations_Bagages_${new Date().toISOString().slice(0, 10)}.pdf`
   );
 }

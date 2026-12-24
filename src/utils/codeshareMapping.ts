@@ -4,6 +4,7 @@
  */
 
 import type { ManifestPassenger } from "../types";
+import { idbGetItem, idbSetItem } from "./idbStorage";
 
 export interface CodeshareMappingEntry {
   marketed: string; // e.g. "ET1051", "KP1050", "HC3002", "KQ4759"
@@ -208,8 +209,7 @@ export const DEFAULT_CODESHARE_MAPPINGS: CodeshareMappingEntry[] =
 
 export function loadCustomCodesharePairs(): Array<{ marketed: string; operated: string }> {
   try {
-    if (typeof localStorage === "undefined") return [];
-    const raw = localStorage.getItem(CODESHARE_CUSTOM_STORAGE_KEY);
+    const raw = idbGetItem(CODESHARE_CUSTOM_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -249,9 +249,7 @@ export function saveCustomCodesharePair(
     return parsed?.compact !== `${built.marketedCarrier}${built.marketedNumber}`;
   });
   existing.push({ marketed: built.marketed, operated: built.operated });
-  if (typeof localStorage !== "undefined") {
-    localStorage.setItem(CODESHARE_CUSTOM_STORAGE_KEY, JSON.stringify(existing));
-  }
+  idbSetItem(CODESHARE_CUSTOM_STORAGE_KEY, JSON.stringify(existing));
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(CODESHARE_MAPPINGS_UPDATED_EVENT));
   }
@@ -265,9 +263,7 @@ export function removeCustomCodesharePair(marketedRaw: string): void {
     const parsed = parseFlightDesignator(p.marketed);
     return parsed?.compact !== target.compact;
   });
-  if (typeof localStorage !== "undefined") {
-    localStorage.setItem(CODESHARE_CUSTOM_STORAGE_KEY, JSON.stringify(filtered));
-  }
+  idbSetItem(CODESHARE_CUSTOM_STORAGE_KEY, JSON.stringify(filtered));
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(CODESHARE_MAPPINGS_UPDATED_EVENT));
   }

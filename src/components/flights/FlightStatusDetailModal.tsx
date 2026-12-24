@@ -109,14 +109,14 @@ export const FlightStatusDetailModal: React.FC<FlightStatusDetailModalProps> = (
               <AlertCircle className="w-8 h-8 text-[#E89C1D] mx-auto" />
               <h4 className="text-sm font-bold text-[#321B0A] dark:text-[#FAF7F2]">
                 {pick(
-                  `Aucun détail PTRG* importé pour KP ${segment.flightNumber} · ${segment.date} · ${segment.origin}`,
-                  `No PTRG* flight details imported for KP ${segment.flightNumber} · ${segment.date} · ${segment.origin}`
+                  `Aucun détail importé pour KP ${segment.flightNumber} · ${segment.date} · ${segment.origin}`,
+                  `No flight details imported for KP ${segment.flightNumber} · ${segment.date} · ${segment.origin}`
                 )}
               </h4>
               <p className="text-xs text-[#6E472B] dark:text-[#DECAB1] max-w-md mx-auto leading-relaxed">
                 {pick(
-                  "Chaque détail correspond strictement au triplet (N° de vol + Date de départ + Origine). Exportez la commande WINCMD(\"PTRG*/...\") en ANSI, exécutez-la dans le DCS puis importez le fichier résultat pour ce vol précis, ou saisissez l'équipement manuellement.",
-                  "Each detail strictly matches the (Flight # + Departure Date + Origin) key. Export WINCMD(\"PTRG*/...\") in ANSI, execute it in DCS, and import the output file, or assign equipment manually."
+                  "Chaque détail correspond strictement au triplet (N° de vol + Date de départ + Origine). Exportez la requête en ANSI, exécutez-la dans le DCS puis importez le fichier résultat pour ce vol précis, ou saisissez l'équipement manuellement.",
+                  "Each detail strictly matches the (Flight # + Departure Date + Origin) key. Export the ANSI request file, execute it in DCS, and import the output file, or assign equipment manually."
                 )}
               </p>
               {onEditEquipment && (

@@ -341,6 +341,13 @@ export interface ManifestPassenger {
   rawLines: string[];
 }
 
+export interface SavedData {
+  id: string;
+  date: string;
+  filename: string;
+  data: SalesData[];
+}
+
 export interface ManifestCabinTotals {
   male: number;
   female: number;

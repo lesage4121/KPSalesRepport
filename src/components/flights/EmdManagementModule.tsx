@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   CreditCard,
   FileSpreadsheet,
@@ -28,9 +28,15 @@ import {
   Luggage,
   Wallet,
   TrendingUp,
+  TrendingDown,
+  ArrowUpDown,
   PieChart as PieChartIcon,
   Database,
   Loader2,
+  ShieldAlert,
+  Table2,
+  Edit3,
+  Plus,
 } from "lucide-react";
 import {
   Bar,
@@ -81,7 +87,35 @@ import {
   getTktDocumentsStats,
   lookupTktDocumentsByPrimaryNbrs,
 } from "../../utils/tktDocumentsDb";
-import { EmdTktDocumentsSubMenu } from "./EmdTktDocumentsSubMenu";
+const EmdTktDocumentsSubMenu = lazy(() =>
+  import("./EmdTktDocumentsSubMenu").then((m) => ({
+    default: m.EmdTktDocumentsSubMenu,
+  }))
+);
+const EmdTariffGridView = lazy(() =>
+  import("./emd/EmdTariffGridView").then((m) => ({
+    default: m.EmdTariffGridView,
+  }))
+);
+import type { TariffRuleDraftPrefill } from "./emd/EmdTariffGridView";
+import {
+  EMD_TARIFF_GRID_UPDATED_EVENT,
+  EmdTariffAuditResult,
+  EmdTariffAuditStatus,
+  EmdTariffRule,
+  auditEmdAgainstTariffGrid,
+  buildTariffRuleMap,
+  deleteEmdTariffRule,
+  exportEmdPaymentAuditToExcel,
+  exportEmdPaymentAuditToPDF,
+  loadEmdTariffGrid,
+  resetEmdTariffGrid,
+  resetSingleTariffRule,
+  summarizeTariffAuditResults,
+  upsertEmdTariffRule,
+} from "../../utils/emdTariffGrid";
+import { ErrorBoundary } from "../ui/ErrorBoundary";
+import { PageLoader } from "../ui/PageLoader";
 import {
   EmdAnalyticsFilterState,
   computeEmdAnalytics,
@@ -119,9 +153,14 @@ interface EmdManagementModuleProps {
   onSelectFlight?: (flightId: string) => void;
 }
 
-type EmdViewMode = "LIST" | "ANALYTICS" | "TKT_DOCUMENTS";
+type EmdViewMode =
+  | "LIST"
+  | "TARIFF_GRID"
+  | "ANALYTICS"
+  | "TKT_DOCUMENTS";
 type DateFilterMode = "SINGLE" | "RANGE" | "ALL";
 type UsageStatusFilter = "ALL" | "USED" | "UNUSED";
+type AuditListFilter = "ALL" | "DISCREPANCY" | EmdTariffAuditStatus;
 type AnalyticsSubTab = "BY_FLIGHT_STATION" | "BY_AGENT" | "EMD_LIST";
 type PieDimension = "CHANNELS" | "PRODUCTS";
 
@@ -173,6 +212,24 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
   const { isDark } = useTheme();
   const { resolveAgentName } = useAgentDirectory();
   const [viewMode, setViewMode] = useState<EmdViewMode>("LIST");
+  const [renderedViewMode, setRenderedViewMode] = useState<EmdViewMode>("LIST");
+
+  useEffect(() => {
+    if (renderedViewMode === viewMode) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        setRenderedViewMode(viewMode);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [viewMode, renderedViewMode]);
+
+  const isViewTransitioning = renderedViewMode !== viewMode;
 
   // Date filters (based on linked ticket usage date, falling back to issue date)
   const [dateFilterMode, setDateFilterMode] = useState<DateFilterMode>("SINGLE");
@@ -187,6 +244,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
   const [selectedStationNumber, setSelectedStationNumber] = useState<string>("ALL");
   const [selectedReason, setSelectedReason] = useState<string>("ALL");
   const [usageStatusFilter, setUsageStatusFilter] = useState<UsageStatusFilter>("ALL");
+  const [auditListFilter, setAuditListFilter] = useState<AuditListFilter>("ALL");
+  const [prioritizeDiscrepancies, setPrioritizeDiscrepancies] = useState<boolean>(true);
   const [stationOriginOnly, setStationOriginOnly] = useState<boolean>(false);
   const [searchTerm, setSearchTerm] = useState<string>("");
 
@@ -219,14 +278,25 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     loadDisplayCurrency()
   );
 
+  // Reactive Tariff Grid state (persisted in IndexedDB, pre-seeded from SJPM)
+  const [tariffRules, setTariffRules] = useState<EmdTariffRule[]>(() =>
+    loadEmdTariffGrid()
+  );
+  const [tariffPrefillDraft, setTariffPrefillDraft] =
+    useState<TariffRuleDraftPrefill | null>(null);
+  const [tariffFocusRuleId, setTariffFocusRuleId] = useState<string | null>(null);
+
   useEffect(() => {
     const syncRates = () => setXofRates(loadXofRates());
     const syncCur = () => setDisplayCurrency(loadDisplayCurrency());
+    const syncGrid = () => setTariffRules(loadEmdTariffGrid());
     window.addEventListener("kp-xof-rates-updated", syncRates);
     window.addEventListener("kp-display-currency-updated", syncCur);
+    window.addEventListener(EMD_TARIFF_GRID_UPDATED_EVENT, syncGrid);
     return () => {
       window.removeEventListener("kp-xof-rates-updated", syncRates);
       window.removeEventListener("kp-display-currency-updated", syncCur);
+      window.removeEventListener(EMD_TARIFF_GRID_UPDATED_EVENT, syncGrid);
     };
   }, []);
 
@@ -774,13 +844,6 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     searchTerm,
   ]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredRecords.length / pageSize));
-  const safePage = Math.min(currentPage, totalPages);
-  const paginatedRecords = useMemo(() => {
-    const start = (safePage - 1) * pageSize;
-    return filteredRecords.slice(start, start + pageSize);
-  }, [filteredRecords, safePage, pageSize]);
-
   useEffect(() => {
     setCurrentPage(1);
   }, [
@@ -795,6 +858,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     selectedStationNumber,
     selectedReason,
     usageStatusFilter,
+    auditListFilter,
+    prioritizeDiscrepancies,
     searchTerm,
   ]);
 
@@ -1024,6 +1089,158 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
       .filter((d): d is EmdDocumentDetail => Boolean(d));
   }, [filteredRecords]);
 
+  // Tariff Grid Lookup & Payment Discrepancy Audit
+  const tariffRuleMap = useMemo(
+    () => buildTariffRuleMap(tariffRules),
+    [tariffRules]
+  );
+
+  const paymentAuditResults = useMemo(() => {
+    const results: EmdTariffAuditResult[] = [];
+    for (const rec of filteredRecords) {
+      if (!rec.detail) continue;
+      results.push(
+        auditEmdAgainstTariffGrid(
+          rec.detail,
+          tariffRuleMap,
+          xofRates,
+          displayCurrency,
+          ticketUsageIndex,
+          rec.flights
+        )
+      );
+    }
+    return results;
+  }, [
+    filteredRecords,
+    tariffRuleMap,
+    xofRates,
+    displayCurrency,
+    ticketUsageIndex,
+  ]);
+
+  const paymentAuditByEmd = useMemo(() => {
+    const map = new Map<string, EmdTariffAuditResult>();
+    for (const res of paymentAuditResults) {
+      map.set(res.emdNumber, res);
+    }
+    return map;
+  }, [paymentAuditResults]);
+
+  const paymentAuditSummary = useMemo(
+    () => summarizeTariffAuditResults(paymentAuditResults, displayCurrency),
+    [paymentAuditResults, displayCurrency]
+  );
+
+  // Records filtered & highlighted by live tariff audit for the unified LIST view
+  const listDisplayRecords = useMemo(() => {
+    const filtered =
+      auditListFilter === "ALL"
+        ? filteredRecords
+        : filteredRecords.filter((rec) => {
+            const audit = paymentAuditByEmd.get(rec.emdNumber);
+            if (!audit) return false;
+            if (auditListFilter === "DISCREPANCY") {
+              return audit.status === "UNDERPAID" || audit.status === "OVERPAID";
+            }
+            return audit.status === auditListFilter;
+          });
+
+    if (!prioritizeDiscrepancies) return filtered;
+
+    const statusPriority: Record<EmdTariffAuditStatus, number> = {
+      UNDERPAID: 0,
+      OVERPAID: 1,
+      MISSING_RULE: 2,
+      MISSING_DATA: 3,
+      MATCH: 4,
+    };
+
+    return [...filtered].sort((a, b) => {
+      const audA = paymentAuditByEmd.get(a.emdNumber);
+      const audB = paymentAuditByEmd.get(b.emdNumber);
+      const pA = audA ? statusPriority[audA.status] : 5;
+      const pB = audB ? statusPriority[audB.status] : 5;
+      if (pA !== pB) return pA - pB;
+      const absA = Math.abs(audA?.varianceDisplayCurrency || 0);
+      const absB = Math.abs(audB?.varianceDisplayCurrency || 0);
+      if (absA !== absB) return absB - absA;
+      return a.emdNumber.localeCompare(b.emdNumber);
+    });
+  }, [filteredRecords, auditListFilter, prioritizeDiscrepancies, paymentAuditByEmd]);
+
+  const listAuditExportResults = useMemo(
+    () =>
+      listDisplayRecords
+        .map((r) => paymentAuditByEmd.get(r.emdNumber))
+        .filter((a): a is EmdTariffAuditResult => Boolean(a)),
+    [listDisplayRecords, paymentAuditByEmd]
+  );
+
+  const totalPages = Math.max(1, Math.ceil(listDisplayRecords.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedRecords = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return listDisplayRecords.slice(start, start + pageSize);
+  }, [listDisplayRecords, safePage, pageSize]);
+
+  const handleSaveTariffRule = (input: {
+    origin: string;
+    destination: string;
+    via?: string;
+    rfisc: string;
+    serviceLabel?: string;
+    unitAmount: number;
+    currency: string;
+    notes?: string;
+  }) => {
+    const next = upsertEmdTariffRule(tariffRules, input);
+    setTariffRules(next);
+    setFeedbackMessage({
+      type: "success",
+      text: pick(
+        `Tarif ${input.origin}-${input.destination} (${input.rfisc}) mis à jour dans la grille.`,
+        `Tariff ${input.origin}-${input.destination} (${input.rfisc}) updated in grid.`
+      ),
+    });
+  };
+
+  const handleDeleteTariffRule = (ruleId: string) => {
+    const next = deleteEmdTariffRule(tariffRules, ruleId);
+    setTariffRules(next);
+  };
+
+  const handleResetSingleTariffRule = (ruleId: string) => {
+    const next = resetSingleTariffRule(tariffRules, ruleId);
+    setTariffRules(next);
+  };
+
+  const handleResetAllTariffRules = () => {
+    const next = resetEmdTariffGrid();
+    setTariffRules(next);
+    setFeedbackMessage({
+      type: "info",
+      text: pick(
+        "Grille tarifaire réinitialisée aux 100 tarifs initiaux SJPM.",
+        "Tariff grid reset to the 100 initial SJPM defaults."
+      ),
+    });
+  };
+
+  const handleJumpToEditTariffRule = (ruleId: string) => {
+    setSelectedEmdDetail(null);
+    setTariffPrefillDraft(null);
+    setTariffFocusRuleId(ruleId);
+    setViewMode("TARIFF_GRID");
+  };
+
+  const handleJumpToCreateTariffRule = (draft: TariffRuleDraftPrefill) => {
+    setSelectedEmdDetail(null);
+    setTariffFocusRuleId(null);
+    setTariffPrefillDraft(draft);
+    setViewMode("TARIFF_GRID");
+  };
+
   // Dashboard-grade analytics computed strictly on the filtered records & archived flights
   const dashboardAnalytics = useMemo(() => {
     const filteredDetailsMap: Record<string, EmdDocumentDetail> = {};
@@ -1214,8 +1431,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     setFeedbackMessage({
       type: "success",
       text: pick(
-        `${uniqueNums.length} commande(s) WINCMD extraite(s) dans le fichier "${filename}". Exécutez ce fichier dans Sabre pour récupérer les montants.`,
-        `${uniqueNums.length} WINCMD command(s) extracted into "${filename}". Run this file in Sabre to fetch monetary amounts.`
+        `${uniqueNums.length} requête(s) exportée(s) dans le fichier "${filename}". Exécutez ce fichier pour récupérer les montants.`,
+        `${uniqueNums.length} request(s) exported into "${filename}". Run this file to fetch monetary amounts.`
       ),
     });
   };
@@ -1243,8 +1460,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
       setFeedbackMessage({
         type: "info",
         text: pick(
-          `${uniqueNums.length} commande(s) WINCMD copiée(s) dans le presse-papiers.`,
-          `${uniqueNums.length} WINCMD command(s) copied to clipboard.`
+          `${uniqueNums.length} requête(s) copiée(s) dans le presse-papiers.`,
+          `${uniqueNums.length} request(s) copied to clipboard.`
         ),
       });
     } catch {
@@ -1278,8 +1495,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
         setFeedbackMessage({
           type: "error",
           text: pick(
-            `Aucun bloc WEMD* valide détecté dans ${fileNames.join(", ")}.`,
-            `No valid WEMD* blocks detected in ${fileNames.join(", ")}.`
+            `Aucun détail EMD valide détecté dans ${fileNames.join(", ")}.`,
+            `No valid EMD details detected in ${fileNames.join(", ")}.`
           ),
         });
       } else {
@@ -1304,8 +1521,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
       setFeedbackMessage({
         type: "error",
         text: pick(
-          "Impossible de lire le fichier WEMD* sélectionné.",
-          "Failed to read the selected WEMD* file."
+          "Impossible de lire le fichier EMD sélectionné.",
+          "Failed to read the selected EMD file."
         ),
       });
     } finally {
@@ -1334,6 +1551,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     selectedStationNumber !== "ALL" ||
     selectedReason !== "ALL" ||
     usageStatusFilter !== "ALL" ||
+    auditListFilter !== "ALL" ||
     Boolean(searchTerm);
 
   const handleResetFilters = () => {
@@ -1348,6 +1566,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
     setSelectedStationNumber("ALL");
     setSelectedReason("ALL");
     setUsageStatusFilter("ALL");
+    setAuditListFilter("ALL");
     setSearchTerm("");
   };
 
@@ -1363,117 +1582,168 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
         className="hidden"
       />
 
-      {/* Top Menu Bar (Clean header with only navigation menus and action buttons) */}
-      <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-3 sm:p-4 shadow-sm flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-        {/* Left: View Mode Navigation Tabs */}
-        <div className="flex flex-wrap items-center gap-2">
+      {/* Top Menu Bar (Balanced segmented navigation + compact action groups) */}
+      <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-2.5 sm:p-3 shadow-sm flex flex-wrap items-center justify-between gap-2.5">
+        {/* Left: Segmented View Mode Navigation Tabs */}
+        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3]/80 dark:border-[#4C2812] shrink-0 overflow-x-auto max-w-full">
           <button
             type="button"
             onClick={() => setViewMode("LIST")}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer inline-flex items-center gap-2 ${
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               viewMode === "LIST"
                 ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
-                : "bg-[#FAF7F2] dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
+                : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
             }`}
           >
-            <CreditCard className="w-4 h-4" />
-            <span>{pick("List", "List")}</span>
-            <span className="px-1.5 py-0.5 rounded-md bg-black/10 dark:bg-white/15 font-mono text-[11px]">
+            {isViewTransitioning && viewMode === "LIST" ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <CreditCard className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{pick("Liste & Audit", "List & Audit")}</span>
+            <span className="px-1.5 py-0.5 rounded-md bg-black/10 dark:bg-white/15 font-mono text-[10px] leading-none">
               {filteredRecords.length}
+            </span>
+            {paymentAuditSummary.discrepancyCount > 0 && (
+              <span
+                className="px-1.5 py-0.5 rounded-md bg-rose-600 text-white font-mono text-[10px] font-bold leading-none"
+                title={pick(
+                  `${paymentAuditSummary.discrepancyCount} écart(s) de paiement détecté(s)`,
+                  `${paymentAuditSummary.discrepancyCount} payment discrepancy(ies) detected`
+                )}
+              >
+                {paymentAuditSummary.discrepancyCount} {pick("écart", "var.")}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setViewMode("TARIFF_GRID")}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              viewMode === "TARIFF_GRID"
+                ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
+                : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
+            }`}
+            title={pick(
+              "Consulter et modifier la grille tarifaire par tronçon",
+              "View and edit route tariff grid"
+            )}
+          >
+            {isViewTransitioning && viewMode === "TARIFF_GRID" ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <Table2 className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span>{pick("Grille Tarifs", "Tariff Grid")}</span>
+            <span className="px-1.5 py-0.5 rounded-md bg-black/10 dark:bg-white/15 font-mono text-[10px] leading-none">
+              {tariffRules.length}
             </span>
           </button>
 
           <button
             type="button"
             onClick={() => setViewMode("ANALYTICS")}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer inline-flex items-center gap-2 ${
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               viewMode === "ANALYTICS"
                 ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
-                : "bg-[#FAF7F2] dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
+                : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
             }`}
           >
-            <DollarSign className="w-4 h-4" />
+            {isViewTransitioning && viewMode === "ANALYTICS" ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            ) : (
+              <DollarSign className="w-3.5 h-3.5 shrink-0" />
+            )}
             <span>{pick("Statistiques", "Statistics")}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setViewMode("TKT_DOCUMENTS")}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer inline-flex items-center gap-2 ${
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               viewMode === "TKT_DOCUMENTS"
                 ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
-                : "bg-[#FAF7F2] dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
+                : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212]"
             }`}
           >
-            {isLoadingTktDocs ? (
-              <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
+            {isLoadingTktDocs || (isViewTransitioning && viewMode === "TKT_DOCUMENTS") ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E89C1D] shrink-0" />
             ) : (
-              <Database className="w-4 h-4" />
+              <Database className="w-3.5 h-3.5 shrink-0" />
             )}
             <span>{pick("Import", "Import")}</span>
-            <span className="px-1.5 py-0.5 rounded-md bg-black/10 dark:bg-white/15 font-mono text-[11px]">
+            <span className="px-1.5 py-0.5 rounded-md bg-black/10 dark:bg-white/15 font-mono text-[10px] leading-none">
               {isLoadingTktDocs ? "..." : tktDocFilesCount}
             </span>
             {!isLoadingTktDocs && tktDocMissingCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
-                {tktDocMissingCount} {pick("manquant(s)", "missing")}
+              <span
+                className="px-1.5 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-bold leading-none"
+                title={pick(
+                  `${tktDocMissingCount} fichier(s) manquant(s)`,
+                  `${tktDocMissingCount} missing file(s)`
+                )}
+              >
+                {tktDocMissingCount} {pick("manq.", "miss.")}
               </span>
             )}
           </button>
         </div>
 
-        {/* Right: Actions (EMDs CMD, Importer WEMD, Exports, Clear) */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* EMDs CMD Button: Extracts the text file of WINCMD commands to execute */}
-          <div className="inline-flex items-center rounded-xl overflow-hidden shadow-xs border border-[#E89C1D]/60 bg-[#E89C1D]">
+        {/* Right: Clean Compact Action Controls */}
+        <div className="flex flex-wrap items-center gap-1.5 xl:justify-end">
+          {/* Export Requests Split Button */}
+          <div className="inline-flex items-center rounded-xl overflow-hidden shadow-xs border border-[#E89C1D]/60 bg-[#E89C1D] shrink-0">
             <button
               type="button"
               onClick={handleDownloadEmdsCmd}
-              className="px-3.5 py-2 hover:bg-[#F7BA42] text-[#1F1209] text-xs font-black inline-flex items-center gap-1.5 transition cursor-pointer"
+              className="px-3 py-1.5 h-[34px] hover:bg-[#F7BA42] text-[#1F1209] text-xs font-black inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
               title={pick(
-                "Extraire le fichier WINCMD des commandes à exécuter dans Sabre",
-                "Extract the WINCMD commands file to execute in Sabre"
+                "Extraire le fichier des requêtes à exécuter pour récupérer les détails EMD",
+                "Extract the request file to retrieve EMD details"
               )}
             >
-              <Terminal className="w-4 h-4 shrink-0" />
-              <span>EMDs CMD</span>
-              <span className="ml-1 px-1.5 py-0.2 rounded-md bg-[#1F1209]/15 text-[11px] font-mono">
+              <Terminal className="w-3.5 h-3.5 shrink-0" />
+              <span>{pick("Requêtes", "Requests")}</span>
+              <span className="px-1.5 py-0.5 rounded-md bg-[#1F1209]/15 text-[10px] font-mono leading-none">
                 {filteredRecords.length}
               </span>
             </button>
             <button
               type="button"
               onClick={handleCopyEmdsCmd}
-              className="px-2.5 py-2 border-l border-[#1F1209]/20 hover:bg-[#F7BA42] text-[#1F1209] text-xs transition cursor-pointer"
+              className="px-2 py-1.5 h-[34px] border-l border-[#1F1209]/20 hover:bg-[#F7BA42] text-[#1F1209] text-xs inline-flex items-center justify-center transition cursor-pointer"
               title={pick(
-                "Copier toutes les commandes WINCMD dans le presse-papiers",
-                "Copy all WINCMD commands to clipboard"
+                "Copier toutes les requêtes dans le presse-papiers",
+                "Copy all requests to clipboard"
               )}
             >
               {copiedCmd ? (
-                <Check className="w-4 h-4 text-emerald-900" />
+                <Check className="w-3.5 h-3.5 text-emerald-900" />
               ) : (
-                <Copy className="w-4 h-4" />
+                <Copy className="w-3.5 h-3.5" />
               )}
             </button>
           </div>
 
-          {/* Currency Selector & Exchange Rates */}
-          <XofRatesPopover currenciesInUse={currenciesInUse} theme="warm" />
-
-          {/* Import WEMD* output text file */}
+          {/* Import EMD details output text file */}
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="px-3 py-2 rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] border border-[#E6D7C3] dark:border-[#5C351B] text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-2xs"
+            className="px-3 py-1.5 h-[34px] rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] border border-[#E6D7C3] dark:border-[#5C351B] text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
             title={pick(
-              "Charger le fichier texte retourné par Sabre (WEMD*) pour afficher les montants",
-              "Import the output text file returned by Sabre (WEMD*) to reveal monetary values"
+              "Importer le fichier texte des détails EMD (.txt) pour afficher les montants",
+              "Import the EMD details text file (.txt) to reveal monetary values"
             )}
           >
-            <Upload className="w-4 h-4 text-[#E89C1D]" />
-            <span>{pick("Importer WEMD* (.txt)", "Import WEMD* (.txt)")}</span>
+            <Upload className="w-3.5 h-3.5 text-[#E89C1D] shrink-0" />
+            <span>{pick("Importer (.txt)", "Import (.txt)")}</span>
           </button>
+
+          <span className="hidden xl:block w-px h-5 bg-[#E6D7C3] dark:bg-[#4C2812] mx-0.5 shrink-0" />
+
+          {/* Currency Selector & Exchange Rates */}
+          <XofRatesPopover currenciesInUse={currenciesInUse} theme="warm" />
 
           {/* PDF Export */}
           {auditedRecordsList.length > 0 && (
@@ -1488,10 +1758,10 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                   language,
                 })
               }
-              className="px-3 py-2 rounded-xl bg-white dark:bg-[#1F1209] hover:bg-[#FAF7F2] dark:hover:bg-[#2A180D] text-[#4C2812] dark:text-[#FAF7F2] border border-[#E6D7C3] dark:border-[#4C2812] text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-2xs"
+              className="px-2.5 py-1.5 h-[34px] rounded-xl bg-white dark:bg-[#1F1209] hover:bg-[#FAF7F2] dark:hover:bg-[#2A180D] text-[#4C2812] dark:text-[#FAF7F2] border border-[#E6D7C3] dark:border-[#4C2812] text-xs font-bold inline-flex items-center gap-1 transition cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
               title={pick("Exporter rapport PDF", "Export PDF report")}
             >
-              <FileText className="w-4 h-4 text-[#E89C1D]" />
+              <FileText className="w-3.5 h-3.5 text-[#E89C1D] shrink-0" />
               <span>PDF</span>
             </button>
           )}
@@ -1508,10 +1778,10 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                   language,
                 })
               }
-              className="px-3 py-2 rounded-xl bg-white dark:bg-[#1F1209] hover:bg-[#FAF7F2] dark:hover:bg-[#2A180D] text-[#4C2812] dark:text-[#FAF7F2] border border-[#E6D7C3] dark:border-[#4C2812] text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-2xs"
+              className="px-2.5 py-1.5 h-[34px] rounded-xl bg-white dark:bg-[#1F1209] hover:bg-[#FAF7F2] dark:hover:bg-[#2A180D] text-[#4C2812] dark:text-[#FAF7F2] border border-[#E6D7C3] dark:border-[#4C2812] text-xs font-bold inline-flex items-center gap-1 transition cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
               title={pick("Exporter tableau Excel", "Export Excel sheet")}
             >
-              <FileSpreadsheet className="w-4 h-4 text-emerald-500" />
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
               <span>Excel</span>
             </button>
           )}
@@ -1521,10 +1791,10 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
             <button
               type="button"
               onClick={onClearEmdDetails}
-              className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/80 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-bold transition cursor-pointer"
+              className="w-[34px] h-[34px] rounded-xl bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/80 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 inline-flex items-center justify-center transition cursor-pointer shrink-0"
               title={pick("Effacer les données EMD chargées", "Clear loaded EMD data")}
             >
-              <Trash2 className="w-4 h-4" />
+              <Trash2 className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
@@ -1561,8 +1831,10 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
         </div>
       )}
 
-      {/* Complete Filter Toolbar + Shared KPI Strip (Hidden when importing TktDocuments) */}
-      {(viewMode === "LIST" || viewMode === "ANALYTICS") && (
+      {/* Complete Filter Toolbar + Shared KPI Strip (Hidden when importing TktDocuments or editing Tariff Grid) */}
+      {!isViewTransitioning &&
+        (renderedViewMode === "LIST" ||
+          renderedViewMode === "ANALYTICS") && (
         <>
       <div className="bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 space-y-3 shadow-sm">
         {/* Row 1: Date Filter Control (Date Unique vs Intervalle de dates vs Toutes les dates) */}
@@ -1888,20 +2160,267 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
       )}
 
       {/* Main Content: TktDocuments Import VS EMD List & Details VS Financial Analytics */}
-      {viewMode === "TKT_DOCUMENTS" ? (
-        <EmdTktDocumentsSubMenu
-          displayedEmdCount={allEmdRecords.length}
-          matchedEmdCount={matchedTktDocCount}
-          isLoadingEmdMatches={isLoadingTktDocs}
+      {isViewTransitioning ? (
+        <PageLoader
+          variant="compact"
+          label={pick("Chargement de la vue EMD...", "Loading EMD view...")}
         />
-      ) : viewMode === "LIST" ? (
-        <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-sm">
-          {isLoadingTktDocs && filteredRecords.length === 0 ? (
+      ) : renderedViewMode === "TKT_DOCUMENTS" ? (
+        <ErrorBoundary
+          title={pick("Erreur lors du chargement des imports", "Failed to load imports")}
+          description={pick(
+            "Une erreur est survenue pendant l'affichage du module d'import.",
+            "An unexpected error occurred while rendering the import module."
+          )}
+          retryLabel={pick("Réessayer", "Retry")}
+          onReset={() => setViewMode("LIST")}
+        >
+          <Suspense
+            fallback={
+              <PageLoader
+                variant="compact"
+                label={pick("Chargement des imports...", "Loading imports...")}
+              />
+            }
+          >
+            <EmdTktDocumentsSubMenu
+              displayedEmdCount={allEmdRecords.length}
+              matchedEmdCount={matchedTktDocCount}
+              isLoadingEmdMatches={isLoadingTktDocs}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      ) : renderedViewMode === "TARIFF_GRID" ? (
+        <ErrorBoundary
+          title={pick("Erreur lors du chargement de la grille tarifaire", "Failed to load tariff grid")}
+          description={pick(
+            "Une erreur est survenue pendant l'affichage de la grille tarifaire.",
+            "An unexpected error occurred while rendering the tariff grid."
+          )}
+          retryLabel={pick("Réessayer", "Retry")}
+          onReset={() => setViewMode("LIST")}
+        >
+          <Suspense
+            fallback={
+              <PageLoader
+                variant="compact"
+                label={pick("Chargement de la grille tarifaire...", "Loading tariff grid...")}
+              />
+            }
+          >
+            <EmdTariffGridView
+              rules={tariffRules}
+              xofRates={xofRates}
+              displayCurrency={displayCurrency}
+              onSaveRule={handleSaveTariffRule}
+              onDeleteRule={handleDeleteTariffRule}
+              onResetSingleRule={handleResetSingleTariffRule}
+              onResetAllRules={handleResetAllTariffRules}
+              prefillDraft={tariffPrefillDraft}
+              focusRuleId={tariffFocusRuleId}
+              onConsumePrefill={() => {
+                setTariffPrefillDraft(null);
+                setTariffFocusRuleId(null);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      ) : renderedViewMode === "LIST" ? (
+        <div className="space-y-3">
+          {/* Live Tariff Discrepancy Audit Strip directly inside List */}
+          {paymentAuditSummary.totalAudited > 0 && (
+            <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-3 shadow-sm flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex items-center gap-1.5 pr-2 mr-1 border-r border-[#E6D7C3] dark:border-[#4C2812]">
+                  <ShieldAlert className="w-4 h-4 text-[#E89C1D]" />
+                  <span className="text-xs font-black text-[#321B0A] dark:text-[#FAF7F2]">
+                    {pick("Audit Grille :", "Tariff Audit:")}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setAuditListFilter("ALL")}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer border ${
+                    auditListFilter === "ALL"
+                      ? "bg-[#4C2812] text-[#F7BA42] border-[#4C2812]"
+                      : "bg-[#FAF7F2] dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#5C351B] hover:border-[#E89C1D]"
+                  }`}
+                >
+                  {pick("Tous", "All")} ({filteredRecords.length})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAuditListFilter((prev) =>
+                      prev === "DISCREPANCY" ? "ALL" : "DISCREPANCY"
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer border inline-flex items-center gap-1.5 ${
+                    auditListFilter === "DISCREPANCY"
+                      ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                      : paymentAuditSummary.discrepancyCount > 0
+                      ? "bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-800 hover:bg-rose-100"
+                      : "bg-[#FAF7F2] dark:bg-[#28170C] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#5C351B]"
+                  }`}
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  <span>
+                    {pick("Écarts", "Discrepancies")} ({paymentAuditSummary.discrepancyCount})
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAuditListFilter((prev) =>
+                      prev === "UNDERPAID" ? "ALL" : "UNDERPAID"
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer border inline-flex items-center gap-1 ${
+                    auditListFilter === "UNDERPAID"
+                      ? "bg-rose-700 text-white border-rose-700"
+                      : "bg-[#FAF7F2] dark:bg-[#28170C] text-rose-700 dark:text-rose-400 border-[#E6D7C3] dark:border-[#5C351B] hover:border-rose-400"
+                  }`}
+                >
+                  <TrendingDown className="w-3 h-3" />
+                  <span>
+                    {pick("Sous-payés", "Underpaid")} ({paymentAuditSummary.underpaidCount})
+                    {paymentAuditSummary.totalUnderpaidDisplay > 0
+                      ? ` · -${formatCurrencyAmount(
+                          paymentAuditSummary.totalUnderpaidDisplay,
+                          displayCurrency,
+                          locale
+                        )}`
+                      : ""}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAuditListFilter((prev) =>
+                      prev === "OVERPAID" ? "ALL" : "OVERPAID"
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer border inline-flex items-center gap-1 ${
+                    auditListFilter === "OVERPAID"
+                      ? "bg-amber-600 text-white border-amber-600"
+                      : "bg-[#FAF7F2] dark:bg-[#28170C] text-amber-700 dark:text-amber-400 border-[#E6D7C3] dark:border-[#5C351B] hover:border-amber-400"
+                  }`}
+                >
+                  <TrendingUp className="w-3 h-3" />
+                  <span>
+                    {pick("Surpayés", "Overpaid")} ({paymentAuditSummary.overpaidCount})
+                    {paymentAuditSummary.totalOverpaidDisplay > 0
+                      ? ` · +${formatCurrencyAmount(
+                          paymentAuditSummary.totalOverpaidDisplay,
+                          displayCurrency,
+                          locale
+                        )}`
+                      : ""}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAuditListFilter((prev) =>
+                      prev === "MISSING_RULE" ? "ALL" : "MISSING_RULE"
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer border ${
+                    auditListFilter === "MISSING_RULE"
+                      ? "bg-indigo-600 text-white border-indigo-600"
+                      : "bg-[#FAF7F2] dark:bg-[#28170C] text-indigo-700 dark:text-indigo-300 border-[#E6D7C3] dark:border-[#5C351B] hover:border-indigo-400"
+                  }`}
+                >
+                  {pick("Hors grille", "Missing Tariff")} ({paymentAuditSummary.missingRuleCount})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAuditListFilter((prev) =>
+                      prev === "MATCH" ? "ALL" : "MATCH"
+                    )
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer border ${
+                    auditListFilter === "MATCH"
+                      ? "bg-emerald-600 text-white border-emerald-600"
+                      : "bg-[#FAF7F2] dark:bg-[#28170C] text-emerald-700 dark:text-emerald-400 border-[#E6D7C3] dark:border-[#5C351B] hover:border-emerald-400"
+                  }`}
+                >
+                  {pick("Conformes", "Match")} ({paymentAuditSummary.matchedCount})
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPrioritizeDiscrepancies((prev) => !prev)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer border inline-flex items-center gap-1 ${
+                    prioritizeDiscrepancies
+                      ? "bg-[#FDF4E3] dark:bg-[#351F11] text-[#8C5214] dark:text-[#F7BA42] border-[#E89C1D]"
+                      : "bg-white dark:bg-[#1F1209] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#5C351B]"
+                  }`}
+                  title={pick(
+                    "Afficher les EMDs présentant un écart en haut de la liste",
+                    "Sort EMDs with discrepancies to the top of the list"
+                  )}
+                >
+                  <ArrowUpDown className="w-3 h-3" />
+                  <span>{pick("Écarts en premier", "Discrepancies first")}</span>
+                </button>
+
+                {listAuditExportResults.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportEmdPaymentAuditToPDF(
+                          listAuditExportResults,
+                          paymentAuditSummary,
+                          displayCurrency,
+                          locale,
+                          language
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] text-[#4C2812] dark:text-[#FAF7F2] border border-[#E6D7C3] dark:border-[#5C351B] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                      title={pick("Exporter l'audit des écarts en PDF", "Export discrepancy audit PDF")}
+                    >
+                      <FileText className="w-3 h-3 text-[#E89C1D]" />
+                      <span>{pick("Audit PDF", "Audit PDF")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportEmdPaymentAuditToExcel(
+                          listAuditExportResults,
+                          displayCurrency,
+                          language
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] text-[#4C2812] dark:text-[#FAF7F2] border border-[#E6D7C3] dark:border-[#5C351B] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                      title={pick("Exporter l'audit des écarts en Excel", "Export discrepancy audit Excel")}
+                    >
+                      <FileSpreadsheet className="w-3 h-3 text-emerald-500" />
+                      <span>{pick("Audit Excel", "Audit Excel")}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-sm">
+          {isLoadingTktDocs && listDisplayRecords.length === 0 ? (
             <div className="p-10 text-center text-xs text-[#6E472B] dark:text-[#DECAB1] flex items-center justify-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin text-[#E89C1D]" />
               <span>{pick("Chargement...", "Loading...")}</span>
             </div>
-          ) : filteredRecords.length === 0 ? (
+          ) : listDisplayRecords.length === 0 ? (
             <div className="p-12 text-center space-y-3">
               <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#8C5214] dark:text-[#F7BA42]">
                 <CreditCard className="w-6 h-6" />
@@ -1929,8 +2448,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                     <th className="py-3 px-3">{pick("Vol(s) / Dates / Parcours", "Flight(s) / Dates / Route")}</th>
                     <th className="py-3 px-3">{pick("Station / Agent / N° STA", "Station / Agent / STA#")}</th>
                     <th className="py-3 px-3">{pick("Motif / Prestation", "Reason / Service")}</th>
-                    <th className="py-3 px-3 text-right">{pick("Montant Total", "Total Amount")}</th>
-                    <th className="py-3 pr-5 pl-3 text-right">{pick("Détails", "Details")}</th>
+                    <th className="py-3 px-3 text-right">{pick("Montant / Audit Grille", "Amount / Tariff Audit")}</th>
+                    <th className="py-3 pr-5 pl-3 text-right">{pick("Actions", "Actions")}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E6D7C3]/70 dark:divide-[#4C2812]/70 font-mono">
@@ -1938,6 +2457,10 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                     const detail = rec.detail;
                     const iss = detail ? getEmdIssuanceInfo(detail) : null;
                     const pnr = detail?.pnr;
+                    const rowAudit = paymentAuditByEmd.get(rec.emdNumber);
+                    const isUnderpaid = rowAudit?.status === "UNDERPAID";
+                    const isOverpaid = rowAudit?.status === "OVERPAID";
+                    const isMissingRule = rowAudit?.status === "MISSING_RULE";
 
                     return (
                       <tr
@@ -1945,15 +2468,39 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                         onClick={() => {
                           if (detail) setSelectedEmdDetail(detail);
                         }}
-                        className={`cursor-pointer transition-colors ${
-                          rIdx % 2 === 0
-                            ? "bg-white dark:bg-[#1F1209] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
-                            : "bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
+                        className={`cursor-pointer transition-colors border-l-4 ${
+                          isUnderpaid
+                            ? "border-l-rose-500 bg-rose-50/85 dark:bg-rose-950/30 hover:bg-rose-100/80 dark:hover:bg-rose-950/45"
+                            : isOverpaid
+                            ? "border-l-amber-500 bg-amber-50/85 dark:bg-amber-950/25 hover:bg-amber-100/80 dark:hover:bg-amber-950/40"
+                            : isMissingRule
+                            ? `border-l-indigo-400/80 ${
+                                rIdx % 2 === 0
+                                  ? "bg-white dark:bg-[#1F1209] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
+                                  : "bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
+                              }`
+                            : `border-l-transparent ${
+                                rIdx % 2 === 0
+                                  ? "bg-white dark:bg-[#1F1209] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
+                                  : "bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
+                              }`
                         }`}
                       >
                         {/* EMD Number & Usage Status */}
-                        <td className="py-3 pl-5 pr-3 font-bold text-[#4C2812] dark:text-[#F7BA42] whitespace-nowrap">
+                        <td className="py-3 pl-4 pr-3 font-bold text-[#4C2812] dark:text-[#F7BA42] whitespace-nowrap">
                           <div className="flex items-center gap-1.5">
+                            {isUnderpaid && (
+                              <span
+                                className="w-2 h-2 rounded-full bg-rose-500 shrink-0"
+                                title={pick("Sous-paiement détecté", "Underpayment detected")}
+                              />
+                            )}
+                            {isOverpaid && (
+                              <span
+                                className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                                title={pick("Surpaiement détecté", "Overpayment detected")}
+                              />
+                            )}
                             <span>EMD {rec.emdNumber}</span>
                             <button
                               type="button"
@@ -2053,55 +2600,158 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                         {/* Reason / Ancillary Service */}
                         <td className="py-3 px-3 font-sans text-[11px]">
                           {detail?.reasonForIssuance ? (
-                            <span
-                              title={
-                                detail.tktDocument
-                                  ? getEmdRfiCodeInfo(detail.tktDocument.emd_rfi_code)
-                                      .description
-                                  : detail.reasonForIssuance
-                              }
-                              className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#8C5214] dark:text-[#F7BA42] font-semibold"
-                            >
-                              {detail.reasonForIssuance}
-                            </span>
+                            <div className="space-y-0.5">
+                              <span
+                                title={
+                                  detail.tktDocument
+                                    ? getEmdRfiCodeInfo(detail.tktDocument.emd_rfi_code)
+                                        .description
+                                    : detail.reasonForIssuance
+                                }
+                                className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#FDF4E3] dark:bg-[#2E1A0D] text-[#8C5214] dark:text-[#F7BA42] font-semibold"
+                              >
+                                {detail.reasonForIssuance}
+                              </span>
+                              {rowAudit && rowAudit.extracted.origin && rowAudit.extracted.destination && (
+                                <div className="text-[10px] font-mono text-[#6E472B] dark:text-[#DECAB1]">
+                                  {rowAudit.extracted.origin}→{rowAudit.extracted.destination} · {rowAudit.extracted.rfisc} × {rowAudit.extracted.quantity}
+                                </div>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-amber-700 dark:text-amber-400 italic text-[11px]">
-                              {pick("Montant en attente WINCMD", "Amount awaiting WINCMD")}
+                              {pick("Montant en attente de détails", "Amount awaiting details")}
                             </span>
                           )}
                         </td>
 
-                        {/* Total Amount */}
+                        {/* Total Amount + Live Tariff Audit Highlight */}
                         <td className="py-3 px-3 text-right font-bold tabular-nums whitespace-nowrap">
                           {detail?.totalValue ? (
-                            <div className={rec.isUsed ? "text-[#321B0A] dark:text-[#FAF7F2]" : "text-[#8C5214]/60 dark:text-[#DECAB1]/60 line-through"}>
-                              <div>
-                                {formatEmdMonetaryValue(
-                                  detail.totalValue,
-                                  language === "fr" ? "fr-FR" : "en-US"
-                                )}
-                              </div>
-                              {detail.totalValue.currency.trim().toUpperCase() !==
-                                displayCurrency && (
-                                <div className="text-[10px] text-[#6E472B] dark:text-[#DECAB1] font-mono">
-                                  ≈{" "}
-                                  {formatCurrencyAmount(
-                                    convertEmdDetailToCurrency(
-                                      detail,
-                                      displayCurrency,
-                                      xofRates,
-                                      "totalValue"
-                                    ),
-                                    displayCurrency,
-                                    locale
+                            <div className="space-y-0.5">
+                              <div className={rec.isUsed ? "text-[#321B0A] dark:text-[#FAF7F2]" : "text-[#8C5214]/60 dark:text-[#DECAB1]/60 line-through"}>
+                                <div>
+                                  {formatEmdMonetaryValue(
+                                    detail.totalValue,
+                                    language === "fr" ? "fr-FR" : "en-US"
                                   )}
                                 </div>
-                              )}
+                                {detail.totalValue.currency.trim().toUpperCase() !==
+                                  displayCurrency && (
+                                  <div className="text-[10px] text-[#6E472B] dark:text-[#DECAB1] font-mono">
+                                    ≈{" "}
+                                    {formatCurrencyAmount(
+                                      convertEmdDetailToCurrency(
+                                        detail,
+                                        displayCurrency,
+                                        xofRates,
+                                        "totalValue"
+                                      ),
+                                      displayCurrency,
+                                      locale
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+
                               {!rec.isUsed && (
-                                <div className="text-[9px] font-sans no-underline text-amber-700 dark:text-amber-400">
+                                <div className="text-[9px] font-sans text-amber-700 dark:text-amber-400">
                                   {pick("Non comptabilisé (non USED)", "Excluded (not USED)")}
                                 </div>
                               )}
+
+                              {rowAudit && rowAudit.expectedTotalAmount !== null && rowAudit.expectedCurrency && (
+                                <div className="text-[10px] font-mono font-normal text-[#6E472B] dark:text-[#DECAB1]">
+                                  {pick("Grille :", "Grid:")}{" "}
+                                  <span className="font-bold">
+                                    {formatCurrencyAmount(
+                                      rowAudit.expectedTotalAmount,
+                                      rowAudit.expectedCurrency,
+                                      locale
+                                    )}
+                                  </span>
+                                </div>
+                              )}
+
+                              {rowAudit?.status === "UNDERPAID" &&
+                                rowAudit.varianceRuleCurrency !== null &&
+                                rowAudit.expectedCurrency && (
+                                  <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-sans font-black shadow-2xs">
+                                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {pick("SOUS-PAYÉ", "UNDERPAID")}{" "}
+                                      {formatCurrencyAmount(
+                                        rowAudit.varianceRuleCurrency,
+                                        rowAudit.expectedCurrency,
+                                        locale
+                                      )}
+                                      {rowAudit.variancePct !== null
+                                        ? ` (${rowAudit.variancePct}%)`
+                                        : ""}
+                                    </span>
+                                  </div>
+                                )}
+
+                              {rowAudit?.status === "OVERPAID" &&
+                                rowAudit.varianceRuleCurrency !== null &&
+                                rowAudit.expectedCurrency && (
+                                  <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500 text-[#1F1209] text-[10px] font-sans font-black shadow-2xs">
+                                    <TrendingUp className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {pick("SURPAYÉ", "OVERPAID")} +
+                                      {formatCurrencyAmount(
+                                        rowAudit.varianceRuleCurrency,
+                                        rowAudit.expectedCurrency,
+                                        locale
+                                      )}
+                                      {rowAudit.variancePct !== null
+                                        ? ` (+${rowAudit.variancePct}%)`
+                                        : ""}
+                                    </span>
+                                  </div>
+                                )}
+
+                              {rowAudit?.status === "MATCH" && (
+                                <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-sans font-bold">
+                                  <CheckCircle2 className="w-2.5 h-2.5" />
+                                  <span>{pick("Conforme grille", "Grid Match")}</span>
+                                </div>
+                              )}
+
+                              {rowAudit?.status === "MISSING_RULE" &&
+                                rowAudit.extracted.origin &&
+                                rowAudit.extracted.destination &&
+                                rowAudit.extracted.rfisc && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleJumpToCreateTariffRule({
+                                        origin: rowAudit.extracted.origin,
+                                        destination: rowAudit.extracted.destination,
+                                        via: rowAudit.extracted.via,
+                                        rfisc: rowAudit.extracted.rfisc,
+                                        unitAmount:
+                                          rowAudit.reverseRuleHint?.unitAmount ??
+                                          rowAudit.observedUnitAmount ??
+                                          undefined,
+                                        currency:
+                                          rowAudit.reverseRuleHint?.currency ??
+                                          rowAudit.observedUnitCurrency ??
+                                          "XOF",
+                                        notes: `Observé sur EMD ${rowAudit.emdNumber}`,
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[9.5px] font-sans font-bold cursor-pointer"
+                                    title={pick(
+                                      "Tronçon absent de la grille · Cliquer pour l'ajouter",
+                                      "Route missing from tariff grid · Click to add"
+                                    )}
+                                  >
+                                    <Plus className="w-2.5 h-2.5" />
+                                    <span>{pick("Hors grille · Ajouter", "Add to Grid")}</span>
+                                  </button>
+                                )}
                             </div>
                           ) : (
                             <span className="text-[#8C5214]/50 dark:text-[#DECAB1]/40 font-sans">
@@ -2110,23 +2760,40 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                           )}
                         </td>
 
-                        {/* Open Details Action */}
-                        <td className="py-3 pr-5 pl-3 text-right font-sans">
+                        {/* Open Details & Tariff Quick Action */}
+                        <td
+                          className="py-3 pr-5 pl-3 text-right font-sans whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           {detail ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedEmdDetail(detail);
-                              }}
-                              className="text-xs font-semibold text-[#4C2812] dark:text-[#F7BA42] hover:underline inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>{pick("Ouvrir", "View")}</span>
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1">
+                              {rowAudit?.matchedRule && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleJumpToEditTariffRule(rowAudit.matchedRule!.id)
+                                  }
+                                  className="p-1.5 rounded-lg hover:bg-[#FDF4E3] dark:hover:bg-[#351F11] text-[#8C5214] dark:text-[#F7BA42] cursor-pointer"
+                                  title={pick(
+                                    "Modifier ce tarif dans la grille",
+                                    "Edit this tariff in grid"
+                                  )}
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setSelectedEmdDetail(detail)}
+                                className="text-xs font-semibold text-[#4C2812] dark:text-[#F7BA42] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>{pick("Ouvrir", "View")}</span>
+                              </button>
+                            </div>
                           ) : (
                             <span className="text-xs text-[#8C5214]/50 italic">
-                              {pick("CMD requise", "CMD required")}
+                              {pick("Détails requis", "Details required")}
                             </span>
                           )}
                         </td>
@@ -2137,16 +2804,17 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
               </table>
             </div>
           )}
-          {filteredRecords.length > 0 && (
+          {listDisplayRecords.length > 0 && (
             <TablePagination
               currentPage={safePage}
-              totalItems={filteredRecords.length}
+              totalItems={listDisplayRecords.length}
               pageSize={pageSize}
               onPageChange={setCurrentPage}
               onPageSizeChange={setPageSize}
               itemLabel="EMDs"
             />
           )}
+          </div>
         </div>
       ) : (
         /* Financial Analytics & Revenue Study View */
@@ -2185,14 +2853,14 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                   return (
                     <div className="h-72 flex items-center justify-center text-xs text-[#6E472B] dark:text-[#DECAB1] italic">
                       {pick(
-                        "Aucune donnée financière USED par station (importez WEMD*).",
-                        "No USED station revenue data (import WEMD*)."
+                        "Aucune donnée financière USED par station (importez les détails EMD).",
+                        "No USED station revenue data (import EMD details)."
                       )}
                     </div>
                   );
                 }
                 return (
-                  <div className={isExpanded ? "h-full w-full" : "h-72 w-full"}>
+                  <div className={isExpanded ? "h-full w-full" : "h-80 w-full"}>
                     <ResponsiveContainer width="100%" height="100%">
                       <ComposedChart
                         data={stationData}
@@ -2200,7 +2868,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                           top: 16,
                           right: 14,
                           left: 2,
-                          bottom: stationData.length > 8 ? 22 : 4,
+                          bottom: 8,
                         }}
                       >
                         <defs>
@@ -2231,6 +2899,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                           interval={isExpanded || stationData.length <= 14 ? 0 : "preserveStartEnd"}
                           angle={stationData.length > 8 ? -30 : 0}
                           textAnchor={stationData.length > 8 ? "end" : "middle"}
+                          height={stationData.length > 8 ? 50 : 32}
+                          dy={stationData.length > 8 ? 4 : 6}
                           tick={{
                             fill: axisTickColor,
                             fontSize: isExpanded ? 11.5 : 10.5,
@@ -2295,7 +2965,19 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                             )} (${row.emdCount} EMD USED)`;
                           }}
                         />
-                        <Legend wrapperStyle={{ fontSize: "10.5px" }} />
+                        <Legend
+                          verticalAlign="bottom"
+                          align="center"
+                          iconSize={10}
+                          wrapperStyle={{ fontSize: "11px", paddingTop: "8px" }}
+                          formatter={(value) => (
+                            <span className="font-semibold text-[#4C2812] dark:text-[#DECAB1]">
+                              {value === "emdCount"
+                                ? pick("EMDs USED", "USED EMDs")
+                                : String(value)}
+                            </span>
+                          )}
+                        />
                         <Bar
                           yAxisId="rev"
                           dataKey="rev32kg"
@@ -2409,15 +3091,15 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                   );
                 }
                 return (
-                  <div className={isExpanded ? "h-full w-full" : "h-72 w-full"}>
+                  <div className={isExpanded ? "h-full w-full" : "h-80 w-full"}>
                     <ResponsiveContainer width="100%" height="100%">
                       <ComposedChart
                         data={flightData}
                         margin={{
                           top: 16,
                           right: 14,
-                          left: 2,
-                          bottom: isExpanded ? 44 : 26,
+                          left: 4,
+                          bottom: 8,
                         }}
                       >
                         <defs>
@@ -2448,6 +3130,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                           interval={0}
                           angle={-30}
                           textAnchor="end"
+                          height={isExpanded ? 68 : 64}
+                          dy={6}
                           tick={{
                             fill: axisTickColor,
                             fontSize: isExpanded ? 10.5 : 9.5,
@@ -2512,7 +3196,19 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                             )} (${row.emdCount} EMD USED)`;
                           }}
                         />
-                        <Legend wrapperStyle={{ fontSize: "10.5px" }} />
+                        <Legend
+                          verticalAlign="bottom"
+                          align="center"
+                          iconSize={10}
+                          wrapperStyle={{ fontSize: "11px", paddingTop: "8px" }}
+                          formatter={(value) => (
+                            <span className="font-semibold text-[#4C2812] dark:text-[#DECAB1]">
+                              {value === "emdCount"
+                                ? pick("EMDs USED", "USED EMDs")
+                                : String(value)}
+                            </span>
+                          )}
+                        />
                         <Bar
                           yAxisId="rev"
                           dataKey="rev32kg"
@@ -2624,8 +3320,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                     formatCurrencyAmount(v, displayCurrency, locale)
                   }
                   emptyText={pick(
-                    "Importez WEMD* (EMDs USED) pour afficher la répartition par motif.",
-                    "Import WEMD* (USED EMDs) to view reason share."
+                    "Importez les détails EMD (EMDs USED) pour afficher la répartition par motif.",
+                    "Import EMD details (USED EMDs) to view reason share."
                   )}
                 />
               )}
@@ -2684,8 +3380,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                     formatCurrencyAmount(v, displayCurrency, locale)
                   }
                   emptyText={pick(
-                    "Importez WEMD* (EMDs USED) pour afficher les canaux et produits.",
-                    "Import WEMD* (USED EMDs) to view channels and products."
+                    "Importez les détails EMD (EMDs USED) pour afficher les canaux et produits.",
+                    "Import EMD details (USED EMDs) to view channels and products."
                   )}
                 />
               )}
@@ -3030,8 +3726,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                           className="py-8 text-center text-xs font-sans text-[#6E472B] dark:text-[#DECAB1] italic"
                         >
                           {pick(
-                            "Importez WEMD* pour afficher les statistiques par agent.",
-                            "Import WEMD* to view agent statistics."
+                            "Importez les détails EMD pour afficher les statistiques par agent.",
+                            "Import EMD details to view agent statistics."
                           )}
                         </td>
                       </tr>
@@ -3466,8 +4162,8 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                         {selectedEmdDetail.dataSource === "TKTDOCUMENT_DB"
                           ? "TktDocuments"
                           : selectedEmdDetail.dataSource === "MANUAL_WEMD"
-                          ? "W*EMD"
-                          : "WEMD* + TktDocuments"}
+                          ? pick("Import manuel", "Manual import")
+                          : pick("Import + Base TktDoc", "Import + TktDoc DB")}
                       </span>
                     )}
                   </div>
@@ -3631,6 +4327,142 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                       </div>
                     </div>
                   )}
+
+                  {/* Tariff Grid Audit Box */}
+                  {(() => {
+                    const drawerAudit = auditEmdAgainstTariffGrid(
+                      selectedEmdDetail,
+                      tariffRuleMap,
+                      xofRates,
+                      displayCurrency,
+                      ticketUsageIndex
+                    );
+                    const odLabel =
+                      drawerAudit.extracted.origin && drawerAudit.extracted.destination
+                        ? `${drawerAudit.extracted.origin} → ${drawerAudit.extracted.destination}`
+                        : drawerAudit.extracted.routeLabel;
+
+                    return (
+                      <div className="p-3 bg-white dark:bg-[#1F1209] rounded-xl border border-[#E6D7C3] dark:border-[#4C2812] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-sans font-bold text-[11px] text-[#4C2812] dark:text-[#F7BA42] inline-flex items-center gap-1.5">
+                            <ShieldAlert className="w-3.5 h-3.5 text-[#E89C1D]" />
+                            <span>{pick("Contrôle Grille Tarifaire", "Tariff Grid Check")}</span>
+                          </div>
+                          {drawerAudit.status === "MATCH" && (
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-sans font-bold text-[10px]">
+                              {pick("Conforme", "Match")}
+                            </span>
+                          )}
+                          {drawerAudit.status === "UNDERPAID" && (
+                            <span className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300 font-sans font-bold text-[10px]">
+                              {pick("Sous-payé", "Underpaid")}
+                            </span>
+                          )}
+                          {drawerAudit.status === "OVERPAID" && (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 font-sans font-bold text-[10px]">
+                              {pick("Surpayé", "Overpaid")}
+                            </span>
+                          )}
+                          {drawerAudit.status === "MISSING_RULE" && (
+                            <span className="px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 font-sans font-bold text-[10px]">
+                              {pick("Hors grille", "Not in Grid")}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2 text-[11px]">
+                          <div>
+                            <span className="text-[10px] font-sans text-[#6E472B] dark:text-[#DECAB1] block">
+                              {pick("Tronçon / RFISC / Qté", "Route / RFISC / Qty")}
+                            </span>
+                            <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                              {odLabel} · {drawerAudit.extracted.rfisc || "—"} × {drawerAudit.extracted.quantity}
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] font-sans text-[#6E472B] dark:text-[#DECAB1] block">
+                              {pick("Attendu grille", "Grid Expected")}
+                            </span>
+                            <span className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                              {drawerAudit.expectedTotalAmount !== null && drawerAudit.expectedCurrency
+                                ? `${formatCurrencyAmount(drawerAudit.expectedTotalAmount, drawerAudit.expectedCurrency, locale)} (${formatCurrencyAmount(drawerAudit.expectedUnitAmount, drawerAudit.expectedCurrency, locale)}/u)`
+                                : "—"}
+                            </span>
+                          </div>
+                        </div>
+
+                        {drawerAudit.varianceRuleCurrency !== null && drawerAudit.expectedCurrency && (
+                          <div className="flex items-center justify-between pt-1.5 border-t border-[#E6D7C3]/70 dark:border-[#4C2812]/70 text-[11px]">
+                            <span className="font-sans text-[#6E472B] dark:text-[#DECAB1]">
+                              {pick("Écart détecté :", "Detected variance:")}
+                            </span>
+                            <span
+                              className={`font-black ${
+                                drawerAudit.status === "UNDERPAID"
+                                  ? "text-rose-600 dark:text-rose-400"
+                                  : drawerAudit.status === "OVERPAID"
+                                  ? "text-amber-600 dark:text-amber-400"
+                                  : "text-emerald-600 dark:text-emerald-400"
+                              }`}
+                            >
+                              {drawerAudit.varianceRuleCurrency > 0 ? "+" : ""}
+                              {formatCurrencyAmount(
+                                drawerAudit.varianceRuleCurrency,
+                                drawerAudit.expectedCurrency,
+                                locale
+                              )}
+                              {drawerAudit.variancePct !== null && drawerAudit.status !== "MATCH"
+                                ? ` (${drawerAudit.variancePct > 0 ? "+" : ""}${drawerAudit.variancePct}%)`
+                                : ""}
+                            </span>
+                          </div>
+                        )}
+
+                        <div className="pt-1 flex justify-end">
+                          {drawerAudit.matchedRule ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleJumpToEditTariffRule(drawerAudit.matchedRule!.id)
+                              }
+                              className="px-2.5 py-1 rounded-lg bg-[#FDF4E3] dark:bg-[#28170C] hover:bg-[#F3E9D8] text-[#4C2812] dark:text-[#F7BA42] border border-[#E6D7C3] dark:border-[#5C351B] font-sans font-bold text-[10.5px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>{pick("Modifier ce tarif dans la grille", "Edit tariff in grid")}</span>
+                            </button>
+                          ) : drawerAudit.extracted.origin &&
+                            drawerAudit.extracted.destination &&
+                            drawerAudit.extracted.rfisc ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleJumpToCreateTariffRule({
+                                  origin: drawerAudit.extracted.origin,
+                                  destination: drawerAudit.extracted.destination,
+                                  via: drawerAudit.extracted.via,
+                                  rfisc: drawerAudit.extracted.rfisc,
+                                  unitAmount:
+                                    drawerAudit.reverseRuleHint?.unitAmount ??
+                                    drawerAudit.observedUnitAmount ??
+                                    undefined,
+                                  currency:
+                                    drawerAudit.reverseRuleHint?.currency ??
+                                    drawerAudit.observedUnitCurrency ??
+                                    "XOF",
+                                  notes: `Observé sur EMD ${drawerAudit.emdNumber}`,
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-sans font-bold text-[10.5px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>{pick("Ajouter ce tronçon à la grille", "Add route to grid")}</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -3782,7 +4614,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
               {/* WINCMD Command */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between font-sans font-bold text-[11px] text-[#6E472B] dark:text-[#DECAB1]">
-                  <span>{pick("Commande WINCMD Sabre :", "Sabre WINCMD Command:")}</span>
+                  <span>{pick("Requête de consultation :", "Lookup request:")}</span>
                   <button
                     type="button"
                     onClick={async () => {
@@ -3792,7 +4624,7 @@ export const EmdManagementModule: React.FC<EmdManagementModuleProps> = ({
                       await navigator.clipboard.writeText(cmd);
                       setFeedbackMessage({
                         type: "info",
-                        text: pick("Commande WINCMD copiée !", "WINCMD command copied!"),
+                        text: pick("Requête copiée !", "Request copied!"),
                       });
                     }}
                     className="text-[#4C2812] dark:text-[#F7BA42] hover:underline cursor-pointer inline-flex items-center gap-1 font-semibold"

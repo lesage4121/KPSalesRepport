@@ -5,7 +5,7 @@
 
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Menu, X } from "lucide-react";
+import { Menu, Search, X } from "lucide-react";
 import {
   Agents3DIcon,
   BagExcess3DIcon,
@@ -21,6 +21,7 @@ import {
 import { motion, AnimatePresence } from "motion/react";
 import { PageWrapper } from "../components/layout/PageWrapper";
 import { PageLoader } from "../components/ui/PageLoader";
+import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import type {
   ManifestFileMeta,
   ManifestPageTab,
@@ -68,6 +69,11 @@ const AgentsModule = lazy(() =>
     default: m.AgentsModule,
   }))
 );
+const GlobalQuickSearchModal = lazy(() =>
+  import("../components/ui/GlobalQuickSearchModal").then((m) => ({
+    default: m.GlobalQuickSearchModal,
+  }))
+);
 import {
   EmdDocumentDetail,
   FlightScheduleParseResult,
@@ -89,9 +95,11 @@ import {
   saveStoredScheduleData,
 } from "../utils/flightParser";
 import { aggregateManifestFlights } from "../utils/manifestParser";
+import { idbGetItem, idbSetItem } from "../utils/idbStorage";
 import {
   enrichScheduleResultWithStatusDetails,
   enrichScheduleSegmentsWithStatusDetails,
+  loadAllFlightStatusDetailsFromDb,
   loadStoredFlightStatusDetails,
   removeFlightStatusDetailById,
   saveStoredFlightStatusDetails,
@@ -163,6 +171,8 @@ const VALID_BI_LENSES: BiLens[] = [
   "NOSHOW",
 ];
 
+const EMPTY_ARCHIVE_FLIGHTS: ManifestFlight[] = [];
+
 export const FlightOperationsPage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -170,7 +180,7 @@ export const FlightOperationsPage: React.FC = () => {
 
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() => {
     try {
-      return window.localStorage.getItem(SIDEBAR_COLLAPSE_STORAGE_KEY) === "true";
+      return idbGetItem(SIDEBAR_COLLAPSE_STORAGE_KEY) === "true";
     } catch {
       return false;
     }
@@ -181,7 +191,7 @@ export const FlightOperationsPage: React.FC = () => {
     setIsSidebarCollapsed((prev) => {
       const next = !prev;
       try {
-        window.localStorage.setItem(SIDEBAR_COLLAPSE_STORAGE_KEY, String(next));
+        idbSetItem(SIDEBAR_COLLAPSE_STORAGE_KEY, String(next));
       } catch {
         // Ignore storage restrictions
       }
@@ -381,6 +391,7 @@ export const FlightOperationsPage: React.FC = () => {
   const [deletedScheduleFlightKeys, setDeletedScheduleFlightKeys] = useState<
     string[]
   >(() => loadDeletedScheduleFlightKeys());
+  const hasUserUpdatedFlightStatusRef = useRef<boolean>(false);
   const [isStorageHydrating, setIsStorageHydrating] = useState<boolean>(true);
 
   const mergeAllScheduleSegments = useCallback(
@@ -407,13 +418,9 @@ export const FlightOperationsPage: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    const yieldFrame = () =>
-      new Promise<void>((resolve) => {
-        window.setTimeout(resolve, 0);
-      });
 
     const hydrateStoredCachesAndDb = async () => {
-      // Wait for initial paint so the PageLoader displays before heavy JSON.parse work
+      // Wait for initial paint so the UI/PageLoader displays before heavy JSON.parse work
       await new Promise<void>((resolve) => {
         window.requestAnimationFrame(() => resolve());
       });
@@ -421,7 +428,6 @@ export const FlightOperationsPage: React.FC = () => {
 
       const localSched = loadStoredScheduleData();
       const localSegs = loadStoredScheduleSegments();
-      const localStatus = loadStoredFlightStatusDetails();
       if (!active) return;
 
       if (localSched && !hasUserSelectedScheduleRef.current) {
@@ -430,54 +436,53 @@ export const FlightOperationsPage: React.FC = () => {
       if (localSegs.length > 0) {
         setStoredScheduleSegments((prev) => (prev.length > 0 ? prev : localSegs));
       }
-      if (localStatus.length > 0) {
-        setFlightStatusDetails((prev) => (prev.length > 0 ? prev : localStatus));
-      }
-
-      await yieldFrame();
-      if (!active) return;
-      const localEmd = loadStoredEmdDetails();
-      if (active && Object.keys(localEmd).length > 0) {
-        setEmdDetailsMap((prev) =>
-          Object.keys(prev).length > 0 ? prev : localEmd
-        );
-      }
-
-      await yieldFrame();
-      if (!active) return;
-      const localBag = loadStoredBagDetails();
-      if (active && Object.keys(localBag).length > 0) {
-        setBagDetailsMap((prev) =>
-          Object.keys(prev).length > 0 ? prev : localBag
-        );
-      }
-
-      await yieldFrame();
-      if (!active) return;
-      const localTickets = loadStoredTicketDetails();
-      if (active && Object.keys(localTickets).length > 0) {
-        setTicketDetailsMap((prev) =>
-          Object.keys(prev).length > 0 ? prev : localTickets
-        );
-      }
 
       if (active) setIsStorageHydrating(false);
 
       try {
-        const records = await getAllSavedFlightSchedules();
+        const [records, dbStatusDetails] = await Promise.all([
+          getAllSavedFlightSchedules(),
+          loadAllFlightStatusDetailsFromDb(),
+        ]);
         if (!active) return;
+
+        if (!hasUserUpdatedFlightStatusRef.current) {
+          if (dbStatusDetails.length > 0) {
+            setFlightStatusDetails(dbStatusDetails);
+          } else {
+            const localStatus = loadStoredFlightStatusDetails();
+            if (localStatus.length > 0) {
+              setFlightStatusDetails((prev) => (prev.length > 0 ? prev : localStatus));
+            }
+          }
+        }
+
         setSavedSchedules(records);
         const mergedSegs = mergeAllScheduleSegments(records, localSegs);
         if (mergedSegs.length > 0) {
-          setStoredScheduleSegments(mergedSegs);
+          setStoredScheduleSegments((prev) =>
+            prev.length === mergedSegs.length && prev.length > 0 ? prev : mergedSegs
+          );
         }
         if (records.length > 0 && !hasUserSelectedScheduleRef.current) {
           const latestSchedule = records[0].data;
-          setScheduleData(latestSchedule);
-          saveStoredScheduleData(latestSchedule);
+          const isSameAsLocal =
+            localSched &&
+            localSched.date === latestSchedule.date &&
+            localSched.segments.length === latestSchedule.segments.length;
+          if (!isSameAsLocal) {
+            setScheduleData(latestSchedule);
+            saveStoredScheduleData(latestSchedule);
+          }
         }
       } catch {
-        // Ignore IndexedDB load errors
+        // Fallback to cached flight status details if IndexedDB read fails
+        if (active && !hasUserUpdatedFlightStatusRef.current) {
+          const localStatus = loadStoredFlightStatusDetails();
+          if (localStatus.length > 0) {
+            setFlightStatusDetails((prev) => (prev.length > 0 ? prev : localStatus));
+          }
+        }
       } finally {
         if (active) setIsInitialSchedulesLoading(false);
       }
@@ -719,8 +724,14 @@ export const FlightOperationsPage: React.FC = () => {
     setArchiveRefreshNonce((n) => n + 1);
   }, []);
 
+  const handleFlightStatusLoaded = useCallback((next: FlightStatusDetail[]) => {
+    hasUserUpdatedFlightStatusRef.current = true;
+    setFlightStatusDetails(next);
+  }, []);
+
   const handleUpsertFlightStatusDetail = useCallback(
     (updated: FlightStatusDetail) => {
+      hasUserUpdatedFlightStatusRef.current = true;
       setFlightStatusDetails((prev) => {
         const next = upsertFlightStatusDetail(prev, updated);
         saveStoredFlightStatusDetails(next);
@@ -731,6 +742,7 @@ export const FlightOperationsPage: React.FC = () => {
   );
 
   const handleRemoveManualFlightStatusDetail = useCallback((id: string) => {
+    hasUserUpdatedFlightStatusRef.current = true;
     setFlightStatusDetails((prev) => {
       const next = removeFlightStatusDetailById(prev, id);
       saveStoredFlightStatusDetails(next);
@@ -738,11 +750,38 @@ export const FlightOperationsPage: React.FC = () => {
     });
   }, []);
 
+  const hasLoadedEmdRef = useRef<boolean>(false);
+  const hasLoadedBagRef = useRef<boolean>(false);
+  const hasLoadedTicketRef = useRef<boolean>(false);
+
+  const needsEmdData =
+    activeTab === "emd-management" ||
+    activeTab === "bag-excess" ||
+    activeTab === "ticket-revenue" ||
+    activeTab === "analytics" ||
+    renderedTab === "emd-management" ||
+    renderedTab === "bag-excess" ||
+    renderedTab === "ticket-revenue" ||
+    renderedTab === "analytics";
+  const needsBagData = activeTab === "bag-excess" || renderedTab === "bag-excess";
+  const needsTicketData =
+    activeTab === "ticket-revenue" || renderedTab === "ticket-revenue";
+
   const [emdDetailsMap, setEmdDetailsMap] = useState<
     Record<string, EmdDocumentDetail>
   >({});
 
+  useEffect(() => {
+    if (!needsEmdData || hasLoadedEmdRef.current) return;
+    hasLoadedEmdRef.current = true;
+    const localEmd = loadStoredEmdDetails();
+    if (Object.keys(localEmd).length > 0) {
+      setEmdDetailsMap((prev) => (Object.keys(prev).length > 0 ? prev : localEmd));
+    }
+  }, [needsEmdData]);
+
   const handleImportEmdDetails = useCallback((emds: EmdDocumentDetail[]) => {
+    hasLoadedEmdRef.current = true;
     setEmdDetailsMap((prev) => {
       const next = upsertEmdDetails(prev, emds);
       saveStoredEmdDetails(next);
@@ -751,6 +790,7 @@ export const FlightOperationsPage: React.FC = () => {
   }, []);
 
   const handleClearEmdDetails = useCallback(() => {
+    hasLoadedEmdRef.current = true;
     clearStoredEmdDetails();
     setEmdDetailsMap({});
   }, []);
@@ -759,8 +799,18 @@ export const FlightOperationsPage: React.FC = () => {
     Record<string, PnrBagCheckinRecord>
   >({});
 
+  useEffect(() => {
+    if (!needsBagData || hasLoadedBagRef.current) return;
+    hasLoadedBagRef.current = true;
+    const localBag = loadStoredBagDetails();
+    if (Object.keys(localBag).length > 0) {
+      setBagDetailsMap((prev) => (Object.keys(prev).length > 0 ? prev : localBag));
+    }
+  }, [needsBagData]);
+
   const handleImportBagDetails = useCallback(
     (records: PnrBagCheckinRecord[]) => {
+      hasLoadedBagRef.current = true;
       setBagDetailsMap((prev) => {
         const next = upsertBagDetails(prev, records);
         saveStoredBagDetails(next);
@@ -771,6 +821,7 @@ export const FlightOperationsPage: React.FC = () => {
   );
 
   const handleClearBagDetails = useCallback(() => {
+    hasLoadedBagRef.current = true;
     clearStoredBagDetails();
     setBagDetailsMap({});
   }, []);
@@ -779,7 +830,19 @@ export const FlightOperationsPage: React.FC = () => {
     Record<string, TicketVcrDetail>
   >({});
 
+  useEffect(() => {
+    if (!needsTicketData || hasLoadedTicketRef.current) return;
+    hasLoadedTicketRef.current = true;
+    const localTickets = loadStoredTicketDetails();
+    if (Object.keys(localTickets).length > 0) {
+      setTicketDetailsMap((prev) =>
+        Object.keys(prev).length > 0 ? prev : localTickets
+      );
+    }
+  }, [needsTicketData]);
+
   const handleImportTicketDetails = useCallback((tickets: TicketVcrDetail[]) => {
+    hasLoadedTicketRef.current = true;
     setTicketDetailsMap((prev) => {
       const next = upsertTicketDetails(prev, tickets);
       saveStoredTicketDetails(next);
@@ -788,6 +851,7 @@ export const FlightOperationsPage: React.FC = () => {
   }, []);
 
   const handleClearTicketDetails = useCallback(() => {
+    hasLoadedTicketRef.current = true;
     clearStoredTicketDetails();
     setTicketDetailsMap({});
   }, []);
@@ -797,10 +861,10 @@ export const FlightOperationsPage: React.FC = () => {
     const scheduledFlightKeys = new Set<string>();
     const deletedKeys = new Set<string>(deletedScheduleFlightKeys);
 
-    const activeDate = enrichedScheduleData?.date
-      ? normalizeDcsScheduleDate(enrichedScheduleData.date)
+    const activeDate = scheduleData?.date
+      ? normalizeDcsScheduleDate(scheduleData.date)
       : "";
-    if (activeDate && enrichedScheduleData && enrichedScheduleData.segments.length > 0) {
+    if (activeDate && scheduleData && scheduleData.segments.length > 0) {
       scheduleDates.add(activeDate);
     }
     for (const rec of savedSchedules) {
@@ -809,15 +873,15 @@ export const FlightOperationsPage: React.FC = () => {
         if (dk) scheduleDates.add(dk);
       }
     }
-    for (const s of enrichedStoredSegments) {
+    for (const s of storedScheduleSegments) {
       const dk = normalizeDcsScheduleDate(s.date);
       if (dk) scheduleDates.add(dk);
       scheduledFlightKeys.add(
         buildScheduleFlightMatchKey(s.flightNumber, s.date, s.origin)
       );
     }
-    if (enrichedScheduleData) {
-      for (const s of enrichedScheduleData.segments) {
+    if (scheduleData) {
+      for (const s of scheduleData.segments) {
         const dk = normalizeDcsScheduleDate(s.date);
         if (dk) scheduleDates.add(dk);
         scheduledFlightKeys.add(
@@ -827,7 +891,7 @@ export const FlightOperationsPage: React.FC = () => {
     }
 
     return { scheduleDates, scheduledFlightKeys, deletedKeys };
-  }, [deletedScheduleFlightKeys, enrichedScheduleData, enrichedStoredSegments, savedSchedules]);
+  }, [deletedScheduleFlightKeys, scheduleData, storedScheduleSegments, savedSchedules]);
 
   const isManifestFlightAllowedBySchedule = useCallback(
     (fl: ManifestFlight, fallbackDate?: string) => {
@@ -903,18 +967,42 @@ export const FlightOperationsPage: React.FC = () => {
 
   const { enrichedMap: enrichedEmdDetailsMap } = useTktDocumentsEmdMap(
     emdDetailsMap,
-    allArchiveFlights
+    needsEmdData ? allArchiveFlights : EMPTY_ARCHIVE_FLIGHTS
   );
 
   const {
     enrichedMap: enrichedTicketDetailsMap,
     isLoading: isLoadingTicketDetails,
-  } = useTktDocumentsTicketMap(ticketDetailsMap, allArchiveFlights);
+  } = useTktDocumentsTicketMap(
+    ticketDetailsMap,
+    needsTicketData ? allArchiveFlights : EMPTY_ARCHIVE_FLIGHTS
+  );
+
+  const [isQuickSearchOpen, setIsQuickSearchOpen] = useState(false);
+
+  useEffect(() => {
+    const handleShortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setIsQuickSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, []);
 
   const handleOpenAnalytics = useCallback(
     (flightNumber?: string) => {
       setAnalyticsFlightNumber(flightNumber || "");
       setActiveTab("analytics");
+    },
+    [setActiveTab]
+  );
+
+  const handleOpenManifestFlight = useCallback(
+    (flightId: string) => {
+      setRequestedManifestFlightId(flightId);
+      setActiveTab("manifest");
     },
     [setActiveTab]
   );
@@ -969,7 +1057,7 @@ export const FlightOperationsPage: React.FC = () => {
       {
         id: "bag-excess",
         label: "Bags",
-        subtitle: pick("Audit Bagages & Excédents (PTR*PNR*BT)", "Baggage & Excess Audit (PTR*PNR*BT)"),
+        subtitle: pick("Audit Bagages & Excédents", "Baggage & Excess Audit"),
         renderIcon: (isActive) => (
           <BagExcess3DIcon active={isActive} className="w-8 h-8 shrink-0" />
         ),
@@ -977,7 +1065,7 @@ export const FlightOperationsPage: React.FC = () => {
       {
         id: "ticket-revenue",
         label: "Ticket & Revenu",
-        subtitle: pick("Revenus Billets VCR* & Taxes", "Ticket VCR* Revenue & Taxes"),
+        subtitle: pick("Revenus Billets & Taxes", "Ticket Revenue & Taxes"),
         renderIcon: (isActive) => (
           <TicketRevenue3DIcon active={isActive} className="w-8 h-8 shrink-0" />
         ),
@@ -1162,6 +1250,20 @@ export const FlightOperationsPage: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsQuickSearchOpen(true)}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#FAF7F2] dark:bg-[#2A180D] hover:bg-[#F3E9D8] dark:hover:bg-[#3A2212] border border-[#E6D7C3] dark:border-[#5C351B] text-[#6E472B] dark:text-[#DECAB1] text-xs font-semibold transition cursor-pointer"
+                title={pick("Recherche rapide (Ctrl+K)", "Quick search (Ctrl+K)")}
+              >
+                <Search className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#F7BA42]" />
+                <span className="hidden sm:inline">
+                  {pick("Rechercher...", "Search...")}
+                </span>
+                <kbd className="hidden md:inline-flex items-center px-1.5 py-0.5 rounded bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] text-[10px] font-mono text-[#8C5214] dark:text-[#F7BA42]">
+                  Ctrl K
+                </kbd>
+              </button>
               <ThemeToggleButton />
               <LanguageToggleButton />
             </div>
@@ -1189,18 +1291,32 @@ export const FlightOperationsPage: React.FC = () => {
               !(activeTab === "schedule"
                 ? isInitialSchedulesLoading
                 : isInitialArchiveLoading) && (
-                <Suspense
-                  fallback={
-                    <PageLoader
-                      variant="fullscreen"
-                      className={isSidebarCollapsed ? "md:left-[68px]" : "md:left-56"}
-                      label={pick(
-                        `Chargement de ${activeNavMeta.label}...`,
-                        `Loading ${activeNavMeta.label}...`
-                      )}
-                    />
-                  }
+                <ErrorBoundary
+                  key={renderedTab}
+                  title={pick(
+                    `Erreur lors du chargement de ${activeNavMeta.label}`,
+                    `Failed to load ${activeNavMeta.label}`
+                  )}
+                  description={pick(
+                    "Une erreur est survenue pendant l'affichage de cette section. Vous pouvez réessayer sans perdre vos données.",
+                    "An unexpected error occurred while rendering this section. You can retry without losing your data."
+                  )}
+                  retryLabel={pick("Réessayer", "Retry")}
+                  resetLabel={pick("Retour au tableau de bord", "Back to dashboard")}
+                  onReset={() => setActiveTab("analytics")}
                 >
+                  <Suspense
+                    fallback={
+                      <PageLoader
+                        variant="fullscreen"
+                        className={isSidebarCollapsed ? "md:left-[68px]" : "md:left-56"}
+                        label={pick(
+                          `Chargement de ${activeNavMeta.label}...`,
+                          `Loading ${activeNavMeta.label}...`
+                        )}
+                      />
+                    }
+                  >
                   <motion.div
                     key={renderedTab}
                     initial={{ opacity: 0.96, y: 4 }}
@@ -1225,7 +1341,7 @@ export const FlightOperationsPage: React.FC = () => {
                         scheduleData={enrichedScheduleData}
                         onScheduleLoaded={handleScheduleLoaded}
                         flightStatusDetails={flightStatusDetails}
-                        onFlightStatusLoaded={setFlightStatusDetails}
+                        onFlightStatusLoaded={handleFlightStatusLoaded}
                         onUpsertFlightStatusDetail={handleUpsertFlightStatusDetail}
                         onRemoveManualFlightStatusDetail={handleRemoveManualFlightStatusDetail}
                         savedSchedules={savedSchedules}
@@ -1301,6 +1417,7 @@ export const FlightOperationsPage: React.FC = () => {
                     )}
                   </motion.div>
                 </Suspense>
+                </ErrorBoundary>
               )}
           </div>
         </div>
@@ -1324,6 +1441,19 @@ export const FlightOperationsPage: React.FC = () => {
           </div>
         </div>
       </footer>
+
+      {isQuickSearchOpen && (
+        <Suspense fallback={null}>
+          <GlobalQuickSearchModal
+            isOpen={isQuickSearchOpen}
+            onClose={() => setIsQuickSearchOpen(false)}
+            flights={allArchiveFlights}
+            onNavigateTab={setActiveTab}
+            onOpenManifestFlight={handleOpenManifestFlight}
+            onOpenAnalyticsFlight={handleOpenAnalytics}
+          />
+        </Suspense>
+      )}
     </PageWrapper>
   );
 };

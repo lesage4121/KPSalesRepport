@@ -10,8 +10,12 @@ import {
   FlightStatusLeg,
 } from "../types";
 import { downloadAnsiFile, formatFlightTime } from "./flightParser";
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
 
 const FLIGHT_STATUS_STORAGE_KEY = "kp_flight_status_details_v1";
+const FLIGHT_STATUS_DB_NAME = "kp_flight_status_db";
+const FLIGHT_STATUS_DB_VERSION = 1;
+const FLIGHT_STATUS_STORE_NAME = "flight_status_details";
 
 export function normalizeStatusFlightNumber(flightNumber: string): string {
   const cleaned = (flightNumber || "").trim().toUpperCase().replace(/^KP\s*/i, "");
@@ -366,10 +370,31 @@ export function mergeFlightStatusDetails(
   return Array.from(byId.values());
 }
 
-export function loadStoredFlightStatusDetails(): FlightStatusDetail[] {
+function openFlightStatusDb(): Promise<IDBDatabase> {
+  if (typeof window === "undefined" || !("indexedDB" in window)) {
+    return Promise.reject(new Error("IndexedDB non disponible."));
+  }
+  return new Promise((resolve, reject) => {
+    const req = window.indexedDB.open(
+      FLIGHT_STATUS_DB_NAME,
+      FLIGHT_STATUS_DB_VERSION
+    );
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(FLIGHT_STATUS_STORE_NAME)) {
+        db.createObjectStore(FLIGHT_STATUS_STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () =>
+      reject(req.error || new Error("Impossible d'ouvrir kp_flight_status_db."));
+  });
+}
+
+function readLegacyLocalFlightStatusDetails(): FlightStatusDetail[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(FLIGHT_STATUS_STORAGE_KEY);
+    const raw = idbGetItem(FLIGHT_STATUS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as FlightStatusDetail[];
     return Array.isArray(parsed) ? parsed : [];
@@ -378,13 +403,97 @@ export function loadStoredFlightStatusDetails(): FlightStatusDetail[] {
   }
 }
 
-export function saveStoredFlightStatusDetails(details: FlightStatusDetail[]): void {
+function clearLegacyLocalFlightStatusDetails(): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(FLIGHT_STATUS_STORAGE_KEY, JSON.stringify(details));
+    idbRemoveItem(FLIGHT_STATUS_STORAGE_KEY);
   } catch {
-    // Ignore storage quota issues
+    // Ignore storage errors
   }
+}
+
+export function loadStoredFlightStatusDetails(): FlightStatusDetail[] {
+  return readLegacyLocalFlightStatusDetails();
+}
+
+export async function loadAllFlightStatusDetailsFromDb(): Promise<
+  FlightStatusDetail[]
+> {
+  const legacy = readLegacyLocalFlightStatusDetails();
+  try {
+    const db = await openFlightStatusDb();
+    const rows = await new Promise<FlightStatusDetail[]>((resolve, reject) => {
+      const tx = db.transaction(FLIGHT_STATUS_STORE_NAME, "readonly");
+      const req = tx.objectStore(FLIGHT_STATUS_STORE_NAME).getAll();
+      req.onsuccess = () => {
+        db.close();
+        resolve(Array.isArray(req.result) ? (req.result as FlightStatusDetail[]) : []);
+      };
+      req.onerror = () => {
+        db.close();
+        reject(req.error || new Error("Erreur lecture details de vols."));
+      };
+    });
+
+    if (rows.length > 0) {
+      if (legacy.length > 0) {
+        clearLegacyLocalFlightStatusDetails();
+      }
+      return rows;
+    }
+
+    if (legacy.length > 0) {
+      await saveFlightStatusDetailsToDb(legacy);
+      return legacy;
+    }
+
+    return [];
+  } catch {
+    return legacy;
+  }
+}
+
+export async function saveFlightStatusDetailsToDb(
+  details: FlightStatusDetail[]
+): Promise<void> {
+  try {
+    const db = await openFlightStatusDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(FLIGHT_STATUS_STORE_NAME, "readwrite");
+      const store = tx.objectStore(FLIGHT_STATUS_STORE_NAME);
+      store.clear();
+      for (const item of details) {
+        if (item && item.id) {
+          store.put(item);
+        }
+      }
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error || new Error("Erreur sauvegarde details de vols."));
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error("Sauvegarde details de vols interrompue."));
+      };
+    });
+    clearLegacyLocalFlightStatusDetails();
+  } catch {
+    // Keep fallback copy inside central IndexedDB store
+    try {
+      idbSetItem(FLIGHT_STATUS_STORAGE_KEY, JSON.stringify(details));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function saveStoredFlightStatusDetails(details: FlightStatusDetail[]): void {
+  if (typeof window === "undefined") return;
+  void saveFlightStatusDetailsToDb(details);
 }
 
 export type FlightStatusMatchLevel = "EXACT" | "NONE";

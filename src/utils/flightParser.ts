@@ -6,6 +6,7 @@
 import * as XLSX from "xlsx";
 import { FlightSegment, FlightScheduleParseResult } from "../types";
 import { compareChronologicalPointsUtc } from "./airportTimezones";
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
 
 /**
  * Format raw 4-digit military time (e.g. 1415) into HH:MM (14:15)
@@ -847,7 +848,7 @@ function normScheduleDateKey(rawDate: string): string {
 
 export function loadStoredScheduleData(): FlightScheduleParseResult | null {
   try {
-    const raw = localStorage.getItem(SCHEDULE_STORAGE_KEY);
+    const raw = idbGetItem(SCHEDULE_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as FlightScheduleParseResult;
     if (!parsed || !Array.isArray(parsed.segments) || parsed.segments.length === 0) {
@@ -861,7 +862,7 @@ export function loadStoredScheduleData(): FlightScheduleParseResult | null {
 
 export function loadStoredScheduleSegments(): FlightSegment[] {
   try {
-    const rawHist = localStorage.getItem(SCHEDULE_HISTORY_STORAGE_KEY);
+    const rawHist = idbGetItem(SCHEDULE_HISTORY_STORAGE_KEY);
     if (rawHist) {
       const record = JSON.parse(rawHist) as Record<string, FlightSegment[]>;
       if (record && typeof record === "object") {
@@ -884,17 +885,17 @@ export function saveStoredScheduleData(
 ): FlightSegment[] {
   try {
     if (!data) {
-      localStorage.removeItem(SCHEDULE_STORAGE_KEY);
+      idbRemoveItem(SCHEDULE_STORAGE_KEY);
       return loadStoredScheduleSegments();
     }
     if (!Array.isArray(data.segments) || data.segments.length === 0) {
       return loadStoredScheduleSegments();
     }
-    localStorage.setItem(SCHEDULE_STORAGE_KEY, JSON.stringify(data));
+    idbSetItem(SCHEDULE_STORAGE_KEY, JSON.stringify(data));
     const dateKey = normScheduleDateKey(data.date);
     let history: Record<string, FlightSegment[]> = {};
     try {
-      const rawHist = localStorage.getItem(SCHEDULE_HISTORY_STORAGE_KEY);
+      const rawHist = idbGetItem(SCHEDULE_HISTORY_STORAGE_KEY);
       if (rawHist) {
         const parsedHist = JSON.parse(rawHist) as Record<string, FlightSegment[]>;
         if (parsedHist && typeof parsedHist === "object") history = parsedHist;
@@ -904,7 +905,7 @@ export function saveStoredScheduleData(
     }
     if (dateKey && Array.isArray(data.segments) && data.segments.length > 0) {
       history[dateKey] = data.segments;
-      localStorage.setItem(SCHEDULE_HISTORY_STORAGE_KEY, JSON.stringify(history));
+      idbSetItem(SCHEDULE_HISTORY_STORAGE_KEY, JSON.stringify(history));
     }
     const all: FlightSegment[] = [];
     for (const segs of Object.values(history)) {
@@ -963,7 +964,7 @@ export function buildScheduleFlightMatchKey(
 
 export function loadDeletedScheduleFlightKeys(): string[] {
   try {
-    const raw = localStorage.getItem(DELETED_SCHEDULE_FLIGHTS_KEY);
+    const raw = idbGetItem(DELETED_SCHEDULE_FLIGHTS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -975,7 +976,7 @@ export function loadDeletedScheduleFlightKeys(): string[] {
 
 export function saveDeletedScheduleFlightKeys(keys: string[]): void {
   try {
-    localStorage.setItem(DELETED_SCHEDULE_FLIGHTS_KEY, JSON.stringify(Array.from(new Set(keys))));
+    idbSetItem(DELETED_SCHEDULE_FLIGHTS_KEY, JSON.stringify(Array.from(new Set(keys))));
   } catch {
     // Ignore storage errors
   }

@@ -202,8 +202,8 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
       if (parsed.length === 0) {
         setUploadError(
           pick(
-            "Aucun bloc WEMD* valide détecté dans ce fichier.",
-            "No valid WEMD* blocks detected in this file."
+            "Aucun détail EMD valide détecté dans ce fichier.",
+            "No valid EMD details detected in this file."
           )
         );
       } else {
@@ -211,7 +211,7 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
       }
     } catch {
       setUploadError(
-        pick("Erreur de lecture du fichier WEMD*.", "Failed to read WEMD* file.")
+        pick("Erreur de lecture du fichier EMD.", "Failed to read EMD file.")
       );
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -237,6 +237,21 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
         pieces32kg: s.pieces32kg,
         pieces23kg: s.pieces23kg,
       })),
+    [data.byStation]
+  );
+
+  const stationEmdCountData = useMemo(
+    () =>
+      [...data.byStation]
+        .sort((a, b) => b.emdCount - a.emdCount || b.totalTarget - a.totalTarget)
+        .map((s) => ({
+          station: s.station,
+          emds: s.emdCount,
+          totalTarget: s.totalTarget,
+          pieces32kg: s.pieces32kg,
+          pieces23kg: s.pieces23kg,
+          upgradesCount: s.upgradesCount,
+        })),
     [data.byStation]
   );
 
@@ -447,6 +462,197 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
           )}
         </ExpandableChartCard>
       </div>
+
+      {/* 2b. Stations Ranked by Number of Issued EMDs */}
+      <ExpandableChartCard
+        variant="slate"
+        icon={<Award className="w-4 h-4 text-amber-500" />}
+        title={pick(
+          "Classement des Stations par Nombre d'EMDs Émis",
+          "Stations Ranked by Issued EMDs"
+        )}
+        expandLabel={pick("Agrandir", "Expand")}
+        closeLabel={pick("Fermer", "Close")}
+        headerRight={
+          filters.station !== "ALL" ? (
+            <button
+              type="button"
+              onClick={() => setFilters((p) => ({ ...p, station: "ALL" }))}
+              className="text-[11px] font-semibold text-indigo-600 dark:text-amber-400 hover:underline cursor-pointer shrink-0"
+            >
+              {filters.station} ✕
+            </button>
+          ) : undefined
+        }
+        expandedDetails={
+          stationEmdCountData.length > 0 ? (
+            <div className="space-y-3">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                {pick(
+                  "Classement complet par volume d'EMDs émis",
+                  "Full ranking by issued EMD volume"
+                )}{" "}
+                ({stationEmdCountData.length})
+              </div>
+              <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-200/80 dark:border-slate-700/80">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 text-[10px] uppercase font-bold text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-2 px-3 w-10">#</th>
+                      <th className="py-2 px-3">Station</th>
+                      <th className="py-2 px-3 text-right">{pick("EMDs Émis", "Issued EMDs")}</th>
+                      <th className="py-2 px-3 text-right">%</th>
+                      <th className="py-2 px-3 text-right">32kg</th>
+                      <th className="py-2 px-3 text-right">23kg</th>
+                      <th className="py-2 px-3 text-right">Upg</th>
+                      <th className="py-2 px-3 text-right">Total {displayCurrency}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800 font-mono tabular-nums">
+                    {stationEmdCountData.map((row, idx) => {
+                      const share =
+                        data.kpis.totalEmds > 0
+                          ? ((row.emds / data.kpis.totalEmds) * 100).toFixed(1)
+                          : "0.0";
+                      return (
+                        <tr
+                          key={row.station}
+                          className="hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                        >
+                          <td className="py-1.5 px-3 font-bold text-slate-500">
+                            {idx + 1}
+                          </td>
+                          <td className="py-1.5 px-3 font-bold text-slate-900 dark:text-slate-100">
+                            {row.station}
+                          </td>
+                          <td className="py-1.5 px-3 text-right font-bold text-amber-600 dark:text-amber-400">
+                            {row.emds.toLocaleString(locale)}
+                          </td>
+                          <td className="py-1.5 px-3 text-right text-slate-500">
+                            {share}%
+                          </td>
+                          <td className="py-1.5 px-3 text-right">{row.pieces32kg}</td>
+                          <td className="py-1.5 px-3 text-right">{row.pieces23kg}</td>
+                          <td className="py-1.5 px-3 text-right">{row.upgradesCount}</td>
+                          <td className="py-1.5 px-3 text-right text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                            {formatCurrencyAmount(row.totalTarget, displayCurrency, locale)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : undefined
+        }
+      >
+        {(isExpanded) => {
+          const cntData = isExpanded
+            ? stationEmdCountData
+            : stationEmdCountData.slice(0, 15);
+          return cntData.length === 0 ? (
+            <div className="h-56 flex items-center justify-center text-xs text-slate-400 dark:text-slate-500">
+              {pick(
+                "Aucun EMD émis disponible pour cette sélection.",
+                "No issued EMDs available for this selection."
+              )}
+            </div>
+          ) : (
+            <div className={isExpanded ? "h-full w-full" : "h-60 w-full"}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={cntData}
+                  margin={{
+                    top: 14,
+                    right: 16,
+                    left: 2,
+                    bottom: cntData.length > 10 ? 22 : 0,
+                  }}
+                >
+                  <defs>
+                    <linearGradient id="grad3dEmdStationCount" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#FBBF24" />
+                      <stop offset="100%" stopColor="#D97706" />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid
+                    strokeDasharray="3 3"
+                    stroke={gridStroke}
+                    vertical={false}
+                  />
+                  <XAxis
+                    dataKey="station"
+                    interval={isExpanded || cntData.length <= 16 ? 0 : "preserveStartEnd"}
+                    angle={cntData.length > 10 ? -35 : 0}
+                    textAnchor={cntData.length > 10 ? "end" : "middle"}
+                    tick={{
+                      fill: axisTickColor,
+                      fontSize: isExpanded ? 11 : cntData.length > 12 ? 9.5 : 11,
+                      fontFamily: "monospace",
+                      fontWeight: 700,
+                    }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tick={{
+                      fill: axisTickColor,
+                      fontSize: 11,
+                      fontFamily: "monospace",
+                    }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={tooltipStyle}
+                    formatter={(value) => {
+                      const num = parseTooltipNum(value);
+                      return [
+                        `${Number.isFinite(num) ? num.toLocaleString(locale) : 0} EMD`,
+                        pick("EMDs émis", "Issued EMDs"),
+                      ];
+                    }}
+                    labelFormatter={(label, payload) => {
+                      const row = payload?.[0]?.payload as
+                        | (typeof stationEmdCountData)[number]
+                        | undefined;
+                      if (!row) return String(label ?? "");
+                      return `${label} · 32kg:${row.pieces32kg} / 23kg:${row.pieces23kg} · ${formatCurrencyAmount(row.totalTarget, displayCurrency, locale)}`;
+                    }}
+                  />
+                  <Bar
+                    dataKey="emds"
+                    name={pick("EMDs Émis", "Issued EMDs")}
+                    fill="#F59E0B"
+                    maxBarSize={isExpanded ? 40 : 32}
+                    className="cursor-pointer"
+                    onClick={(barData) => {
+                      const st = (barData as unknown as { station?: string })?.station;
+                      if (st) {
+                        setFilters((p) => ({
+                          ...p,
+                          station: p.station === st ? "ALL" : st,
+                        }));
+                      }
+                    }}
+                    shape={(props: unknown) => (
+                      <IsometricBar3DShape
+                        {...(props as Bar3DProps)}
+                        gradId="grad3dEmdStationCount"
+                        sideColor="#92400E"
+                        topColor="#FDE68A"
+                        showShadow
+                      />
+                    )}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          );
+        }}
+      </ExpandableChartCard>
 
       {/* 3. Daily EMD Revenue Evolution (3D Isometric Bars + Trend Line) */}
       <ExpandableChartCard
@@ -831,7 +1037,7 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
 
             <label className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer">
               <Upload className="w-3.5 h-3.5" />
-              <span>{pick("Importer WEMD*", "Import WEMD*")}</span>
+              <span>{pick("Importer EMD", "Import EMD")}</span>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -998,7 +1204,7 @@ export const EmdAnalyticsModule: React.FC<EmdAnalyticsModuleProps> = ({
           </div>
           <label className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer">
             <Upload className="w-3.5 h-3.5" />
-            <span>{pick("Importer WEMD* (.txt)", "Import WEMD* (.txt)")}</span>
+            <span>{pick("Importer détails EMD (.txt)", "Import EMD details (.txt)")}</span>
             <input
               type="file"
               multiple

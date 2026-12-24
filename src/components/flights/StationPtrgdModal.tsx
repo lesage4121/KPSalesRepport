@@ -330,8 +330,8 @@ export const StationPtrgdModal: React.FC<StationPtrgdModalProps> = ({
                 <div>
                   <h3 className="text-lg font-bold text-[#321B0A] dark:text-[#FAF7F2] leading-snug">
                     {pick(
-                      "Extraction des Vols par Station (PTRGD*)",
-                      "Station Flight Extraction (PTRGD*)"
+                      "Extraction des Vols par Station",
+                      "Station Flight Extraction"
                     )}
                   </h3>
                   <p className="text-xs text-[#6E472B] dark:text-[#DECAB1] mt-0.5">
@@ -359,7 +359,7 @@ export const StationPtrgdModal: React.FC<StationPtrgdModalProps> = ({
                     }`}
                   >
                     <Terminal className="w-3.5 h-3.5" />
-                    <span>{pick("Commandes WINCMD", "WINCMD Commands")}</span>
+                    <span>{pick("Requêtes stations", "Station requests")}</span>
                   </button>
                   <button
                     type="button"

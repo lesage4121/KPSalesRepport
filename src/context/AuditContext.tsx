@@ -7,6 +7,7 @@ import React, { createContext, useContext, useState, useMemo, useEffect, ReactNo
 import { parseRawReports, computeAuditSummary, STATION_DB } from "../parser";
 import { StationReport, AuditSummary } from "../types";
 import { FilterState } from "../components/InteractiveFilters";
+import { idbGetItem, idbSetItem } from "../utils/idbStorage";
 
 interface AuditContextType {
   rawText: string;
@@ -33,10 +34,10 @@ const STORAGE_KEYS = {
 const AuditContext = createContext<AuditContextType | undefined>(undefined);
 
 export const AuditProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  // Initialize state from localStorage
+  // Initialize state from IndexedDB
   const getInitialRawText = () => {
     try {
-      const saved = localStorage.getItem(STORAGE_KEYS.RAW_TEXT);
+      const saved = idbGetItem(STORAGE_KEYS.RAW_TEXT);
       return saved !== null ? saved : "";
     } catch {
       return "";
@@ -55,7 +56,7 @@ export const AuditProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       hasErrorsOnly: false
     };
     try {
-      const saved = localStorage.getItem(STORAGE_KEYS.FILTERS);
+      const saved = idbGetItem(STORAGE_KEYS.FILTERS);
       if (!saved) return defaultFilters;
       return { ...defaultFilters, ...JSON.parse(saved) };
     } catch {
@@ -79,11 +80,11 @@ export const AuditProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
   // Persistence Effect
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.RAW_TEXT, rawText);
+    idbSetItem(STORAGE_KEYS.RAW_TEXT, rawText);
   }, [rawText]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.FILTERS, JSON.stringify(filters));
+    idbSetItem(STORAGE_KEYS.FILTERS, JSON.stringify(filters));
   }, [filters]);
 
   const reports = useMemo(() => {

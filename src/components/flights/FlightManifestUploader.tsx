@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Upload,
   RotateCcw,
@@ -98,11 +98,8 @@ import {
   loadStoredEmdDetails,
 } from "../../utils/emdAudit";
 import { useTktDocumentsEmdMap } from "../../utils/useTktDocumentsEmdMap";
-import { ManifestFlightDetailView } from "./ManifestFlightDetailView";
-import { MultiFlightPassengersView } from "./MultiFlightPassengersView";
-import { ManifestAuditView } from "./ManifestAuditView";
-import { ManifestReconciliationView } from "./ManifestReconciliationView";
-import { HubConnectionsModule } from "./HubConnectionsModule";
+import { ErrorBoundary } from "../ui/ErrorBoundary";
+import { PageLoader } from "../ui/PageLoader";
 import { CollapsiblePanel } from "./CollapsiblePanel";
 import { FilterOptionField } from "./FilterOptionField";
 import { useLanguage } from "../../context/LanguageContext";
@@ -114,6 +111,34 @@ import {
   matchesAirlineConnectionFilter,
   summarizePassengerConnections,
 } from "../../utils/codeshareMapping";
+
+const ManifestFlightDetailView = lazy(() =>
+  import("./ManifestFlightDetailView").then((m) => ({
+    default: m.ManifestFlightDetailView,
+  }))
+);
+const MultiFlightPassengersView = lazy(() =>
+  import("./MultiFlightPassengersView").then((m) => ({
+    default: m.MultiFlightPassengersView,
+  }))
+);
+const ManifestAuditView = lazy(() =>
+  import("./ManifestAuditView").then((m) => ({
+    default: m.ManifestAuditView,
+  }))
+);
+const ManifestReconciliationView = lazy(() =>
+  import("./ManifestReconciliationView").then((m) => ({
+    default: m.ManifestReconciliationView,
+  }))
+);
+const HubConnectionsModule = lazy(() =>
+  import("./HubConnectionsModule").then((m) => ({
+    default: m.HubConnectionsModule,
+  }))
+);
+
+const EMPTY_MANIFEST_FLIGHTS: ManifestFlight[] = [];
 
 export interface ManifestFileMeta {
   name: string;
@@ -287,10 +312,29 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     useState<string>("");
 
   const activeSubPage = controlledActiveSubPage ?? internalSubPage;
+  const [renderedSubPage, setRenderedSubPage] =
+    useState<ManifestPageTab>(activeSubPage);
   const selectedFlightId =
     controlledSelectedFlightId !== undefined
       ? controlledSelectedFlightId
       : internalSelectedFlightId;
+
+  useEffect(() => {
+    if (renderedSubPage === activeSubPage) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        setRenderedSubPage(activeSubPage);
+      });
+    });
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
+  }, [activeSubPage, renderedSubPage]);
+
+  const isSubPageTransitioning = renderedSubPage !== activeSubPage;
 
   const setActiveSubPage = (
     nextSub: ManifestPageTab,
@@ -370,21 +414,65 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     scope: "SINGLE" | "ALL";
     flight: ManifestFlight | null;
   }>({ isOpen: false, scope: "ALL", flight: null });
+  const hasLoadedManifestEmdRef = useRef<boolean>(false);
+  const hasLoadedManifestBagRef = useRef<boolean>(false);
+
+  const needsManifestEmdData =
+    activeSubPage === "FLIGHT_DETAIL" ||
+    activeSubPage === "ALL_PASSENGERS" ||
+    activeSubPage === "AUDIT" ||
+    renderedSubPage === "FLIGHT_DETAIL" ||
+    renderedSubPage === "ALL_PASSENGERS" ||
+    renderedSubPage === "AUDIT" ||
+    modalConfig.isOpen;
+  const needsManifestBagData = modalConfig.isOpen;
+
   const [rawEmdDetailsMap, setRawEmdDetailsMap] = useState<
     Record<string, EmdDocumentDetail>
-  >(() => loadStoredEmdDetails());
+  >({});
+
+  useEffect(() => {
+    if (!needsManifestEmdData || hasLoadedManifestEmdRef.current) return;
+    hasLoadedManifestEmdRef.current = true;
+    const loaded = loadStoredEmdDetails();
+    if (Object.keys(loaded).length > 0) {
+      setRawEmdDetailsMap(loaded);
+    }
+  }, [needsManifestEmdData]);
+
   const { enrichedMap: emdDetailsMap } = useTktDocumentsEmdMap(
     rawEmdDetailsMap,
-    parsedResult?.flights || []
+    needsManifestEmdData && parsedResult
+      ? parsedResult.flights
+      : EMPTY_MANIFEST_FLIGHTS
   );
+
   const [bagDetailsMap, setBagDetailsMap] = useState<
     Record<string, PnrBagCheckinRecord>
-  >(() => loadStoredBagDetails());
+  >({});
+
+  useEffect(() => {
+    if (!needsManifestBagData || hasLoadedManifestBagRef.current) return;
+    hasLoadedManifestBagRef.current = true;
+    const loaded = loadStoredBagDetails();
+    if (Object.keys(loaded).length > 0) {
+      setBagDetailsMap(loaded);
+    }
+  }, [needsManifestBagData]);
+
   const [backupDateSearch, setBackupDateSearch] = useState<string>("");
 
   useEffect(() => {
-    const syncBags = () => setBagDetailsMap(loadStoredBagDetails());
-    const syncEmds = () => setRawEmdDetailsMap(loadStoredEmdDetails());
+    const syncBags = () => {
+      if (hasLoadedManifestBagRef.current) {
+        setBagDetailsMap(loadStoredBagDetails());
+      }
+    };
+    const syncEmds = () => {
+      if (hasLoadedManifestEmdRef.current) {
+        setRawEmdDetailsMap(loadStoredEmdDetails());
+      }
+    };
     window.addEventListener("kp-bag-details-updated", syncBags);
     window.addEventListener("kp-emd-details-updated", syncEmds);
     return () => {
@@ -1294,6 +1382,37 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
     setActiveSubPage("FLIGHT_DETAIL", { flightId });
   };
 
+  const getSubPageLabel = (sub: ManifestPageTab): string => {
+    switch (sub) {
+      case "FLIGHT_DETAIL":
+        return pick("Par Vol", "By Flight");
+      case "ALL_PASSENGERS":
+        return pick("Passagers", "Passengers");
+      case "AUDIT":
+        return pick("Écarts & Audit", "Audit");
+      case "RECONCILIATION":
+        return pick("Rapprochement", "Reconciliation");
+      case "CONNECTION_MATRIX":
+        return pick("Matrice de Connection", "Connection Matrix");
+      default:
+        return pick("Vue d'ensemble", "Overview");
+    }
+  };
+
+  const renderSubPageLoader = (sub: ManifestPageTab) => (
+    <PageLoader
+      variant="contained"
+      label={pick(
+        `Chargement de ${getSubPageLabel(sub)}...`,
+        `Loading ${getSubPageLabel(sub)}...`
+      )}
+      sublabel={pick(
+        "Préparation des données et tableaux",
+        "Preparing data and tables"
+      )}
+    />
+  );
+
   if (!parsedResult) {
     if (activeSubPage === "CONNECTION_MATRIX") {
       return (
@@ -1314,14 +1433,35 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               {pick("Importer des Manifestes", "Import Manifests")}
             </button>
           </div>
-          <HubConnectionsModule
-            savedRecords={savedRecords}
-            activeManifest={null}
-            scheduleData={scheduleData ?? null}
-            storedScheduleSegments={storedScheduleSegments}
-            flightStatusDetails={flightStatusDetails}
-            onGoToManifestUpload={() => setActiveSubPage("OVERVIEW")}
-          />
+          {isSubPageTransitioning ? (
+            renderSubPageLoader("CONNECTION_MATRIX")
+          ) : (
+            <ErrorBoundary
+              key="empty-connection-matrix"
+              title={pick(
+                "Erreur lors du chargement de la matrice",
+                "Failed to load connection matrix"
+              )}
+              description={pick(
+                "Une erreur est survenue lors de l'affichage. Vous pouvez réessayer ou revenir à la vue d'ensemble.",
+                "An unexpected error occurred. You can retry or return to the overview."
+              )}
+              retryLabel={pick("Réessayer", "Retry")}
+              resetLabel={pick("Retour à la vue d'ensemble", "Back to overview")}
+              onReset={() => setActiveSubPage("OVERVIEW")}
+            >
+              <Suspense fallback={renderSubPageLoader("CONNECTION_MATRIX")}>
+                <HubConnectionsModule
+                  savedRecords={savedRecords}
+                  activeManifest={null}
+                  scheduleData={scheduleData ?? null}
+                  storedScheduleSegments={storedScheduleSegments}
+                  flightStatusDetails={flightStatusDetails}
+                  onGoToManifestUpload={() => setActiveSubPage("OVERVIEW")}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          )}
         </div>
       );
     }
@@ -1994,7 +2134,11 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
           }`}
         >
-          <LayoutDashboard className="w-4 h-4 shrink-0" />
+          {isSubPageTransitioning && activeSubPage === "OVERVIEW" ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <LayoutDashboard className="w-4 h-4 shrink-0" />
+          )}
           <span>{pick("1. Vue d'ensemble", "1. Overview")}</span>
         </button>
 
@@ -2007,7 +2151,11 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
           }`}
         >
-          <Plane className="w-4 h-4 shrink-0" />
+          {isSubPageTransitioning && activeSubPage === "FLIGHT_DETAIL" ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <Plane className="w-4 h-4 shrink-0" />
+          )}
           <span>{pick(`2. Par Vol (${parsedResult.totalFlights})`, `2. By Flight (${parsedResult.totalFlights})`)}</span>
         </button>
 
@@ -2020,7 +2168,11 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
           }`}
         >
-          <Users className="w-4 h-4 shrink-0" />
+          {isSubPageTransitioning && activeSubPage === "ALL_PASSENGERS" ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <Users className="w-4 h-4 shrink-0" />
+          )}
           <span>{pick(`3. Passagers (${parsedResult.totalPassengers})`, `3. Passengers (${parsedResult.totalPassengers})`)}</span>
         </button>
 
@@ -2033,7 +2185,11 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
           }`}
         >
-          <ShieldAlert className={`w-4 h-4 shrink-0 ${activeSubPage !== "AUDIT" && (parsedResult.totalUncoveredDeviations > 0 || (parsedResult.totalMissingBaggageWeightCount || 0) > 0) ? "text-rose-600 dark:text-rose-400" : ""}`} />
+          {isSubPageTransitioning && activeSubPage === "AUDIT" ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <ShieldAlert className={`w-4 h-4 shrink-0 ${activeSubPage !== "AUDIT" && (parsedResult.totalUncoveredDeviations > 0 || (parsedResult.totalMissingBaggageWeightCount || 0) > 0) ? "text-rose-600 dark:text-rose-400" : ""}`} />
+          )}
           <span>
             {pick("4. Écarts & Audit", "4. Audit")}
             {parsedResult.totalUncoveredDeviations + (parsedResult.totalMissingBaggageWeightCount || 0) > 0
@@ -2051,7 +2207,11 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
           }`}
         >
-          <GitCompareArrows className="w-4 h-4 shrink-0" />
+          {isSubPageTransitioning && activeSubPage === "RECONCILIATION" ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <GitCompareArrows className="w-4 h-4 shrink-0" />
+          )}
           <span>
             {pick("5. Rapprochement", "5. Match")}
             {reconciliationSummary
@@ -2069,15 +2229,22 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
               : "text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#FAF7F2] dark:hover:bg-[#28170C] hover:text-[#321B0A] dark:hover:text-[#FAF7F2]"
           }`}
         >
-          <ArrowRightLeft className="w-4 h-4 shrink-0" />
+          {isSubPageTransitioning && activeSubPage === "CONNECTION_MATRIX" ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+          ) : (
+            <ArrowRightLeft className="w-4 h-4 shrink-0" />
+          )}
           <span className="truncate">
             {pick("6. Matrice de Connection", "6. Connection Matrix")}
           </span>
         </button>
       </div>
 
+      {/* Transition Spinner while yielding a paint frame before mounting heavy submenu */}
+      {isSubPageTransitioning && renderSubPageLoader(activeSubPage)}
+
       {/* Sub-Page 1: Vue d'ensemble */}
-      {activeSubPage === "OVERVIEW" && (
+      {!isSubPageTransitioning && renderedSubPage === "OVERVIEW" && (
         <div className="space-y-4">
           {/* Collapsible Multi-Criteria Flight Filters Toolbar */}
           <CollapsiblePanel
@@ -3168,71 +3335,86 @@ export const FlightManifestUploader: React.FC<FlightManifestUploaderProps> = ({
         </div>
       )}
 
-      {/* Sub-Page 2: Manifeste par Vol */}
-      {activeSubPage === "FLIGHT_DETAIL" && (
-        <ManifestFlightDetailView
-          parsedResult={parsedResult}
-          selectedFlightId={selectedFlightId}
-          onSelectFlight={setSelectedFlightId}
-          flightStatusDetails={flightStatusDetails}
-          emdDetailsMap={emdDetailsMap}
-          onOpenEmdAudit={onOpenEmdAudit ? () => onOpenEmdAudit() : undefined}
-          onEditEquipment={(flight) => setEditingEquipmentFlight(flight)}
-          onOpenEnhancedManifest={(flight) =>
-            setModalConfig({ isOpen: true, scope: "SINGLE", flight })
-          }
-          onViewFlightEvolution={
-            onOpenAnalytics
-              ? (flightNumber, origin) => onOpenAnalytics(flightNumber, origin)
-              : undefined
-          }
-        />
-      )}
+      {/* Sub-Pages 2-6: Lazy-loaded with spinner and ErrorBoundary */}
+      {!isSubPageTransitioning && renderedSubPage !== "OVERVIEW" && (
+        <ErrorBoundary
+          key={renderedSubPage}
+          title={pick(
+            `Erreur lors du chargement de ${getSubPageLabel(renderedSubPage)}`,
+            `Failed to load ${getSubPageLabel(renderedSubPage)}`
+          )}
+          description={pick(
+            "Une erreur est survenue pendant l'affichage de ce sous-menu. Vous pouvez réessayer sans perdre vos données.",
+            "An unexpected error occurred while rendering this section. You can retry without losing your data."
+          )}
+          retryLabel={pick("Réessayer", "Retry")}
+          resetLabel={pick("Retour à la vue d'ensemble", "Back to overview")}
+          onReset={() => setActiveSubPage("OVERVIEW")}
+        >
+          <Suspense fallback={renderSubPageLoader(renderedSubPage)}>
+            {renderedSubPage === "FLIGHT_DETAIL" && (
+              <ManifestFlightDetailView
+                parsedResult={parsedResult}
+                selectedFlightId={selectedFlightId}
+                onSelectFlight={setSelectedFlightId}
+                flightStatusDetails={flightStatusDetails}
+                emdDetailsMap={emdDetailsMap}
+                onOpenEmdAudit={onOpenEmdAudit ? () => onOpenEmdAudit() : undefined}
+                onEditEquipment={(flight) => setEditingEquipmentFlight(flight)}
+                onOpenEnhancedManifest={(flight) =>
+                  setModalConfig({ isOpen: true, scope: "SINGLE", flight })
+                }
+                onViewFlightEvolution={
+                  onOpenAnalytics
+                    ? (flightNumber, origin) => onOpenAnalytics(flightNumber, origin)
+                    : undefined
+                }
+              />
+            )}
 
-      {/* Sub-Page 3: Tous Passagers (Multi-Dates & Multi-Vols) */}
-      {activeSubPage === "ALL_PASSENGERS" && (
-        <MultiFlightPassengersView
-          parsedResult={parsedResult}
-          emdDetailsMap={emdDetailsMap}
-          preselectedDates={preselectedPaxDates}
-          preselectedFlightNumbers={preselectedPaxFlightNumbers}
-          onPreselectionConsumed={() => {
-            setPreselectedPaxDates(null);
-            setPreselectedPaxFlightNumbers(null);
-          }}
-          onInspectFlight={openFlightDetail}
-        />
-      )}
+            {renderedSubPage === "ALL_PASSENGERS" && (
+              <MultiFlightPassengersView
+                parsedResult={parsedResult}
+                emdDetailsMap={emdDetailsMap}
+                preselectedDates={preselectedPaxDates}
+                preselectedFlightNumbers={preselectedPaxFlightNumbers}
+                onPreselectionConsumed={() => {
+                  setPreselectedPaxDates(null);
+                  setPreselectedPaxFlightNumbers(null);
+                }}
+                onInspectFlight={openFlightDetail}
+              />
+            )}
 
-      {/* Sub-Page 4: Écarts & Contrôles */}
-      {activeSubPage === "AUDIT" && (
-        <ManifestAuditView
-          parsedResult={parsedResult}
-          emdDetailsMap={emdDetailsMap}
-        />
-      )}
+            {renderedSubPage === "AUDIT" && (
+              <ManifestAuditView
+                parsedResult={parsedResult}
+                emdDetailsMap={emdDetailsMap}
+              />
+            )}
 
-      {/* Sub-Page 5: Rapprochement Programme des Vols */}
-      {activeSubPage === "RECONCILIATION" && (
-        <ManifestReconciliationView
-          manifestData={parsedResult}
-          scheduleData={scheduleData}
-          storedScheduleSegments={storedScheduleSegments}
-          onScheduleLoaded={setScheduleState}
-          onInspectFlight={openFlightDetail}
-        />
-      )}
+            {renderedSubPage === "RECONCILIATION" && (
+              <ManifestReconciliationView
+                manifestData={parsedResult}
+                scheduleData={scheduleData}
+                storedScheduleSegments={storedScheduleSegments}
+                onScheduleLoaded={setScheduleState}
+                onInspectFlight={openFlightDetail}
+              />
+            )}
 
-      {/* Sub-Page 6: Matrice de Connection */}
-      {activeSubPage === "CONNECTION_MATRIX" && (
-        <HubConnectionsModule
-          savedRecords={savedRecords}
-          activeManifest={parsedResult}
-          scheduleData={scheduleData ?? null}
-          storedScheduleSegments={storedScheduleSegments}
-          flightStatusDetails={flightStatusDetails}
-          onGoToManifestUpload={() => setActiveSubPage("OVERVIEW")}
-        />
+            {renderedSubPage === "CONNECTION_MATRIX" && (
+              <HubConnectionsModule
+                savedRecords={savedRecords}
+                activeManifest={parsedResult}
+                scheduleData={scheduleData ?? null}
+                storedScheduleSegments={storedScheduleSegments}
+                flightStatusDetails={flightStatusDetails}
+                onGoToManifestUpload={() => setActiveSubPage("OVERVIEW")}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Enhanced Passenger Manifest Export Modal */}

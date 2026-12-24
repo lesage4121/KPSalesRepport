@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from "react";
+import { idbGetItem, idbSetItem } from "../../utils/idbStorage";
 import {
   ArrowRightLeft,
   Calendar,
@@ -66,7 +67,7 @@ const MATRIX_MODE_STORAGE_KEY = "kp_hub_matrix_mode_v1";
 function loadMatrixModePref(): HubMatrixMode {
   try {
     if (typeof window === "undefined") return "REAL";
-    return window.localStorage.getItem(MATRIX_MODE_STORAGE_KEY) === "FORECAST"
+    return idbGetItem(MATRIX_MODE_STORAGE_KEY) === "FORECAST"
       ? "FORECAST"
       : "REAL";
   } catch {
@@ -76,7 +77,7 @@ function loadMatrixModePref(): HubMatrixMode {
 
 function loadTextPref(key: string): string {
   try {
-    return typeof window !== "undefined" ? window.localStorage.getItem(key) || "" : "";
+    return typeof window !== "undefined" ? idbGetItem(key) || "" : "";
   } catch {
     return "";
   }
@@ -171,9 +172,9 @@ export const HubConnectionsModule: React.FC<HubConnectionsModuleProps> = ({
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(MATRIX_MODE_STORAGE_KEY, matrixMode);
+      idbSetItem(MATRIX_MODE_STORAGE_KEY, matrixMode);
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage errors
     }
   }, [matrixMode]);
 
@@ -186,17 +187,17 @@ export const HubConnectionsModule: React.FC<HubConnectionsModuleProps> = ({
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(PREPARED_BY_STORAGE_KEY, preparedBy);
+      idbSetItem(PREPARED_BY_STORAGE_KEY, preparedBy);
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage errors
     }
   }, [preparedBy]);
 
   useEffect(() => {
     try {
-      window.localStorage.setItem(CROSS_CHECKED_BY_STORAGE_KEY, crossCheckedBy);
+      idbSetItem(CROSS_CHECKED_BY_STORAGE_KEY, crossCheckedBy);
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage errors
     }
   }, [crossCheckedBy]);
 

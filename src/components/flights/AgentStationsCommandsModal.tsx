@@ -5,6 +5,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
+import { idbGetItem, idbSetItem } from "../../utils/idbStorage";
 import {
   Check,
   Copy,
@@ -80,9 +81,7 @@ export const AgentStationsCommandsModal: React.FC<
   const [commandTemplate, setCommandTemplate] = useState<string>(() => {
     if (typeof window === "undefined") return DEFAULT_TEMPLATE;
     try {
-      return (
-        window.localStorage.getItem(TEMPLATE_STORAGE_KEY) || DEFAULT_TEMPLATE
-      );
+      return idbGetItem(TEMPLATE_STORAGE_KEY) || DEFAULT_TEMPLATE;
     } catch {
       return DEFAULT_TEMPLATE;
     }
@@ -128,7 +127,7 @@ export const AgentStationsCommandsModal: React.FC<
     setCommandTemplate(next);
     if (typeof window !== "undefined") {
       try {
-        window.localStorage.setItem(TEMPLATE_STORAGE_KEY, next);
+        idbSetItem(TEMPLATE_STORAGE_KEY, next);
       } catch {
         // ignore storage quota
       }

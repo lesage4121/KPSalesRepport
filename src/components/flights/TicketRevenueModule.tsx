@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   BookOpen,
@@ -82,7 +82,13 @@ import { Donut3DChart } from "../ui/Donut3DChart";
 import { ExpandableChartCard } from "../ui/ExpandableChartCard";
 import { TablePagination } from "../ui/TablePagination";
 import { XofRatesPopover } from "./XofRatesPopover";
-import { IataTaxCatalogModal } from "./IataTaxCatalogModal";
+const IataTaxCatalogModal = lazy(() =>
+  import("./IataTaxCatalogModal").then((m) => ({
+    default: m.IataTaxCatalogModal,
+  }))
+);
+import { ErrorBoundary } from "../ui/ErrorBoundary";
+import { PageLoader } from "../ui/PageLoader";
 import {
   IATA_TAXES_UPDATED_EVENT,
   hasExactCatalogTaxDefinition,
@@ -128,6 +134,24 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
   const langCode: "fr" | "en" = locale === "fr-FR" ? "fr" : "en";
 
   const [viewMode, setViewMode] = useState<TicketViewMode>("LIST");
+  const [renderedViewMode, setRenderedViewMode] = useState<TicketViewMode>("LIST");
+
+  useEffect(() => {
+    if (renderedViewMode === viewMode) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        setRenderedViewMode(viewMode);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [viewMode, renderedViewMode]);
+
+  const isViewTransitioning = renderedViewMode !== viewMode;
   const [dateFilterMode, setDateFilterMode] =
     useState<DateFilterMode>("SINGLE");
   const [selectedSingleDate, setSelectedSingleDate] =
@@ -540,8 +564,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
     setFeedbackMessage({
       type: "success",
       text: pick(
-        `${totalCommands} commande(s) WINCMD("PTRVCR*numerobillet") exportée(s) en ${filesCount} fichier(s) (max 1000/fichier).`,
-        `${totalCommands} WINCMD("PTRVCR*ticket") command(s) exported across ${filesCount} file(s) (max 1000/file).`
+        `${totalCommands} requête(s) billets exportée(s) en ${filesCount} fichier(s) (max 1000/fichier).`,
+        `${totalCommands} ticket request(s) exported across ${filesCount} file(s) (max 1000/file).`
       ),
     });
   };
@@ -561,8 +585,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
     setFeedbackMessage({
       type: "info",
       text: pick(
-        `${filteredTicketNumbers.length} commande(s) VCR* copiée(s).`,
-        `${filteredTicketNumbers.length} VCR* command(s) copied.`
+        `${filteredTicketNumbers.length} requête(s) billets copiée(s).`,
+        `${filteredTicketNumbers.length} ticket request(s) copied.`
       ),
     });
   };
@@ -590,8 +614,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
         setFeedbackMessage({
           type: "error",
           text: pick(
-            "Aucun bloc VCR* valide détecté dans le fichier.",
-            "No valid VCR* records detected in file."
+            "Aucun billet valide détecté dans le fichier.",
+            "No valid ticket records detected in file."
           ),
         });
       } else {
@@ -599,8 +623,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
         setFeedbackMessage({
           type: "success",
           text: pick(
-            `${imported.length} billet(s) VCR* importé(s) (${usedCouponsSum} coupons USED · ${exchangesSum} échange(s)).`,
-            `${imported.length} VCR* ticket(s) imported (${usedCouponsSum} USED coupons · ${exchangesSum} exchange(s)).`
+            `${imported.length} billet(s) importé(s) (${usedCouponsSum} coupons USED · ${exchangesSum} échange(s)).`,
+            `${imported.length} ticket(s) imported (${usedCouponsSum} USED coupons · ${exchangesSum} exchange(s)).`
           ),
         });
       }
@@ -608,8 +632,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
       setFeedbackMessage({
         type: "error",
         text: pick(
-          "Erreur lors de la lecture du fichier VCR*.",
-          "Error reading VCR* file."
+          "Erreur lors de la lecture du fichier billets.",
+          "Error reading ticket file."
         ),
       });
     } finally {
@@ -670,7 +694,11 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                   : "text-[#6E472B] dark:text-[#DECAB1] hover:text-[#4C2812]"
               }`}
             >
-              <Ticket className="w-3.5 h-3.5" />
+              {isViewTransitioning && viewMode === "LIST" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Ticket className="w-3.5 h-3.5" />
+              )}
               <span>{pick("Liste des Billets", "Ticket List")}</span>
             </button>
 
@@ -683,7 +711,11 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                   : "text-[#6E472B] dark:text-[#DECAB1] hover:text-[#4C2812]"
               }`}
             >
-              <TrendingUp className="w-3.5 h-3.5" />
+              {isViewTransitioning && viewMode === "ANALYTICS" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <TrendingUp className="w-3.5 h-3.5" />
+              )}
               <span>
                 {pick("Analyse Financière & Taxes", "Financial & Tax Study")}
               </span>
@@ -719,7 +751,7 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
               className="px-3.5 py-2 rounded-xl bg-[#4C2812] hover:bg-[#321B0A] dark:bg-[#E89C1D] dark:hover:bg-[#d98e14] text-[#F7BA42] dark:text-[#1F1209] font-bold text-xs inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer disabled:opacity-45"
             >
               <Terminal className="w-3.5 h-3.5" />
-              <span>VCR* CMD ({filteredTicketNumbers.length})</span>
+              <span>{pick("Exporter requêtes", "Export requests")} ({filteredTicketNumbers.length})</span>
             </button>
 
             <button
@@ -733,13 +765,13 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
-              <span>{pick("Copier CMD", "Copy CMD")}</span>
+              <span>{pick("Copier", "Copy")}</span>
             </button>
 
             <label className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition">
               <Upload className="w-3.5 h-3.5" />
               <span>
-                {pick("Importer VCR* (.txt)", "Import VCR* (.txt)")}
+                {pick("Importer billets (.txt)", "Import tickets (.txt)")}
               </span>
               <input
                 ref={fileInputRef}
@@ -807,10 +839,10 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                   onClearTicketDetails();
                   setFeedbackMessage({
                     type: "info",
-                    text: pick("Données VCR* effacées.", "VCR* records cleared."),
+                    text: pick("Détails billets effacés.", "Ticket records cleared."),
                   });
                 }}
-                title={pick("Effacer les données VCR* importées", "Clear stored VCR* details")}
+                title={pick("Effacer les détails billets importés", "Clear stored ticket details")}
                 className="p-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -926,7 +958,7 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
               </label>
 
               <span className="font-mono text-[#6E472B] dark:text-[#DECAB1] inline-flex items-center gap-1.5">
-                VCR* / TktDoc:{" "}
+                {pick("Détails / TktDoc :", "Details / TktDoc:")}{" "}
                 {isLoadingTicketDetails ? (
                   <span className="inline-flex items-center gap-1 text-[#8C5214] dark:text-[#F7BA42] font-sans font-semibold">
                     <Loader2 className="w-3 h-3 animate-spin" />
@@ -1014,13 +1046,13 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
               className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
             >
               <option value="ALL">
-                {pick("Audit VCR : Tous", "VCR Audit: All")}
+                {pick("Audit billets : Tous", "Ticket Audit: All")}
               </option>
               <option value="HAS_VCR">
-                {pick("VCR* / TktDoc chargés", "VCR* / TktDoc Loaded")}
+                {pick("Détails / TktDoc chargés", "Details / TktDoc Loaded")}
               </option>
               <option value="NO_VCR">
-                {pick("Manifeste seul (sans VCR/TktDoc)", "Manifest Only (No VCR/TktDoc)")}
+                {pick("Manifeste seul (sans détail)", "Manifest Only (No Detail)")}
               </option>
               <option value="USED_IN_SCOPE">
                 {pick("Coupons USED Période", "USED Coupons in Scope")}
@@ -1157,12 +1189,17 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
           <Ticket className="w-9 h-9 text-[#E89C1D] mx-auto" />
           <div className="text-sm font-bold text-[#321B0A] dark:text-[#FAF7F2]">
             {pick(
-              "Aucun manifeste ni fichier VCR* chargé.",
-              "No manifest or VCR* file loaded."
+              "Aucun manifeste ni fichier de billets chargé.",
+              "No manifest or ticket file loaded."
             )}
           </div>
         </div>
-      ) : viewMode === "LIST" ? (
+      ) : isViewTransitioning ? (
+        <PageLoader
+          variant="compact"
+          label={pick("Chargement de la vue Billets...", "Loading Tickets view...")}
+        />
+      ) : renderedViewMode === "LIST" ? (
         /* Paginated Ticket & Revenue Table */
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-xs">
           {filteredRows.length === 0 ? (
@@ -1263,16 +1300,16 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                                   title={
                                     r.vcr?.dataSource === "MANUAL_VCR+TKTDOCUMENT"
                                       ? pick(
-                                          "VCR* manuel enrichi par TktDocuments",
-                                          "Manual VCR* enriched by TktDocuments"
+                                          "Import manuel enrichi par TktDocuments",
+                                          "Manual import enriched by TktDocuments"
                                         )
                                       : undefined
                                   }
                                   className="px-1.5 py-0.5 rounded bg-[#4C2812] text-[#F7BA42] text-[9px] font-black"
                                 >
                                   {r.vcr?.dataSource === "MANUAL_VCR+TKTDOCUMENT"
-                                    ? "VCR*+"
-                                    : "VCR*"}
+                                    ? pick("Détail+", "Detail+")
+                                    : pick("Détail", "Detail")}
                                 </span>
                               )
                             ) : (
@@ -1513,8 +1550,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                   return (
                     <div className="h-72 flex items-center justify-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
                       {pick(
-                        "Importez les fichiers VCR* pour afficher le revenu par vol.",
-                        "Import VCR* files to display revenue by flight."
+                        "Importez les fichiers billets pour afficher le revenu par vol.",
+                        "Import ticket files to display revenue by flight."
                       )}
                     </div>
                   );
@@ -1916,8 +1953,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
             {analysis.taxBreakdownRows.length === 0 ? (
               <div className="p-8 text-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
                 {pick(
-                  "Aucune taxe TFC extraite dans la sélection (importez les fichiers VCR*).",
-                  "No TFC taxes extracted in selection (import VCR* files)."
+                  "Aucune taxe TFC extraite dans la sélection (importez les fichiers billets).",
+                  "No TFC taxes extracted in selection (import ticket files)."
                 )}
               </div>
             ) : (
@@ -2090,8 +2127,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                         {vcr.dataSource === "TKTDOCUMENT_DB"
                           ? "TktDocuments"
                           : vcr.dataSource === "MANUAL_VCR+TKTDOCUMENT"
-                          ? "VCR* + TktDocuments"
-                          : "VCR*"}
+                          ? pick("Import + TktDocuments", "Import + TktDocuments")
+                          : pick("Import manuel", "Manual import")}
                       </span>
                     )}
                   </div>
@@ -2310,8 +2347,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                   ) : (
                     <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 font-sans text-amber-900 dark:text-amber-200">
                       {pick(
-                        "Détails VCR* non encore importés pour ce billet. Exportez VCR* CMD puis importez le fichier texte.",
-                        "VCR* details not imported yet for this ticket. Export VCR* CMD and import the text file."
+                        "Détails tarifaires non encore importés pour ce billet. Exportez les requêtes puis importez le fichier texte.",
+                        "Fare details not imported yet for this ticket. Export requests and import the text file."
                       )}
                     </div>
                   )}
@@ -2319,8 +2356,8 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
                   {vcr?.dataSource === "TKTDOCUMENT_DB" && (
                     <div className="px-3.5 py-2 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 font-sans text-[11px] text-sky-900 dark:text-sky-200">
                       {pick(
-                        "Montants, FOP, PNR et calcul tarifaire chargés par défaut depuis TktDocuments (IndexedDB). Importez un fichier PTRVCR* pour obtenir la ventilation par code taxe (YQ, CI, OJ...).",
-                        "Amounts, FOP, PNR, and fare calculation loaded by default from TktDocuments (IndexedDB). Import a PTRVCR* file to break down individual tax codes (YQ, CI, etc.)."
+                        "Montants, FOP, PNR et calcul tarifaire chargés par défaut depuis TktDocuments (IndexedDB). Importez le fichier de détails billets pour obtenir la ventilation par code taxe (YQ, CI, OJ...).",
+                        "Amounts, FOP, PNR, and fare calculation loaded by default from TktDocuments (IndexedDB). Import the ticket details file to break down individual tax codes (YQ, CI, etc.)."
                       )}
                     </div>
                   )}
@@ -2981,16 +3018,33 @@ export const TicketRevenueModule: React.FC<TicketRevenueModuleProps> = ({
           </div>
         );
       })()}
-      <IataTaxCatalogModal
-        isOpen={showTaxCatalogModal}
-        onClose={() => {
-          setShowTaxCatalogModal(false);
-          setTaxCatalogInitialCode(null);
-        }}
-        observedTaxCodes={observedVcrTaxCodes}
-        initialFocusCode={taxCatalogInitialCode}
-        onCatalogUpdated={() => setTaxCatalogVersion((v) => v + 1)}
-      />
+      {showTaxCatalogModal && (
+        <ErrorBoundary
+          title={pick("Erreur du répertoire des taxes", "Tax directory error")}
+          description={pick(
+            "Impossible d'afficher le répertoire des taxes.",
+            "Unable to render the tax directory."
+          )}
+          retryLabel={pick("Réessayer", "Retry")}
+          onReset={() => {
+            setShowTaxCatalogModal(false);
+            setTaxCatalogInitialCode(null);
+          }}
+        >
+          <Suspense fallback={null}>
+            <IataTaxCatalogModal
+              isOpen={showTaxCatalogModal}
+              onClose={() => {
+                setShowTaxCatalogModal(false);
+                setTaxCatalogInitialCode(null);
+              }}
+              observedTaxCodes={observedVcrTaxCodes}
+              initialFocusCode={taxCatalogInitialCode}
+              onCatalogUpdated={() => setTaxCatalogVersion((v) => v + 1)}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
     </div>
   );
 };

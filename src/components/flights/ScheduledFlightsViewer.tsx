@@ -38,6 +38,7 @@ import {
   downloadPtrgDetailCommandsAnsi,
   enrichScheduleResultWithStatusDetails,
   generatePtrgDetailCommands,
+  loadAllFlightStatusDetailsFromDb,
   loadStoredFlightStatusDetails,
   mergeFlightStatusDetails,
   parseFlightStatusFile,
@@ -130,6 +131,18 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
   const [internalStatusDetails, setInternalStatusDetails] = useState<FlightStatusDetail[]>(() =>
     loadStoredFlightStatusDetails()
   );
+  useEffect(() => {
+    if (controlledStatusDetails !== undefined) return;
+    let active = true;
+    loadAllFlightStatusDetailsFromDb().then((rows) => {
+      if (active && rows.length > 0) {
+        setInternalStatusDetails((prev) => (prev.length > 0 ? prev : rows));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [controlledStatusDetails]);
   const rawParsedData = controlledScheduleData !== undefined ? controlledScheduleData : internalParsedData;
   const statusDetails =
     controlledStatusDetails !== undefined ? controlledStatusDetails : internalStatusDetails;
@@ -573,8 +586,8 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
       setStatusFeedback({
         type: "success",
         message: pick(
-          `${count} commande(s) WINCMD("PTRG*/...") exportée(s) en ANSI (.txt).`,
-          `${count} WINCMD("PTRG*/...") command(s) exported in ANSI (.txt).`
+          `${count} requête(s) de détails vol exportée(s) en ANSI (.txt).`,
+          `${count} flight detail request(s) exported in ANSI (.txt).`
         ),
       });
     }
@@ -599,8 +612,8 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
       setStatusFeedback({
         type: "success",
         message: pick(
-          `2 fichiers WINCMD ANSI exportés (${part1.length} + ${part2.length} commandes).`,
-          `2 WINCMD ANSI files exported (${part1.length} + ${part2.length} commands).`
+          `2 fichiers ANSI exportés (${part1.length} + ${part2.length} requêtes).`,
+          `2 ANSI files exported (${part1.length} + ${part2.length} requests).`
         ),
       });
     } else {
@@ -608,8 +621,8 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
       setStatusFeedback({
         type: "success",
         message: pick(
-          `Fichier WINCMD ANSI exporté (${part1.length} commande(s)).`,
-          `WINCMD ANSI file exported (${part1.length} command(s)).`
+          `Fichier ANSI exporté (${part1.length} requête(s)).`,
+          `ANSI file exported (${part1.length} request(s)).`
         ),
       });
     }
@@ -640,8 +653,8 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
     setStatusFeedback({
       type: "success",
       message: pick(
-        `${parsedDetails.length} vol(s) importé(s) (${previewRegs}${parsedDetails.length > 4 ? "..." : ""}).${filledArrivalCount > 0 ? ` ${filledArrivalCount} heure(s) d'arrivée complétée(s) depuis PTRG*.` : ""} Capacités synchronisées avec le Manifeste et l'Analyse.`,
-        `${parsedDetails.length} flight detail(s) imported (${previewRegs}${parsedDetails.length > 4 ? "..." : ""}).${filledArrivalCount > 0 ? ` ${filledArrivalCount} arrival time(s) completed from PTRG*.` : ""} Capacities synced with Manifest and Analytics.`
+        `${parsedDetails.length} vol(s) importé(s) (${previewRegs}${parsedDetails.length > 4 ? "..." : ""}).${filledArrivalCount > 0 ? ` ${filledArrivalCount} heure(s) d'arrivée complétée(s) depuis les détails vol.` : ""} Capacités synchronisées avec le Manifeste et l'Analyse.`,
+        `${parsedDetails.length} flight detail(s) imported (${previewRegs}${parsedDetails.length > 4 ? "..." : ""}).${filledArrivalCount > 0 ? ` ${filledArrivalCount} arrival time(s) completed from flight details.` : ""} Capacities synced with Manifest and Analytics.`
       ),
     });
   };
@@ -741,14 +754,14 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
               <div className="space-y-1.5">
                 <h3 className="text-xl font-black text-[#321B0A] dark:text-[#FAF7F2] tracking-tight">
                   {pick(
-                    "Programme des Vols (VDS ou GD*)",
-                    "Flight Schedule (VDS or GD*)"
+                    "Programme des Vols",
+                    "Flight Schedule"
                   )}
                 </h3>
                 <p className="text-[#6E472B] dark:text-[#DECAB1] text-xs leading-relaxed">
                   {pick(
-                    "Importez un fichier VDS (SCHEDULED FLIGHTS) ou un fichier GD* par station (DAILY DEPARTURE FLIGHT LIST) pour extraire les vols et commandes WINCMD.",
-                    "Import a VDS schedule file or a GD* station departure list file (DAILY DEPARTURE FLIGHT LIST) to extract flights and WINCMD commands."
+                    "Importez un fichier de programme (VDS) ou une liste des départs par station pour extraire les vols et préparer les requêtes DCS.",
+                    "Import a schedule file (VDS) or a station departure list to extract flights and prepare DCS requests."
                   )}
                 </p>
               </div>
@@ -883,7 +896,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   className="px-4 py-2 rounded-xl bg-[#4C2812] dark:bg-[#E89C1D] hover:bg-[#321B0A] dark:hover:bg-[#d48b13] disabled:opacity-45 text-[#F7BA42] dark:text-[#1F1209] text-xs font-bold transition flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 shadow-sm"
                 >
                   <Download className="w-4 h-4" />
-                  <span>{pick("Télécharger PTRGD* (.txt)", "Download PTRGD* (.txt)")}</span>
+                  <span>{pick("Télécharger requêtes stations (.txt)", "Download station requests (.txt)")}</span>
                 </button>
 
                 <button
@@ -1041,13 +1054,13 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
             subtitle={
               stats
                 ? pick(
-                    `${parsedData.sourceType === "GD" ? `Liste GD* (${parsedData.stationsWithFlightsCount || 0}/${parsedData.stationsQueriedCount || 0} stations) · ` : ""}${stats.kpSegments} KP (${stats.kpUniqueFlights} vols) · Immatriculés ${stats.kpRegisteredCount}/${stats.kpSegments} · PDC ${stats.kpPdcCount}/${stats.kpSegments}`,
-                    `${parsedData.sourceType === "GD" ? `GD* List (${parsedData.stationsWithFlightsCount || 0}/${parsedData.stationsQueriedCount || 0} stations) · ` : ""}${stats.kpSegments} KP (${stats.kpUniqueFlights} flights) · Reg. ${stats.kpRegisteredCount}/${stats.kpSegments} · PDC ${stats.kpPdcCount}/${stats.kpSegments}`
+                    `${parsedData.sourceType === "GD" ? `Liste stations (${parsedData.stationsWithFlightsCount || 0}/${parsedData.stationsQueriedCount || 0} stations) · ` : ""}${stats.kpSegments} KP (${stats.kpUniqueFlights} vols) · Immatriculés ${stats.kpRegisteredCount}/${stats.kpSegments} · PDC ${stats.kpPdcCount}/${stats.kpSegments}`,
+                    `${parsedData.sourceType === "GD" ? `Station list (${parsedData.stationsWithFlightsCount || 0}/${parsedData.stationsQueriedCount || 0} stations) · ` : ""}${stats.kpSegments} KP (${stats.kpUniqueFlights} flights) · Reg. ${stats.kpRegisteredCount}/${stats.kpSegments} · PDC ${stats.kpPdcCount}/${stats.kpSegments}`
                   )
                 : pick(`${parsedData.segments.length} tronçons`, `${parsedData.segments.length} legs`)
             }
             icon={<Plane className="w-4 h-4 text-[#4C2812] dark:text-[#F7BA42]" />}
-            badge={parsedData.sourceType === "GD" ? "GD*" : pick("Actif", "Active")}
+            badge={parsedData.sourceType === "GD" ? pick("Stations", "Stations") : pick("Actif", "Active")}
             accent="asky"
             defaultOpen={true}
             rightContent={
@@ -1090,12 +1103,12 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   onClick={() => setIsStationPtrgdModalOpen(true)}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#F3E9D8] dark:hover:bg-[#351F11] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0"
                   title={pick(
-                    "Générer les commandes WINCMD PTRGD* par station (date antérieure sans VDS)",
-                    "Generate station WINCMD PTRGD* commands (past dates without VDS)"
+                    "Générer les requêtes par station (date antérieure sans VDS)",
+                    "Generate station requests (past dates without VDS)"
                   )}
                 >
                   <Database className="w-3.5 h-3.5 text-[#8C5214] dark:text-[#F7BA42]" />
-                  <span>{pick("Stations PTRGD*", "Stations PTRGD*")}</span>
+                  <span>{pick("Par station", "By station")}</span>
                 </button>
                 <button
                   type="button"
@@ -1103,12 +1116,12 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   disabled={filteredSegments.length === 0}
                   className="group inline-flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#4C2812] via-[#3B1E0D] to-[#281408] dark:from-[#E89C1D] dark:via-[#F0A82E] dark:to-[#D48B13] hover:brightness-110 disabled:opacity-45 disabled:cursor-not-allowed text-[#F7BA42] dark:text-[#1F1209] border border-[#E89C1D]/55 dark:border-[#F7BA42]/70 text-xs font-extrabold shadow-md shadow-amber-950/15 transition-all cursor-pointer shrink-0"
                   title={pick(
-                    "Exporter automatiquement les 2 fichiers Manifest CMD (ANSI Partie 1 & Partie 2)",
-                    "Automatically export both Manifest CMD ANSI files (Part 1 & Part 2)"
+                    "Exporter automatiquement les 2 fichiers de requêtes manifestes (ANSI Partie 1 & Partie 2)",
+                    "Automatically export both manifest request ANSI files (Part 1 & Part 2)"
                   )}
                 >
                   <Layers className="w-3.5 h-3.5 transition-transform group-hover:scale-110" />
-                  <span>Manifest CMD</span>
+                  <span>{pick("Exporter manifestes", "Export manifests")}</span>
                   <span className="px-1.5 py-0.5 rounded-md bg-[#E89C1D]/20 dark:bg-[#1F1209]/15 text-[10px] font-mono font-bold tabular-nums">
                     {filteredSegments.length}
                   </span>
@@ -1242,12 +1255,12 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   disabled={ptrgExportSummary.uniqueCount === 0}
                   className="px-3.5 py-2 rounded-xl bg-[#4C2812] dark:bg-[#5C3016] hover:bg-[#321B0A] dark:hover:bg-[#6E3B1D] disabled:opacity-50 text-[#F7BA42] border border-transparent dark:border-[#E89C1D]/45 text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer"
                   title={pick(
-                    'Exporter le fichier texte ANSI contenant les commandes WINCMD("PTRG*/KP.../D")',
-                    'Export ANSI text file with WINCMD("PTRG*/KP.../D") commands'
+                    "Exporter le fichier texte ANSI des requêtes de détails vol",
+                    "Export ANSI text file of flight detail requests"
                   )}
                 >
                   <Terminal className="w-3.5 h-3.5 text-[#E89C1D]" />
-                  <span>Détails CMD</span>
+                  <span>{pick("Exporter détails", "Export details")}</span>
                   <span className="font-mono text-[10px] opacity-85">
                     ({ptrgExportSummary.uniqueCount})
                   </span>
@@ -1457,7 +1470,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                   }
                   allValue="ALL"
                   allLabel={pick("Tous", "All")}
-                  prefixLabel="PTRG*"
+                  prefixLabel={pick("Détails vol", "Flight details")}
                   options={[
                     {
                       value: "PDC",
@@ -1472,9 +1485,9 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                     },
                     {
                       value: "MISSING_PTRG",
-                      label: pick("Sans PTRG*", "No PTRG*"),
+                      label: pick("Sans détails", "Missing details"),
                       count: ptrgAndRegSummary.missing,
-                      keywords: "sans ptrg missing",
+                      keywords: "sans details missing ptrg",
                     },
                   ]}
                 />
@@ -1716,8 +1729,8 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                                     <span
                                       className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 font-sans font-extrabold text-[10px]"
                                       title={pick(
-                                        "Immatriculation non fournie par GD* — importez PTRG* ou modifiez manuellement",
-                                        "Registration not in GD* — import PTRG* or edit manually"
+                                        "Immatriculation non fournie par la liste station — importez les détails vol ou modifiez manuellement",
+                                        "Registration not in station list — import flight details or edit manually"
                                       )}
                                     >
                                       <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
@@ -1827,8 +1840,8 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                                   title={
                                     segment.arrFromPtrg
                                       ? pick(
-                                          "Heure d'arrivée récupérée depuis les détails PTRG*",
-                                          "Arrival time resolved from PTRG* flight details"
+                                          "Heure d'arrivée récupérée depuis les détails vol",
+                                          "Arrival time resolved from flight details"
                                         )
                                       : undefined
                                   }
@@ -1839,7 +1852,7 @@ export const ScheduledFlightsViewer: React.FC<ScheduledFlightsViewerProps> = ({
                               </div>
                               {segment.arrFromPtrg && (
                                 <div className="text-[10px] font-mono text-[#6E472B] dark:text-[#DECAB1]">
-                                  {pick("Arr. PTRG*", "Arr. PTRG*")}
+                                  {pick("Arr. détaillée", "Arr. detailed")}
                                 </div>
                               )}
                             </div>

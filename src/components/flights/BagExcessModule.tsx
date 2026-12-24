@@ -3,41 +3,34 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  Suspense,
+  lazy,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
-  Baby,
-  Building2,
   Calendar,
   Check,
   CheckCircle2,
   Copy,
-  CreditCard,
   Eye,
   FileSpreadsheet,
   FileText,
+  FileWarning,
+  Loader2,
   Luggage,
-  PieChart as PieChartIcon,
   Plane,
   Search,
   Terminal,
   Trash2,
   TrendingUp,
   Upload,
-  Users,
   X,
 } from "lucide-react";
-import {
-  Bar,
-  CartesianGrid,
-  ComposedChart,
-  Legend,
-  Line,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 import {
   EmdDocumentDetail,
   ManifestFlight,
@@ -46,40 +39,55 @@ import {
 } from "../../types";
 import { StoredManifestDayRecord } from "../../utils/manifestDb";
 import {
+  buildCleanStationChain,
   getDcsFlightDateSortOrder,
   normalizeDcsFlightDate,
-  buildCleanStationChain,
 } from "../../utils/manifestParser";
 import { compareChronologicalPointsUtc } from "../../utils/airportTimezones";
 import {
   BagItemAuditRow,
   BagStationSummaryRow,
+  computePassengerDynamicCompliance,
   downloadPnrBtWincmdAnsi,
   exportBagExcessListToExcel,
   exportBagExcessListToPDF,
   exportBagExcessStationSummaryToPDF,
+  exportDestMismatchToPDF,
+  generatePnrBtWincmdCommand,
   generatePnrBtWincmdText,
   normalizePnrCode,
   parsePnrBtOutputFile,
   reconcilePassengerBaggage,
 } from "../../utils/baggageAudit";
-import {
-  classifyEmdBaggagePieces,
-  formatEmdMonetaryValue,
-  formatEmdRouteCouponLabel,
-  formatFopMethodLabel,
-  getEmdIssuanceInfo,
-  getEmdStatusBadge,
-  normalizeEmdNumber,
-} from "../../utils/emdAudit";
 import { useLanguage } from "../../context/LanguageContext";
-import { useTheme } from "../../context/ThemeContext";
-import { Bar3DProps, IsometricBar3DShape } from "../ui/Bar3DShapes";
 import { dcsDateToIso, isoToDcsDate } from "../ui/DateRangePicker";
-import { Donut3DChart } from "../ui/Donut3DChart";
-import { ExpandableChartCard } from "../ui/ExpandableChartCard";
+import { ErrorBoundary } from "../ui/ErrorBoundary";
+import { PageLoader } from "../ui/PageLoader";
 import { TablePagination } from "../ui/TablePagination";
 import { useAgentDirectory } from "../../utils/agentDirectory";
+import type { BagPieDimension } from "./bags/BagAnalyticsView";
+import type {
+  MissingBtAuditRow,
+  MissingBtFilterMode,
+} from "./bags/BagMissingDetailsView";
+import { BagDetailDrawer } from "./bags/BagDetailDrawer";
+import { BabyBottleIcon } from "./BabyBottleIcon";
+
+const BagAnalyticsView = lazy(() =>
+  import("./bags/BagAnalyticsView").then((m) => ({
+    default: m.BagAnalyticsView,
+  }))
+);
+const BagCancelledAuditView = lazy(() =>
+  import("./bags/BagCancelledAuditView").then((m) => ({
+    default: m.BagCancelledAuditView,
+  }))
+);
+const BagMissingDetailsView = lazy(() =>
+  import("./bags/BagMissingDetailsView").then((m) => ({
+    default: m.BagMissingDetailsView,
+  }))
+);
 
 interface BagExcessModuleProps {
   savedRecords: StoredManifestDayRecord[];
@@ -91,24 +99,25 @@ interface BagExcessModuleProps {
   emdDetailsMap: Record<string, EmdDocumentDetail>;
 }
 
-type BagViewMode = "LIST" | "ANALYTICS";
+type BagViewMode = "LIST" | "CXLD" | "ANALYTICS" | "MISSING_BT";
 type DateFilterMode = "SINGLE" | "RANGE" | "ALL";
 type BagComplianceFilter =
   | "ALL"
   | "EXCESS_PAX"
   | "ECART_NON_COUVERT"
   | "COUVERT_EMD"
+  | "EMD_DISCREPANCY"
   | "INFANT";
 type BagStatusFilter =
   | "ALL"
   | "CXLD"
+  | "DEST_MISMATCH"
   | "VOLSEP"
   | "PRIORITY"
   | "EXCESS_BAG"
   | "HAS_PNR_BT"
   | "NO_PNR_BT"
   | "MISSING_WEIGHT";
-type BagPieDimension = "STATUS" | "COMPLIANCE";
 
 interface FlightEntryMeta {
   flight: ManifestFlight;
@@ -128,10 +137,12 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
   emdDetailsMap,
 }) => {
   const { locale, pick } = useLanguage();
-  const { isDark } = useTheme();
   const { resolveAgentName } = useAgentDirectory();
 
   const [viewMode, setViewMode] = useState<BagViewMode>("LIST");
+  const [renderedViewMode, setRenderedViewMode] = useState<BagViewMode>("LIST");
+  const [isViewTransitioning, setIsViewTransitioning] = useState(false);
+
   const [dateFilterMode, setDateFilterMode] =
     useState<DateFilterMode>("SINGLE");
   const [selectedSingleDate, setSelectedSingleDate] =
@@ -157,13 +168,48 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
   const [pieDimension, setPieDimension] = useState<BagPieDimension>("STATUS");
   const [selectedBagId, setSelectedBagId] = useState<string | null>(null);
   const [copiedBagTag, setCopiedBagTag] = useState<string | null>(null);
-  const [copiedCmds, setCopiedCmds] = useState(false);
+  const [copiedRequests, setCopiedRequests] = useState(false);
+  const [copiedSinglePnr, setCopiedSinglePnr] = useState<string | null>(null);
+  const [missingFilterMode, setMissingFilterMode] =
+    useState<MissingBtFilterMode>("ALL");
+  const [selectedMissingPnrs, setSelectedMissingPnrs] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [missingPage, setMissingPage] = useState<number>(1);
+  const [missingPageSize, setMissingPageSize] = useState<number>(50);
+  const [showMissingPreview, setShowMissingPreview] = useState(false);
+  const [copiedMissingRequests, setCopiedMissingRequests] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<{
     type: "success" | "error" | "info";
     text: string;
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Smooth double-rAF transition when switching sub-menus so spinner paints cleanly before heavy tables/charts
+  useEffect(() => {
+    if (viewMode === renderedViewMode) {
+      setIsViewTransitioning(false);
+      return;
+    }
+    setIsViewTransitioning(true);
+    let innerRaf = 0;
+    const outerRaf = requestAnimationFrame(() => {
+      innerRaf = requestAnimationFrame(() => {
+        setRenderedViewMode(viewMode);
+        setIsViewTransitioning(false);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(outerRaf);
+      if (innerRaf) cancelAnimationFrame(innerRaf);
+    };
+  }, [viewMode, renderedViewMode]);
+
+  const handleSelectViewMode = (next: BagViewMode) => {
+    if (next === viewMode) return;
+    setViewMode(next);
+  };
 
   // Use pre-deduplicated archive flights from parent when available
   const allFlights = useMemo<ManifestFlight[]>(() => {
@@ -184,7 +230,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     return Array.from(byId.values());
   }, [allArchiveFlights, savedRecords, activeManifest]);
 
-  // Pre-compute lightweight flight date/label metadata once (O(flights))
   const flightEntries = useMemo<FlightEntryMeta[]>(() => {
     return allFlights.map((flight) => {
       const dateNorm = normalizeDcsFlightDate(flight.date);
@@ -201,9 +246,11 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     });
   }, [allFlights]);
 
-  // Sorted distinct manifest dates + ISO equivalents for calendar inputs
   const availableDateEntries = useMemo(() => {
-    const map = new Map<string, { dcs: string; iso: string; sortOrder: number }>();
+    const map = new Map<
+      string,
+      { dcs: string; iso: string; sortOrder: number }
+    >();
     for (const fe of flightEntries) {
       if (!fe.dateNorm) continue;
       const prev = map.get(fe.dateNorm);
@@ -227,7 +274,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
   const maxAvailableIso =
     availableDateEntries[availableDateEntries.length - 1]?.iso || "";
 
-  // Synchronously resolve effective dates without waiting for a second useEffect render
   const effectiveSingleDate = useMemo(() => {
     if (availableDates.length === 0) return "ALL";
     if (selectedSingleDate === "ALL") return "ALL";
@@ -251,16 +297,23 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
       : [effectiveRangeEndIso, effectiveRangeStartIso];
   }, [effectiveRangeStartIso, effectiveRangeEndIso]);
 
-  // Filter flights by date, flight, and origin BEFORE iterating/reconciling passengers
   const scopedFlightEntries = useMemo(() => {
     return flightEntries.filter((fe) => {
       if (dateFilterMode === "SINGLE" && effectiveSingleDate !== "ALL") {
         if (fe.dateNorm !== effectiveSingleDate) return false;
       } else if (dateFilterMode === "RANGE") {
-        if (orderedRangeStartIso && fe.dateIso && fe.dateIso < orderedRangeStartIso) {
+        if (
+          orderedRangeStartIso &&
+          fe.dateIso &&
+          fe.dateIso < orderedRangeStartIso
+        ) {
           return false;
         }
-        if (orderedRangeEndIso && fe.dateIso && fe.dateIso > orderedRangeEndIso) {
+        if (
+          orderedRangeEndIso &&
+          fe.dateIso &&
+          fe.dateIso > orderedRangeEndIso
+        ) {
           return false;
         }
       }
@@ -282,7 +335,7 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     selectedOrigin,
   ]);
 
-  // Build deduplicated individual bag rows (one row per physical bag tag across multi-leg flights)
+  // Deduplicated individual bag rows with dynamic compliance & Pax Dest vs Bag Dest check
   const scopedBagRows = useMemo<BagItemAuditRow[]>(() => {
     interface CandidateBagLeg {
       bag: BagItemAuditRow["bag"];
@@ -299,8 +352,11 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
 
     for (const fe of scopedFlightEntries) {
       const { flight, dateNorm, dateSortOrder, flightLabel } = fe;
-      const depNum = parseInt((flight.departureTime || "0").replace(/\D/g, ""), 10) || 0;
-      const legOrderKey = `${String(dateSortOrder).padStart(10, "0")}-${String(depNum).padStart(4, "0")}`;
+      const depNum =
+        parseInt((flight.departureTime || "0").replace(/\D/g, ""), 10) || 0;
+      const legOrderKey = `${String(dateSortOrder).padStart(10, "0")}-${String(
+        depNum
+      ).padStart(4, "0")}`;
       const passengers = flight.passengers;
 
       for (let pIdx = 0; pIdx < passengers.length; pIdx++) {
@@ -317,7 +373,9 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         for (let bIdx = 0; bIdx < reconciled.bags.length; bIdx++) {
           const bag = reconciled.bags[bIdx];
           if (!bag.tag) continue;
-          const personKey = pnrNorm || (pax.lastName || pax.fullNameDisplay || "").trim().toUpperCase();
+          const personKey =
+            pnrNorm ||
+            (pax.lastName || pax.fullNameDisplay || "").trim().toUpperCase();
           const dedupKey = `${bag.tag}|${personKey}`;
           const list = groupedByTag.get(dedupKey) || [];
           list.push({
@@ -337,7 +395,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
 
     const rows: BagItemAuditRow[] = [];
     for (const [dedupKey, legs] of groupedByTag.entries()) {
-      // Sort chronologically in UTC: earliest UTC date/departure first
       const sortedLegs = [...legs].sort((a, b) => {
         const utcCmp = compareChronologicalPointsUtc(
           {
@@ -363,16 +420,17 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         sortedLegs.find((l) => !l.pax.isTransitMarker) || sortedLegs[0];
       const lastEntry = sortedLegs[sortedLegs.length - 1];
 
-      // Merge bag flags & details across matched occurrences
       const mergedBag = { ...primaryEntry.bag };
       for (const l of sortedLegs) {
         if (l.bag.fromPnrBt && !mergedBag.fromPnrBt) {
           mergedBag.fromPnrBt = true;
-          mergedBag.checkinStation = l.bag.checkinStation || mergedBag.checkinStation;
+          mergedBag.checkinStation =
+            l.bag.checkinStation || mergedBag.checkinStation;
           mergedBag.checkinAgent = l.bag.checkinAgent || mergedBag.checkinAgent;
           mergedBag.checkinTime = l.bag.checkinTime || mergedBag.checkinTime;
           mergedBag.checkinDate = l.bag.checkinDate || mergedBag.checkinDate;
-          mergedBag.checkinTimestamp = l.bag.checkinTimestamp || mergedBag.checkinTimestamp;
+          mergedBag.checkinTimestamp =
+            l.bag.checkinTimestamp || mergedBag.checkinTimestamp;
           mergedBag.statuses = l.bag.statuses || mergedBag.statuses;
         }
         if (l.bag.isCancelled) mergedBag.isCancelled = true;
@@ -382,13 +440,15 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
           mergedBag.isExcessMarked = true;
           mergedBag.excessReason = mergedBag.excessReason || l.bag.excessReason;
         }
-        if ((!mergedBag.weight || mergedBag.hasMissingWeight) && l.bag.weight > 0) {
+        if (
+          (!mergedBag.weight || mergedBag.hasMissingWeight) &&
+          l.bag.weight > 0
+        ) {
           mergedBag.weight = l.bag.weight;
           mergedBag.hasMissingWeight = false;
         }
       }
 
-      // Origin: bag check-in airport (excluding central HDQ) -> earliest *PNR*BT board point -> manifest origin
       const pnrBtOriginLeg = primaryEntry.reconciled.matchedSections
         .flatMap((s) => s.routingLegs)
         .find((rl) => rl.boardPoint);
@@ -403,65 +463,38 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         primaryEntry.flight.origin ||
         "";
 
-      // Final destination: *PNR*BT bag destination -> last routing leg off-point -> outbound connection -> manifest dest
       const allBtLegs = primaryEntry.reconciled.matchedSections.flatMap(
         (s) => s.routingLegs
       );
       const lastBtOffPoint =
         allBtLegs.length > 0 ? allBtLegs[allBtLegs.length - 1].offPoint : "";
-      const bagFinalDest =
-        mergedBag.destination ||
-        lastBtOffPoint ||
+      const rawBtBagDest = mergedBag.destination || "";
+      const paxFinalDest = (
         lastEntry.pax.outboundFlight?.destination ||
-        lastEntry.pax.baggageDestination ||
+        lastBtOffPoint ||
         lastEntry.pax.destination ||
         lastEntry.flight.primaryDestination ||
-        "";
+        rawBtBagDest ||
+        ""
+      ).toUpperCase();
+      const bagFinalDest = (
+        rawBtBagDest ||
+        lastEntry.pax.baggageDestination ||
+        primaryEntry.pax.baggageDestination ||
+        lastBtOffPoint ||
+        lastEntry.pax.outboundFlight?.destination ||
+        lastEntry.pax.destination ||
+        lastEntry.flight.primaryDestination ||
+        ""
+      ).toUpperCase();
       mergedBag.destination = bagFinalDest;
+      const hasDestMismatch = Boolean(
+        paxFinalDest && bagFinalDest && paxFinalDest !== bagFinalDest
+      );
 
-      // Build Complete Routing chain (e.g. "ACC → LFW (KP 21) → DSS (KP 50)")
-      const routingParts: string[] = [];
       const legFlightsSet = new Set<string>();
       for (const l of sortedLegs) {
         legFlightsSet.add(l.flightLabel);
-      }
-
-      const uniqueRoutesFromLegs: { from: string; to: string; flt: string }[] = [];
-      for (const l of sortedLegs) {
-        const from = l.flight.origin;
-        const to = l.pax.destination || l.flight.primaryDestination;
-        if (
-          !uniqueRoutesFromLegs.some(
-            (r) => r.from === from && r.to === to && r.flt === l.flightLabel
-          )
-        ) {
-          uniqueRoutesFromLegs.push({ from, to, flt: l.flightLabel });
-        }
-      }
-
-      if (uniqueRoutesFromLegs.length > 0) {
-        const inbound = primaryEntry.pax.inboundFlight;
-        if (
-          inbound?.origin &&
-          inbound.origin !== uniqueRoutesFromLegs[0].from
-        ) {
-          routingParts.push(
-            `${inbound.origin} (${inbound.carrier} ${inbound.flightNumber})`
-          );
-        }
-        uniqueRoutesFromLegs.forEach((seg, idx) => {
-          if (idx === 0) {
-            routingParts.push(seg.from);
-          }
-          routingParts.push(`${seg.to} (${seg.flt})`);
-        });
-        const outbound = lastEntry.pax.outboundFlight;
-        const lastTo = uniqueRoutesFromLegs[uniqueRoutesFromLegs.length - 1].to;
-        if (outbound?.destination && outbound.destination !== lastTo) {
-          routingParts.push(
-            `${outbound.destination} (${outbound.carrier} ${outbound.flightNumber})`
-          );
-        }
       }
 
       const btRawRouting = primaryEntry.reconciled.matchedSections
@@ -485,7 +518,15 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
 
       const legFlights = Array.from(legFlightsSet);
       const displayFlightLabel =
-        legFlights.length > 1 ? legFlights.join(" / ") : primaryEntry.flightLabel;
+        legFlights.length > 1
+          ? legFlights.join(" / ")
+          : primaryEntry.flightLabel;
+
+      const dynamic = computePassengerDynamicCompliance(
+        primaryEntry.pax,
+        primaryEntry.reconciled,
+        emdDetailsMap
+      );
 
       rows.push({
         id: `${primaryEntry.flight.id}-${dedupKey}`,
@@ -498,7 +539,15 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         legFlights,
         origin: bagOrigin,
         destination: bagFinalDest,
+        paxDestination: paxFinalDest,
+        bagDestination: bagFinalDest,
+        hasDestMismatch,
         fullRouting,
+        dynamicCompliance: dynamic.compliance,
+        excessRequiredCount: dynamic.excessRequired,
+        emdExcessQty: dynamic.emdExcessQty,
+        emdExcessWeightKg: dynamic.emdExcessWeightKg,
+        hasEmdDiscrepancy: dynamic.hasEmdDiscrepancy,
         pax: primaryEntry.pax,
         flight: primaryEntry.flight,
         reconciled: primaryEntry.reconciled,
@@ -506,9 +555,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     }
 
     return rows;
-  }, [scopedFlightEntries, bagDetailsMap]);
+  }, [scopedFlightEntries, bagDetailsMap, emdDetailsMap]);
 
-  // Filter options derived cleanly (flights/origins from flightEntries, stations/agents from scopedBagRows)
   const filterOptions = useMemo(() => {
     const flightsSet = new Set<string>();
     const originsSet = new Set<string>();
@@ -532,29 +580,113 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     };
   }, [flightEntries, scopedBagRows]);
 
-  // Filtered bag rows
-  const filteredBagRows = useMemo(() => {
+  // Pre-filter rows by station, agent & search term (shared with CXLD tab)
+  const commonFilteredRows = useMemo(() => {
     const q = searchTerm.trim().toUpperCase();
+    return scopedBagRows.filter((r) => {
+      const b = r.bag;
+      const p = r.pax;
+      if (
+        selectedCheckinStation !== "ALL" &&
+        b.checkinStation !== selectedCheckinStation
+      ) {
+        return false;
+      }
+      if (
+        selectedCheckinAgent !== "ALL" &&
+        b.checkinAgent !== selectedCheckinAgent
+      ) {
+        return false;
+      }
+      if (q) {
+        const resolvedCheckinAgent = b.checkinAgent
+          ? resolveAgentName({
+              compositeCode: b.checkinAgent,
+              station: b.checkinStation || r.origin,
+            })
+          : "";
+        const hay = [
+          b.tag,
+          `${b.carrier || "KP"} ${b.tag}`,
+          b.destination || "",
+          b.checkinAgent || "",
+          resolvedCheckinAgent,
+          b.checkinStation || "",
+          b.statuses?.join(" ") || "",
+          p.fullNameDisplay,
+          p.pnr || "",
+          p.seat || "",
+          r.flightLabel,
+          r.fullRouting || "",
+          r.origin,
+          r.destination,
+          r.paxDestination || "",
+          r.bagDestination || "",
+          ...p.emdNumbers,
+        ]
+          .join(" ")
+          .toUpperCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    scopedBagRows,
+    selectedCheckinStation,
+    selectedCheckinAgent,
+    searchTerm,
+    resolveAgentName,
+  ]);
 
-    return scopedBagRows
+  // Quick badge counters over commonFilteredRows
+  const quickCounts = useMemo(() => {
+    let destMismatch = 0;
+    let cxld = 0;
+    let excessBag = 0;
+    let uncovered = 0;
+    let emdDiscrepancy = 0;
+    let volSep = 0;
+    let priority = 0;
+    let missingWeight = 0;
+
+    for (const r of commonFilteredRows) {
+      const b = r.bag;
+      if (r.hasDestMismatch) destMismatch++;
+      if (b.isCancelled) {
+        cxld++;
+        continue;
+      }
+      if (b.isExcessMarked) excessBag++;
+      if (r.dynamicCompliance === "ECART_NON_COUVERT") uncovered++;
+      if (r.hasEmdDiscrepancy) emdDiscrepancy++;
+      if (b.isVolSep) volSep++;
+      if (b.isPriority) priority++;
+      if (b.hasMissingWeight || b.weight <= 0) missingWeight++;
+    }
+
+    return {
+      destMismatch,
+      cxld,
+      excessBag,
+      uncovered,
+      emdDiscrepancy,
+      volSep,
+      priority,
+      missingWeight,
+    };
+  }, [commonFilteredRows]);
+
+  const filteredBagRows = useMemo(() => {
+    return commonFilteredRows
       .filter((r) => {
         const b = r.bag;
         const p = r.pax;
-
-        if (
-          selectedCheckinStation !== "ALL" &&
-          b.checkinStation !== selectedCheckinStation
-        ) {
-          return false;
-        }
-        if (
-          selectedCheckinAgent !== "ALL" &&
-          b.checkinAgent !== selectedCheckinAgent
-        ) {
-          return false;
-        }
+        const dynComp = r.dynamicCompliance || "CONFORME";
 
         if (bagStatusFilter === "CXLD" && !b.isCancelled) return false;
+        if (bagStatusFilter === "DEST_MISMATCH" && !r.hasDestMismatch) {
+          return false;
+        }
         if (bagStatusFilter === "VOLSEP" && !b.isVolSep) return false;
         if (bagStatusFilter === "PRIORITY" && !b.isPriority) return false;
         if (
@@ -574,21 +706,28 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
 
         if (
           complianceFilter === "EXCESS_PAX" &&
-          !b.isExcessMarked &&
-          p.baggageCompliance !== "ECART_NON_COUVERT" &&
-          p.baggageCompliance !== "COUVERT_EMD"
+          (b.isCancelled ||
+            (!b.isExcessMarked &&
+              dynComp !== "ECART_NON_COUVERT" &&
+              dynComp !== "COUVERT_EMD"))
         ) {
           return false;
         }
         if (
           complianceFilter === "ECART_NON_COUVERT" &&
-          p.baggageCompliance !== "ECART_NON_COUVERT"
+          (b.isCancelled || dynComp !== "ECART_NON_COUVERT")
         ) {
           return false;
         }
         if (
           complianceFilter === "COUVERT_EMD" &&
-          p.baggageCompliance !== "COUVERT_EMD"
+          (b.isCancelled || dynComp !== "COUVERT_EMD")
+        ) {
+          return false;
+        }
+        if (
+          complianceFilter === "EMD_DISCREPANCY" &&
+          (b.isCancelled || !r.hasEmdDiscrepancy)
         ) {
           return false;
         }
@@ -596,39 +735,12 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
           return false;
         }
 
-        if (q) {
-          const resolvedCheckinAgent = b.checkinAgent
-            ? resolveAgentName({
-                compositeCode: b.checkinAgent,
-                station: b.checkinStation || r.origin,
-              })
-            : "";
-          const hay = [
-            b.tag,
-            `${b.carrier || "KP"} ${b.tag}`,
-            b.destination || "",
-            b.checkinAgent || "",
-            resolvedCheckinAgent,
-            b.checkinStation || "",
-            b.statuses?.join(" ") || "",
-            p.fullNameDisplay,
-            p.pnr || "",
-            p.seat || "",
-            r.flightLabel,
-            r.fullRouting || "",
-            r.origin,
-            r.destination,
-            ...p.emdNumbers,
-          ]
-            .join(" ")
-            .toUpperCase();
-          if (!hay.includes(q)) return false;
-        }
-
         return true;
       })
       .sort(
         (a, b) =>
+          Number(Boolean(b.hasDestMismatch)) -
+            Number(Boolean(a.hasDestMismatch)) ||
           Number(Boolean(b.bag.isCancelled)) -
             Number(Boolean(a.bag.isCancelled)) ||
           Number(Boolean(b.bag.isExcessMarked)) -
@@ -636,16 +748,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
           (b.bag.weight || 0) - (a.bag.weight || 0) ||
           a.bagTag.localeCompare(b.bagTag)
       );
-  }, [
-    scopedBagRows,
-    selectedCheckinStation,
-    selectedCheckinAgent,
-    bagStatusFilter,
-    complianceFilter,
-    searchTerm,
-  ]);
+  }, [commonFilteredRows, bagStatusFilter, complianceFilter]);
 
-  // Pagination slice
   const totalPages = Math.max(1, Math.ceil(filteredBagRows.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
   const paginatedBagRows = useMemo(() => {
@@ -669,13 +773,12 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     searchTerm,
   ]);
 
-  // Keep side drawer synchronized
   const activeSelectedRow = useMemo(() => {
     if (!selectedBagId) return null;
     return scopedBagRows.find((r) => r.id === selectedBagId) || null;
   }, [selectedBagId, scopedBagRows]);
 
-  // KPI & Analytics aggregations computed accurately from filteredBagRows (deduplicating passenger counts)
+  // Dynamic KPI & Analytics aggregations (excluding cancelled bags from excess, gaps, compliance & weight)
   const summary = useMemo(() => {
     let activeBags = 0;
     let totalWeightKg = 0;
@@ -685,8 +788,11 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     let excessPieces = 0;
     let excessWeightKg = 0;
     let withPnrBtCount = 0;
+    let destMismatchCount = 0;
+    let emdDiscrepancyCount = 0;
 
     const paxFlightMap = new Map<string, BagItemAuditRow>();
+    const destMismatchStnAcc = new Map<string, number>();
 
     const stationAcc = new Map<
       string,
@@ -733,11 +839,15 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     for (const r of filteredBagRows) {
       const b = r.bag;
       const paxKey = `${r.flightId}-${r.pax.id}`;
-      if (!paxFlightMap.has(paxKey)) {
-        paxFlightMap.set(paxKey, r);
-      }
+      const dynComp = r.dynamicCompliance || "CONFORME";
 
       if (b.fromPnrBt) withPnrBtCount++;
+
+      const stKey = b.checkinStation || r.origin || "N/D";
+      if (r.hasDestMismatch) {
+        destMismatchCount++;
+        destMismatchStnAcc.set(stKey, (destMismatchStnAcc.get(stKey) || 0) + 1);
+      }
 
       const isCxl = Boolean(b.isCancelled);
       const isEx = Boolean(b.isExcessMarked && !isCxl);
@@ -746,17 +856,20 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
       if (isCxl) {
         cancelledBags++;
       } else {
+        if (!paxFlightMap.has(paxKey)) {
+          paxFlightMap.set(paxKey, r);
+          if (r.hasEmdDiscrepancy) emdDiscrepancyCount++;
+        }
         activeBags++;
         totalWeightKg += wt;
-      }
-      if (b.isVolSep) volSepBags++;
-      if (b.isPriority) priorityBags++;
-      if (isEx) {
-        excessPieces++;
-        excessWeightKg += wt;
+        if (b.isVolSep) volSepBags++;
+        if (b.isPriority) priorityBags++;
+        if (isEx) {
+          excessPieces++;
+          excessWeightKg += wt;
+        }
       }
 
-      const stKey = b.checkinStation || r.origin || "N/D";
       const stBucket = stationAcc.get(stKey) || {
         station: stKey,
         flightIds: new Set<string>(),
@@ -773,27 +886,29 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         priorityBags: 0,
         totalWeightKg: 0,
       };
-      stBucket.flightIds.add(r.flightId);
-      stBucket.totalBags++;
-      if (!stBucket.paxKeys.has(paxKey)) {
-        stBucket.paxKeys.add(paxKey);
-        if (r.pax.hasInfant) stBucket.infantPax++;
-        if (r.pax.baggageCompliance === "COUVERT_EMD") stBucket.coveredEmdPax++;
-        else if (r.pax.baggageCompliance === "ECART_NON_COUVERT") {
-          stBucket.uncoveredExcessPax++;
+      if (isCxl) {
+        stBucket.cancelledBags++;
+      } else {
+        stBucket.flightIds.add(r.flightId);
+        stBucket.totalBags++;
+        if (!stBucket.paxKeys.has(paxKey)) {
+          stBucket.paxKeys.add(paxKey);
+          if (r.pax.hasInfant) stBucket.infantPax++;
+          if (dynComp === "COUVERT_EMD") {
+            stBucket.coveredEmdPax++;
+          } else if (dynComp === "ECART_NON_COUVERT") {
+            stBucket.uncoveredExcessPax++;
+          }
         }
-      }
-      if (isCxl) stBucket.cancelledBags++;
-      else {
         stBucket.activeBags++;
         stBucket.totalWeightKg += wt;
+        if (isEx) {
+          stBucket.excessPieces++;
+          stBucket.excessWeightKg += wt;
+        }
+        if (b.isVolSep) stBucket.volSepBags++;
+        if (b.isPriority) stBucket.priorityBags++;
       }
-      if (isEx) {
-        stBucket.excessPieces++;
-        stBucket.excessWeightKg += wt;
-      }
-      if (b.isVolSep) stBucket.volSepBags++;
-      if (b.isPriority) stBucket.priorityBags++;
       stationAcc.set(stKey, stBucket);
 
       const flKey = `${r.flightLabel} · ${r.date}`;
@@ -839,10 +954,11 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     let infantPax = 0;
 
     for (const r of paxFlightMap.values()) {
+      const dynComp = r.dynamicCompliance || "CONFORME";
       if (r.pax.hasInfant) infantPax++;
-      if (r.pax.baggageCompliance === "ECART_NON_COUVERT") {
+      if (dynComp === "ECART_NON_COUVERT") {
         uncoveredExcessPax++;
-      } else if (r.pax.baggageCompliance === "COUVERT_EMD") {
+      } else if (dynComp === "COUVERT_EMD") {
         coveredEmdPax++;
       } else {
         compliantPax++;
@@ -898,6 +1014,13 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         totalBags: s.totalBags,
       }));
 
+    const destMismatchByStationChart = Array.from(destMismatchStnAcc.entries())
+      .map(([station, mismatchCount]) => ({ station, mismatchCount }))
+      .sort(
+        (a, b) =>
+          b.mismatchCount - a.mismatchCount || a.station.localeCompare(b.station)
+      );
+
     const flightChart = Array.from(flightAcc.values()).sort(
       (a, b) =>
         b.totalWeightKg - a.totalWeightKg ||
@@ -919,21 +1042,9 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         value: normalActiveBags,
         color: "#10B981",
       },
-      {
-        name: "CXLD",
-        value: cancelledBags,
-        color: "#E11D48",
-      },
-      {
-        name: "VOLSEP",
-        value: volSepBags,
-        color: "#F59E0B",
-      },
-      {
-        name: "PRIORITY",
-        value: priorityBags,
-        color: "#0EA5E9",
-      },
+      { name: "CXLD", value: cancelledBags, color: "#E11D48" },
+      { name: "VOLSEP", value: volSepBags, color: "#F59E0B" },
+      { name: "PRIORITY", value: priorityBags, color: "#0EA5E9" },
     ].filter((s) => s.value > 0);
 
     const compliancePie = [
@@ -956,7 +1067,7 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
 
     return {
       paxWithBags: paxFlightMap.size,
-      totalBagsCount: filteredBagRows.length,
+      totalBagsCount: activeBags,
       activeBags,
       totalWeightKg,
       cancelledBags,
@@ -966,11 +1077,14 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
       excessWeightKg,
       uncoveredExcessPax,
       coveredEmdPax,
+      emdDiscrepancyCount,
+      destMismatchCount,
       infantPax,
       withPnrBtCount,
       stationSummaryRows,
       stationChart,
       cancelledByStationChart,
+      destMismatchByStationChart,
       flightChart,
       dailyChart,
       statusPie,
@@ -978,11 +1092,13 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     };
   }, [filteredBagRows, pick]);
 
+  // Distinct PNRs for request file export
   const uniquePnrsInSelection = useMemo(() => {
     const hasBagSpecificFilter =
       selectedCheckinStation !== "ALL" ||
       selectedCheckinAgent !== "ALL" ||
-      bagStatusFilter !== "ALL";
+      bagStatusFilter !== "ALL" ||
+      complianceFilter !== "ALL";
 
     if (hasBagSpecificFilter) {
       const set = new Set<string>();
@@ -999,28 +1115,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
       for (const pax of fe.flight.passengers) {
         const pnr = normalizePnrCode(pax.pnr);
         if (pnr.length < 5) continue;
-
-        if (complianceFilter === "INFANT" && !pax.hasInfant) continue;
-        if (
-          complianceFilter === "ECART_NON_COUVERT" &&
-          pax.baggageCompliance !== "ECART_NON_COUVERT"
-        ) {
-          continue;
-        }
-        if (
-          complianceFilter === "COUVERT_EMD" &&
-          pax.baggageCompliance !== "COUVERT_EMD"
-        ) {
-          continue;
-        }
-        if (
-          complianceFilter === "EXCESS_PAX" &&
-          pax.baggageCompliance !== "ECART_NON_COUVERT" &&
-          pax.baggageCompliance !== "COUVERT_EMD"
-        ) {
-          continue;
-        }
-
         if (q) {
           const hay = [
             pax.fullNameDisplay,
@@ -1036,7 +1130,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
             .toUpperCase();
           if (!hay.includes(q)) continue;
         }
-
         set.add(pnr);
       }
     }
@@ -1050,6 +1143,344 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     complianceFilter,
     searchTerm,
   ]);
+
+  // Missing imported baggage details audit across all distinct PNRs
+  const missingBtAudit = useMemo(() => {
+    interface MutableGroup {
+      key: string;
+      pnr: string;
+      isValidPnr: boolean;
+      hasAnyPnrBtRecord: boolean;
+      hasManifestBags: boolean;
+      passengers: Set<string>;
+      flights: Set<string>;
+      dates: Set<string>;
+      origins: Set<string>;
+      destinations: Set<string>;
+      missingTags: Set<string>;
+      declaredFallbackCount: number;
+      missingWeightCount: number;
+      knownWeightKg: number;
+      hasExcess: boolean;
+    }
+
+    const ensureGroup = (
+      groups: Map<string, MutableGroup>,
+      key: string,
+      pnr: string,
+      isValidPnr: boolean,
+      hasAnyPnrBtRecord: boolean
+    ): MutableGroup => {
+      let g = groups.get(key);
+      if (!g) {
+        g = {
+          key,
+          pnr,
+          isValidPnr,
+          hasAnyPnrBtRecord,
+          hasManifestBags: false,
+          passengers: new Set(),
+          flights: new Set(),
+          dates: new Set(),
+          origins: new Set(),
+          destinations: new Set(),
+          missingTags: new Set(),
+          declaredFallbackCount: 0,
+          missingWeightCount: 0,
+          knownWeightKg: 0,
+          hasExcess: false,
+        };
+        groups.set(key, g);
+      }
+      return g;
+    };
+
+    const groups = new Map<string, MutableGroup>();
+    const pnrTotalTags = new Map<string, Set<string>>();
+    const allDistinctPnrs = new Set<string>();
+    const importedDistinctPnrsSet = new Set<string>();
+    let totalScopedBags = 0;
+    let importedScopedBags = 0;
+
+    for (const r of scopedBagRows) {
+      totalScopedBags += 1;
+      const pnr = normalizePnrCode(r.pax.pnr);
+      const isValidPnr = pnr.length >= 5;
+      const key = isValidPnr
+        ? pnr
+        : `__NO_PNR__:${(r.pax.fullNameDisplay || r.bag.tag)
+            .trim()
+            .toUpperCase()}`;
+
+      if (!pnrTotalTags.has(key)) pnrTotalTags.set(key, new Set());
+      if (r.bag.tag) pnrTotalTags.get(key)!.add(r.bag.tag);
+
+      if (r.bag.fromPnrBt) {
+        importedScopedBags += 1;
+        continue;
+      }
+
+      const g = ensureGroup(
+        groups,
+        key,
+        pnr,
+        isValidPnr,
+        isValidPnr && Boolean(bagDetailsMap[pnr])
+      );
+      g.hasManifestBags = true;
+      if (r.pax.fullNameDisplay) g.passengers.add(r.pax.fullNameDisplay);
+      if (r.flightLabel) g.flights.add(r.flightLabel);
+      if (r.date) g.dates.add(r.date);
+      if (r.origin) g.origins.add(r.origin);
+      if (r.destination) g.destinations.add(r.destination);
+      if (r.bag.tag) g.missingTags.add(r.bag.tag);
+      if (r.bag.hasMissingWeight || r.bag.weight <= 0) {
+        g.missingWeightCount += 1;
+      } else {
+        g.knownWeightKg += r.bag.weight;
+      }
+      if (
+        !r.bag.isCancelled &&
+        (r.bag.isExcessMarked ||
+          r.dynamicCompliance === "ECART_NON_COUVERT" ||
+          r.dynamicCompliance === "COUVERT_EMD")
+      ) {
+        g.hasExcess = true;
+      }
+    }
+
+    for (const fe of scopedFlightEntries) {
+      for (const pax of fe.flight.passengers) {
+        const pnr = normalizePnrCode(pax.pnr);
+        const isValidPnr = pnr.length >= 5;
+        const hasImportedRecord = isValidPnr && Boolean(bagDetailsMap[pnr]);
+
+        if (isValidPnr) {
+          allDistinctPnrs.add(pnr);
+          if (hasImportedRecord) importedDistinctPnrsSet.add(pnr);
+        }
+
+        const declared = Math.max(
+          pax.bagsDeclaredCount || 0,
+          pax.bagsTotalDeclaredLine?.count || 0
+        );
+        const hasTagOnManifest = Boolean(pax.bags && pax.bags.length > 0);
+        const hasBagEvidence = declared > 0 || (pax.totalBagWeight || 0) > 0;
+
+        if (hasImportedRecord) {
+          const existing = groups.get(pnr);
+          if (existing && pax.fullNameDisplay) {
+            existing.passengers.add(pax.fullNameDisplay);
+          }
+          continue;
+        }
+
+        if (!isValidPnr && !hasBagEvidence && !hasTagOnManifest) continue;
+
+        const key = isValidPnr
+          ? pnr
+          : `__NO_PNR__:${(pax.fullNameDisplay || fe.flightLabel)
+              .trim()
+              .toUpperCase()}`;
+        const g = ensureGroup(groups, key, pnr, isValidPnr, false);
+
+        if (pax.fullNameDisplay) g.passengers.add(pax.fullNameDisplay);
+        if (fe.flightLabel) g.flights.add(fe.flightLabel);
+        if (fe.dateNorm) g.dates.add(fe.dateNorm);
+        if (fe.flight.origin) g.origins.add(fe.flight.origin);
+        if (pax.destination || fe.flight.primaryDestination) {
+          g.destinations.add(pax.destination || fe.flight.primaryDestination);
+        }
+
+        if (hasBagEvidence && !hasTagOnManifest) {
+          g.hasManifestBags = true;
+          g.declaredFallbackCount = Math.max(
+            g.declaredFallbackCount,
+            declared || 1
+          );
+          if ((pax.totalBagWeight || 0) <= 0) {
+            g.missingWeightCount += declared || 1;
+          } else {
+            g.knownWeightKg += pax.totalBagWeight || 0;
+          }
+        }
+        if (
+          hasBagEvidence &&
+          (pax.baggageCompliance === "ECART_NON_COUVERT" ||
+            pax.baggageCompliance === "COUVERT_EMD")
+        ) {
+          g.hasExcess = true;
+        }
+      }
+    }
+
+    const rows: MissingBtAuditRow[] = Array.from(groups.values())
+      .map((g) => {
+        const totalTagsForKey = pnrTotalTags.get(g.key)?.size || 0;
+        const missingBagsCount =
+          g.missingTags.size > 0 ? g.missingTags.size : g.declaredFallbackCount;
+        const totalBagsCount = Math.max(totalTagsForKey, missingBagsCount);
+        const status: "PNR_ABSENT" | "TAG_PARTIAL" = g.hasAnyPnrBtRecord
+          ? "TAG_PARTIAL"
+          : "PNR_ABSENT";
+        return {
+          key: g.key,
+          pnr: g.pnr,
+          isValidPnr: g.isValidPnr,
+          status,
+          hasManifestBags: g.hasManifestBags,
+          passengers: Array.from(g.passengers).sort(),
+          flights: Array.from(g.flights).sort(),
+          dates: Array.from(g.dates).sort(),
+          origins: Array.from(g.origins).sort(),
+          destinations: Array.from(g.destinations).sort(),
+          tags: Array.from(g.missingTags).sort(),
+          missingBagsCount,
+          totalBagsCount,
+          missingWeightCount: g.missingWeightCount,
+          knownWeightKg: Math.round(g.knownWeightKg),
+          hasExcess: g.hasExcess,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isValidPnr !== b.isValidPnr) return a.isValidPnr ? -1 : 1;
+        if (a.hasManifestBags !== b.hasManifestBags) {
+          return a.hasManifestBags ? -1 : 1;
+        }
+        if (b.missingBagsCount !== a.missingBagsCount) {
+          return b.missingBagsCount - a.missingBagsCount;
+        }
+        return (a.pnr || a.key).localeCompare(b.pnr || b.key);
+      });
+
+    const missingScopedBags = Math.max(0, totalScopedBags - importedScopedBags);
+    const coveragePct =
+      totalScopedBags > 0
+        ? Number(((importedScopedBags / totalScopedBags) * 100).toFixed(1))
+        : 100;
+    const totalDistinctPnrs = allDistinctPnrs.size;
+    const importedDistinctPnrs = importedDistinctPnrsSet.size;
+    const pnrCoveragePct =
+      totalDistinctPnrs > 0
+        ? Number(((importedDistinctPnrs / totalDistinctPnrs) * 100).toFixed(1))
+        : 100;
+    const validMissingPnrsCount = rows.filter((r) => r.isValidPnr).length;
+    const pnrAbsentCount = rows.filter((r) => r.status === "PNR_ABSENT").length;
+    const tagPartialCount = rows.filter((r) => r.status === "TAG_PARTIAL").length;
+    const noManifestBagsPnrsCount = rows.filter(
+      (r) => !r.hasManifestBags
+    ).length;
+    const missingWeightPnrsCount = rows.filter(
+      (r) => r.missingWeightCount > 0
+    ).length;
+    const excessPnrsCount = rows.filter((r) => r.hasExcess).length;
+    const impactedOrigins = new Set(rows.flatMap((r) => r.origins));
+    const impactedFlights = new Set(rows.flatMap((r) => r.flights));
+
+    return {
+      rows,
+      summary: {
+        totalScopedBags,
+        importedScopedBags,
+        missingScopedBags,
+        coveragePct,
+        totalDistinctPnrs,
+        importedDistinctPnrs,
+        pnrCoveragePct,
+        validMissingPnrsCount,
+        pnrAbsentCount,
+        tagPartialCount,
+        noManifestBagsPnrsCount,
+        missingWeightPnrsCount,
+        excessPnrsCount,
+        impactedOriginsCount: impactedOrigins.size,
+        impactedFlightsCount: impactedFlights.size,
+      },
+    };
+  }, [scopedBagRows, scopedFlightEntries, bagDetailsMap]);
+
+  const filteredMissingBtRows = useMemo(() => {
+    const q = searchTerm.trim().toUpperCase();
+    return missingBtAudit.rows.filter((r) => {
+      if (missingFilterMode === "PNR_ABSENT" && r.status !== "PNR_ABSENT") {
+        return false;
+      }
+      if (missingFilterMode === "TAG_PARTIAL" && r.status !== "TAG_PARTIAL") {
+        return false;
+      }
+      if (missingFilterMode === "NO_MANIFEST_BAG" && r.hasManifestBags) {
+        return false;
+      }
+      if (
+        missingFilterMode === "MISSING_WEIGHT" &&
+        r.missingWeightCount <= 0
+      ) {
+        return false;
+      }
+      if (missingFilterMode === "EXCESS_ONLY" && !r.hasExcess) {
+        return false;
+      }
+      if (q) {
+        const hay = [
+          r.pnr,
+          ...r.passengers,
+          ...r.flights,
+          ...r.dates,
+          ...r.origins,
+          ...r.destinations,
+          ...r.tags,
+        ]
+          .join(" ")
+          .toUpperCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [missingBtAudit.rows, missingFilterMode, searchTerm]);
+
+  useEffect(() => {
+    setMissingPage(1);
+  }, [
+    dateFilterMode,
+    effectiveSingleDate,
+    orderedRangeStartIso,
+    orderedRangeEndIso,
+    selectedFlight,
+    selectedOrigin,
+    missingFilterMode,
+    searchTerm,
+  ]);
+
+  const paginatedMissingBtRows = useMemo(() => {
+    const start = (missingPage - 1) * missingPageSize;
+    return filteredMissingBtRows.slice(start, start + missingPageSize);
+  }, [filteredMissingBtRows, missingPage, missingPageSize]);
+
+  const filteredValidMissingPnrs = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          filteredMissingBtRows.filter((r) => r.isValidPnr).map((r) => r.pnr)
+        )
+      ).sort(),
+    [filteredMissingBtRows]
+  );
+
+  const missingBtTargetPnrs = useMemo(() => {
+    if (selectedMissingPnrs.size === 0) return filteredValidMissingPnrs;
+    return filteredValidMissingPnrs.filter((pnr) =>
+      selectedMissingPnrs.has(pnr)
+    );
+  }, [filteredValidMissingPnrs, selectedMissingPnrs]);
+
+  const missingPreviewText = useMemo(
+    () => generatePnrBtWincmdText(missingBtTargetPnrs),
+    [missingBtTargetPnrs]
+  );
+
+  const allFilteredValidSelected =
+    filteredValidMissingPnrs.length > 0 &&
+    filteredValidMissingPnrs.every((pnr) => selectedMissingPnrs.has(pnr));
 
   const isMultiDateSelected = useMemo(() => {
     if (dateFilterMode === "RANGE") {
@@ -1082,7 +1513,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
       orderedRangeStartIso &&
       orderedRangeEndIso
     ) {
-      const startDcs = isoToDcsDate(orderedRangeStartIso) || orderedRangeStartIso;
+      const startDcs =
+        isoToDcsDate(orderedRangeStartIso) || orderedRangeStartIso;
       const endDcs = isoToDcsDate(orderedRangeEndIso) || orderedRangeEndIso;
       return `${startDcs} -> ${endDcs}`;
     }
@@ -1102,7 +1534,7 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     setTimeout(() => setCopiedBagTag(null), 1500);
   };
 
-  const handleDownloadPnrBtCmd = () => {
+  const handleDownloadRequests = () => {
     if (uniquePnrsInSelection.length === 0) {
       setFeedbackMessage({
         type: "error",
@@ -1121,13 +1553,13 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
     setFeedbackMessage({
       type: "success",
       text: pick(
-        `${totalCommands} commande(s) WINCMD("PTR*pnr*BT") extraite(s) en ${filesCount} fichier(s) (max 1300/fichier).`,
-        `${totalCommands} WINCMD("PTR*pnr*BT") command(s) exported across ${filesCount} file(s) (max 1300/file).`
+        `${totalCommands} requête(s) bagages exportée(s) en ${filesCount} fichier(s) (max 1300/fichier).`,
+        `${totalCommands} baggage request(s) exported across ${filesCount} file(s) (max 1300/file).`
       ),
     });
   };
 
-  const handleCopyPnrBtCmd = async () => {
+  const handleCopyRequests = async () => {
     const txt = generatePnrBtWincmdText(uniquePnrsInSelection);
     if (!txt) {
       setFeedbackMessage({
@@ -1137,18 +1569,94 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
       return;
     }
     await navigator.clipboard.writeText(txt);
-    setCopiedCmds(true);
-    setTimeout(() => setCopiedCmds(false), 1800);
+    setCopiedRequests(true);
+    setTimeout(() => setCopiedRequests(false), 1800);
     setFeedbackMessage({
       type: "info",
       text: pick(
-        `${uniquePnrsInSelection.length} commande(s) copiée(s).`,
-        `${uniquePnrsInSelection.length} command(s) copied.`
+        `${uniquePnrsInSelection.length} requête(s) copiée(s).`,
+        `${uniquePnrsInSelection.length} request(s) copied.`
       ),
     });
   };
 
-  const handleImportPnrBtFiles = async (
+  const handleDownloadMissingRequests = () => {
+    if (missingBtTargetPnrs.length === 0) {
+      setFeedbackMessage({
+        type: "error",
+        text: pick(
+          "Aucun PNR valide manquant à extraire.",
+          "No valid missing PNRs to export."
+        ),
+      });
+      return;
+    }
+    const { totalCommands, filesCount } = downloadPnrBtWincmdAnsi(
+      missingBtTargetPnrs,
+      `${scopeLabel}_MANQUANTS`,
+      1300
+    );
+    setFeedbackMessage({
+      type: "success",
+      text: pick(
+        `${totalCommands} requête(s) pour dossiers manquants exportée(s) en ${filesCount} fichier(s) (max 1300/fichier).`,
+        `${totalCommands} request(s) for missing records exported across ${filesCount} file(s) (max 1300/file).`
+      ),
+    });
+  };
+
+  const handleCopyMissingRequests = async () => {
+    if (!missingPreviewText) {
+      setFeedbackMessage({
+        type: "error",
+        text: pick("Aucune requête à copier.", "No requests to copy."),
+      });
+      return;
+    }
+    await navigator.clipboard.writeText(missingPreviewText);
+    setCopiedMissingRequests(true);
+    setTimeout(() => setCopiedMissingRequests(false), 1800);
+    setFeedbackMessage({
+      type: "info",
+      text: pick(
+        `${missingBtTargetPnrs.length} requête(s) pour dossiers manquants copiée(s).`,
+        `${missingBtTargetPnrs.length} request(s) for missing records copied.`
+      ),
+    });
+  };
+
+  const handleCopySinglePnrRequest = async (pnr: string) => {
+    await navigator.clipboard.writeText(generatePnrBtWincmdCommand(pnr));
+    setCopiedSinglePnr(pnr);
+    setTimeout(() => setCopiedSinglePnr(null), 1500);
+  };
+
+  const handleToggleMissingPnr = (pnr: string) => {
+    setSelectedMissingPnrs((prev) => {
+      const next = new Set(prev);
+      if (next.has(pnr)) next.delete(pnr);
+      else next.add(pnr);
+      return next;
+    });
+  };
+
+  const handleToggleSelectAllMissing = () => {
+    if (allFilteredValidSelected) {
+      setSelectedMissingPnrs((prev) => {
+        const next = new Set(prev);
+        for (const pnr of filteredValidMissingPnrs) next.delete(pnr);
+        return next;
+      });
+    } else {
+      setSelectedMissingPnrs((prev) => {
+        const next = new Set(prev);
+        for (const pnr of filteredValidMissingPnrs) next.add(pnr);
+        return next;
+      });
+    }
+  };
+
+  const handleImportBagDetailFiles = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const files = e.target.files;
@@ -1171,8 +1679,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         setFeedbackMessage({
           type: "error",
           text: pick(
-            "Aucun bloc *PNR*BT valide détecté.",
-            "No valid *PNR*BT blocks detected."
+            "Aucun détail bagages valide détecté.",
+            "No valid baggage detail blocks detected."
           ),
         });
       } else {
@@ -1180,8 +1688,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         setFeedbackMessage({
           type: "success",
           text: pick(
-            `${allParsed.length} PNR*BT importé(s) (${bagsSum} bagages · ${cancelledSum} CXLD · ${volSepSum} VOLSEP).`,
-            `${allParsed.length} PNR*BT imported (${bagsSum} bags · ${cancelledSum} CXLD · ${volSepSum} VOLSEP).`
+            `${allParsed.length} dossier(s) bagages importé(s) (${bagsSum} bagages · ${cancelledSum} annulés · ${volSepSum} VOLSEP).`,
+            `${allParsed.length} baggage record(s) imported (${bagsSum} bags · ${cancelledSum} cancelled · ${volSepSum} VOLSEP).`
           ),
         });
       }
@@ -1189,8 +1697,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
       setFeedbackMessage({
         type: "error",
         text: pick(
-          "Erreur de lecture du fichier *PNR*BT.",
-          "Error reading *PNR*BT file."
+          "Erreur de lecture du fichier de détails bagages.",
+          "Error reading baggage details file."
         ),
       });
     } finally {
@@ -1209,18 +1717,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
   };
 
   const pnrBtCount = Object.keys(bagDetailsMap).length;
-  const axisTickColor = isDark ? "#DECAB1" : "#4C2812";
-  const gridStroke = isDark
-    ? "rgba(222,202,177,0.14)"
-    : "rgba(76,40,18,0.09)";
-  const tooltipStyle = {
-    backgroundColor: isDark ? "#1F1209" : "#FFFFFF",
-    borderColor: isDark ? "#5C351B" : "#E6D7C3",
-    borderRadius: "12px",
-    color: isDark ? "#FAF7F2" : "#321B0A",
-    fontSize: "12px",
-  };
-
   const hasActiveFilters =
     selectedFlight !== "ALL" ||
     selectedOrigin !== "ALL" ||
@@ -1233,80 +1729,159 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
   return (
     <div className="space-y-5">
       {/* Top Action & Filter Bar */}
-      <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 sm:p-5 shadow-xs space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-3.5 sm:p-4 shadow-xs space-y-3">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
           {/* Sub-menu Tabs */}
-          <div className="inline-flex bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] p-1 rounded-xl shrink-0 self-start">
+          <div className="inline-flex flex-wrap sm:flex-nowrap bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] p-0.5 rounded-xl shrink-0 self-start">
             <button
               type="button"
-              onClick={() => setViewMode("LIST")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
+              onClick={() => handleSelectViewMode("LIST")}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                 viewMode === "LIST"
                   ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
                   : "text-[#6E472B] dark:text-[#DECAB1] hover:text-[#4C2812]"
               }`}
             >
-              <Luggage className="w-3.5 h-3.5" />
+              {isViewTransitioning && viewMode === "LIST" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Luggage className="w-3.5 h-3.5 shrink-0" />
+              )}
               <span>{pick("Bagages & Excédents", "Baggage & Excess")}</span>
             </button>
 
             <button
               type="button"
-              onClick={() => setViewMode("ANALYTICS")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
+              onClick={() => handleSelectViewMode("CXLD")}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                viewMode === "CXLD"
+                  ? "bg-rose-700 text-white shadow-xs"
+                  : "text-[#6E472B] dark:text-[#DECAB1] hover:text-rose-700"
+              }`}
+            >
+              {isViewTransitioning && viewMode === "CXLD" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{pick("Supprimés (CXLD)", "Cancelled (CXLD)")}</span>
+              {quickCounts.cxld > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10px] leading-none font-mono font-extrabold tabular-nums ${
+                    viewMode === "CXLD"
+                      ? "bg-white/20 text-white"
+                      : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                  }`}
+                >
+                  {quickCounts.cxld}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSelectViewMode("ANALYTICS")}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                 viewMode === "ANALYTICS"
                   ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
                   : "text-[#6E472B] dark:text-[#DECAB1] hover:text-[#4C2812]"
               }`}
             >
-              <TrendingUp className="w-3.5 h-3.5" />
+              {isViewTransitioning && viewMode === "ANALYTICS" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <TrendingUp className="w-3.5 h-3.5 shrink-0" />
+              )}
               <span>{pick("Analyse & Graphiques", "Analytics & Charts")}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleSelectViewMode("MISSING_BT")}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+                viewMode === "MISSING_BT"
+                  ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] shadow-xs"
+                  : "text-[#6E472B] dark:text-[#DECAB1] hover:text-[#4C2812]"
+              }`}
+            >
+              {isViewTransitioning && viewMode === "MISSING_BT" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <FileWarning className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{pick("Détails Manquants", "Missing Details")}</span>
+              {missingBtAudit.summary.validMissingPnrsCount > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10px] leading-none font-mono font-extrabold tabular-nums ${
+                    viewMode === "MISSING_BT"
+                      ? "bg-[#F7BA42]/20 text-[#F7BA42] dark:bg-[#1F1209]/20 dark:text-[#1F1209]"
+                      : "bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                  }`}
+                >
+                  {missingBtAudit.summary.validMissingPnrsCount}
+                </span>
+              )}
             </button>
           </div>
 
           {/* Right Toolbar */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 xl:justify-end">
             <button
               type="button"
-              onClick={handleDownloadPnrBtCmd}
+              onClick={handleDownloadRequests}
               disabled={uniquePnrsInSelection.length === 0}
-              className="px-3.5 py-2 rounded-xl bg-[#4C2812] hover:bg-[#321B0A] dark:bg-[#E89C1D] dark:hover:bg-[#d98e14] text-[#F7BA42] dark:text-[#1F1209] font-bold text-xs inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer disabled:opacity-45"
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              <span>PTR*PNR*BT CMD ({uniquePnrsInSelection.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCopyPnrBtCmd}
-              disabled={uniquePnrsInSelection.length === 0}
-              className="px-3 py-2 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[#4C2812] dark:text-[#F7BA42] font-semibold text-xs inline-flex items-center gap-1.5 hover:bg-[#E89C1D]/15 transition cursor-pointer disabled:opacity-45"
-            >
-              {copiedCmds ? (
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
+              title={pick(
+                "Exporter le fichier de requêtes bagages (.txt)",
+                "Export baggage requests file (.txt)"
               )}
-              <span>{pick("Copier CMD", "Copy CMD")}</span>
+              className="px-2.5 py-1.5 rounded-lg bg-[#4C2812] hover:bg-[#321B0A] dark:bg-[#E89C1D] dark:hover:bg-[#d98e14] text-[#F7BA42] dark:text-[#1F1209] font-bold text-[11px] inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer disabled:opacity-45 whitespace-nowrap"
+            >
+              <Terminal className="w-3 h-3 shrink-0" />
+              <span>
+                {pick("Exporter", "Export")} ({uniquePnrsInSelection.length})
+              </span>
             </button>
 
-            <label className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs cursor-pointer transition">
-              <Upload className="w-3.5 h-3.5" />
-              <span>
-                {pick("Importer *PNR*BT (.txt)", "Import *PNR*BT (.txt)")}
-              </span>
+            <button
+              type="button"
+              onClick={handleCopyRequests}
+              disabled={uniquePnrsInSelection.length === 0}
+              title={pick(
+                "Copier les requêtes bagages",
+                "Copy baggage requests"
+              )}
+              className="px-2.5 py-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-[#4C2812] dark:text-[#F7BA42] font-semibold text-[11px] inline-flex items-center gap-1 hover:bg-[#E89C1D]/15 transition cursor-pointer disabled:opacity-45 whitespace-nowrap"
+            >
+              {copiedRequests ? (
+                <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+              ) : (
+                <Copy className="w-3 h-3 shrink-0" />
+              )}
+              <span>{pick("Copier", "Copy")}</span>
+            </button>
+
+            <label
+              title={pick(
+                "Importer un fichier de détails bagages (.txt)",
+                "Import baggage details file (.txt)"
+              )}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs cursor-pointer transition whitespace-nowrap"
+            >
+              <Upload className="w-3 h-3 shrink-0" />
+              <span>{pick("Importer (.txt)", "Import (.txt)")}</span>
               <input
                 ref={fileInputRef}
                 type="file"
                 multiple
                 accept=".txt,.log,.dat,.out"
-                onChange={handleImportPnrBtFiles}
+                onChange={handleImportBagDetailFiles}
                 className="hidden"
               />
             </label>
 
             {filteredBagRows.length > 0 && (
               <>
+                <span className="hidden sm:block h-5 w-px bg-[#E6D7C3] dark:bg-[#4C2812] mx-0.5 shrink-0" />
                 <button
                   type="button"
                   onClick={() =>
@@ -1316,10 +1891,14 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
                       language: locale === "fr-FR" ? "fr" : "en",
                     })
                   }
-                  className="px-3 py-2 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#E89C1D]/15 text-[#4C2812] dark:text-[#F7BA42] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  title={pick(
+                    "Rapport Stations (PDF)",
+                    "Station Report (PDF)"
+                  )}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#E89C1D]/15 text-[#4C2812] dark:text-[#F7BA42] text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
-                  <FileText className="w-3.5 h-3.5 text-[#E89C1D]" />
-                  <span>{pick("Rapport Stations (PDF)", "Station Report (PDF)")}</span>
+                  <FileText className="w-3 h-3 text-[#E89C1D] shrink-0" />
+                  <span>{pick("Stations PDF", "Stations PDF")}</span>
                 </button>
                 <button
                   type="button"
@@ -1330,9 +1909,10 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
                       language: locale === "fr-FR" ? "fr" : "en",
                     })
                   }
-                  className="px-3 py-2 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] hover:bg-[#FAF7F2] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  title={pick("Exporter la liste en PDF", "Export list to PDF")}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] hover:bg-[#FAF7F2] text-[#4C2812] dark:text-[#FAF7F2] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
-                  <FileText className="w-3.5 h-3.5 text-rose-600" />
+                  <FileText className="w-3 h-3 text-rose-600 shrink-0" />
                   <span>PDF</span>
                 </button>
                 <button
@@ -1343,9 +1923,13 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
                       language: locale === "fr-FR" ? "fr" : "en",
                     })
                   }
-                  className="px-3 py-2 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] hover:bg-[#FAF7F2] text-[#4C2812] dark:text-[#FAF7F2] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  title={pick(
+                    "Exporter la liste en Excel",
+                    "Export list to Excel"
+                  )}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-white dark:bg-[#28170C] hover:bg-[#FAF7F2] text-[#4C2812] dark:text-[#FAF7F2] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                 >
-                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                  <FileSpreadsheet className="w-3 h-3 text-emerald-600 shrink-0" />
                   <span>Excel</span>
                 </button>
               </>
@@ -1358,10 +1942,17 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
                   onClearBagDetails();
                   setFeedbackMessage({
                     type: "info",
-                    text: pick("Données *PNR*BT effacées.", "*PNR*BT cleared."),
+                    text: pick(
+                      "Détails bagages effacés.",
+                      "Baggage details cleared."
+                    ),
                   });
                 }}
-                className="p-2 rounded-xl border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                title={pick(
+                  "Effacer les détails bagages importés",
+                  "Clear imported baggage details"
+                )}
+                className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
@@ -1372,7 +1963,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         {/* Date Filter + Multi-criteria Filter Bar */}
         <div className="pt-3 border-t border-[#E6D7C3]/70 dark:border-[#4C2812] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            {/* Date Scope Picker */}
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] font-bold text-[#6E472B] dark:text-[#DECAB1] inline-flex items-center gap-1">
                 <Calendar className="w-3.5 h-3.5 text-[#E89C1D]" />
@@ -1420,7 +2010,9 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
                   onChange={(e) => setSelectedSingleDate(e.target.value)}
                   className="px-2.5 py-1.5 rounded-lg border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-mono font-bold text-[#321B0A] dark:text-[#FAF7F2]"
                 >
-                  <option value="ALL">{pick("Toutes dates", "All Dates")}</option>
+                  <option value="ALL">
+                    {pick("Toutes dates", "All Dates")}
+                  </option>
                   {availableDates.map((d) => (
                     <option key={d} value={d}>
                       {d}
@@ -1462,12 +2054,12 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
               )}
             </div>
 
-            {/* Compact *PNR*BT counter */}
             <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1] flex items-center gap-2">
               <span>
-                *PNR*BT:{" "}
+                {pick("Détails bagages :", "Baggage details:")}{" "}
                 <strong className="text-[#4C2812] dark:text-[#F7BA42]">
-                  {pnrBtCount} PNR
+                  {missingBtAudit.summary.importedDistinctPnrs}/
+                  {missingBtAudit.summary.totalDistinctPnrs} PNR
                 </strong>{" "}
                 ·{" "}
                 <strong className="text-emerald-700 dark:text-emerald-400">
@@ -1478,7 +2070,6 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
             </div>
           </div>
 
-          {/* Multi-criteria Filter Row */}
           <div className="flex flex-wrap items-center gap-2">
             <select
               value={selectedFlight}
@@ -1513,93 +2104,117 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
               ))}
             </select>
 
-            <select
-              value={selectedCheckinStation}
-              onChange={(e) => setSelectedCheckinStation(e.target.value)}
-              className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
-            >
-              <option value="ALL">
-                {pick(
-                  `Station Enreg. (${filterOptions.checkinStations.length})`,
-                  `Check-in Stn (${filterOptions.checkinStations.length})`
-                )}
-              </option>
-              {filterOptions.checkinStations.map((st) => (
-                <option key={st} value={st}>
-                  BY {st}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={selectedCheckinAgent}
-              onChange={(e) => setSelectedCheckinAgent(e.target.value)}
-              className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
-            >
-              <option value="ALL">
-                {pick(
-                  `Agent Enreg. (${filterOptions.checkinAgents.length})`,
-                  `Check-in Agent (${filterOptions.checkinAgents.length})`
-                )}
-              </option>
-              {filterOptions.checkinAgents.map((ag) => {
-                const name = resolveAgentName({ compositeCode: ag });
-                return (
-                  <option key={ag} value={ag}>
-                    {name !== ag ? `${name} (${ag})` : ag}
+            {viewMode !== "MISSING_BT" && (
+              <>
+                <select
+                  value={selectedCheckinStation}
+                  onChange={(e) => setSelectedCheckinStation(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
+                >
+                  <option value="ALL">
+                    {pick(
+                      `Station Enreg. (${filterOptions.checkinStations.length})`,
+                      `Check-in Stn (${filterOptions.checkinStations.length})`
+                    )}
                   </option>
-                );
-              })}
-            </select>
+                  {filterOptions.checkinStations.map((st) => (
+                    <option key={st} value={st}>
+                      BY {st}
+                    </option>
+                  ))}
+                </select>
 
-            <select
-              value={bagStatusFilter}
-              onChange={(e) =>
-                setBagStatusFilter(e.target.value as BagStatusFilter)
-              }
-              className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
-            >
-              <option value="ALL">
-                {pick("Statut Bag : Tous", "Bag Status: All")}
-              </option>
-              <option value="EXCESS_BAG">
-                {pick("Pièces en Excédent", "Excess Bags")}
-              </option>
-              <option value="CXLD">CXLD</option>
-              <option value="VOLSEP">VOLSEP</option>
-              <option value="PRIORITY">PRIORITY</option>
-              <option value="HAS_PNR_BT">*PNR*BT</option>
-              <option value="NO_PNR_BT">
-                {pick("Manifeste seul", "Manifest Only")}
-              </option>
-              <option value="MISSING_WEIGHT">
-                {pick("Poids non mentionné", "Missing Weight")}
-              </option>
-            </select>
+                <select
+                  value={selectedCheckinAgent}
+                  onChange={(e) => setSelectedCheckinAgent(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
+                >
+                  <option value="ALL">
+                    {pick(
+                      `Agent Enreg. (${filterOptions.checkinAgents.length})`,
+                      `Check-in Agent (${filterOptions.checkinAgents.length})`
+                    )}
+                  </option>
+                  {filterOptions.checkinAgents.map((ag) => {
+                    const name = resolveAgentName({ compositeCode: ag });
+                    return (
+                      <option key={ag} value={ag}>
+                        {name !== ag ? `${name} (${ag})` : ag}
+                      </option>
+                    );
+                  })}
+                </select>
 
-            <select
-              value={complianceFilter}
-              onChange={(e) =>
-                setComplianceFilter(e.target.value as BagComplianceFilter)
-              }
-              className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
-            >
-              <option value="ALL">
-                {pick("Conformité : Tous", "Compliance: All")}
-              </option>
-              <option value="EXCESS_PAX">
-                {pick("Dossiers en Excédent", "Excess Files")}
-              </option>
-              <option value="ECART_NON_COUVERT">
-                {pick("Écarts sans EMD", "Uncovered Excess")}
-              </option>
-              <option value="COUVERT_EMD">
-                {pick("Couverts EMD", "EMD Covered")}
-              </option>
-              <option value="INFANT">
-                {pick("Bébé (INF)", "Infant (INF)")}
-              </option>
-            </select>
+                {viewMode !== "CXLD" && (
+                  <>
+                    <select
+                      value={bagStatusFilter}
+                      onChange={(e) =>
+                        setBagStatusFilter(e.target.value as BagStatusFilter)
+                      }
+                      className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
+                    >
+                      <option value="ALL">
+                        {pick("Statut Bag : Tous", "Bag Status: All")}
+                      </option>
+                      <option value="DEST_MISMATCH">
+                        {pick(
+                          `Écart Pax Dest / Bag Dest (${quickCounts.destMismatch})`,
+                          `Pax Dest / Bag Dest Mismatch (${quickCounts.destMismatch})`
+                        )}
+                      </option>
+                      <option value="EXCESS_BAG">
+                        {pick("Pièces en Excédent", "Excess Bags")}
+                      </option>
+                      <option value="CXLD">CXLD ({quickCounts.cxld})</option>
+                      <option value="VOLSEP">VOLSEP</option>
+                      <option value="PRIORITY">PRIORITY</option>
+                      <option value="HAS_PNR_BT">
+                        {pick("Détails importés", "Details Imported")}
+                      </option>
+                      <option value="NO_PNR_BT">
+                        {pick("Manifeste seul", "Manifest Only")}
+                      </option>
+                      <option value="MISSING_WEIGHT">
+                        {pick("Poids non mentionné", "Missing Weight")}
+                      </option>
+                    </select>
+
+                    <select
+                      value={complianceFilter}
+                      onChange={(e) =>
+                        setComplianceFilter(
+                          e.target.value as BagComplianceFilter
+                        )
+                      }
+                      className="px-2.5 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs font-semibold text-[#321B0A] dark:text-[#FAF7F2]"
+                    >
+                      <option value="ALL">
+                        {pick("Conformité : Tous", "Compliance: All")}
+                      </option>
+                      <option value="EXCESS_PAX">
+                        {pick("Dossiers en Excédent", "Excess Files")}
+                      </option>
+                      <option value="ECART_NON_COUVERT">
+                        {pick("Écarts sans EMD", "Uncovered Excess")}
+                      </option>
+                      <option value="EMD_DISCREPANCY">
+                        {pick(
+                          "Écart QTY EMD vs Excédent",
+                          "EMD QTY vs Excess Gap"
+                        )}
+                      </option>
+                      <option value="COUVERT_EMD">
+                        {pick("Couverts EMD", "EMD Covered")}
+                      </option>
+                      <option value="INFANT">
+                        {pick("Bébé (INF)", "Infant (INF)")}
+                      </option>
+                    </select>
+                  </>
+                )}
+              </>
+            )}
 
             <div className="relative flex-1 min-w-[200px] max-w-xs">
               <Search className="w-3.5 h-3.5 text-[#8C5214] absolute left-3 top-2.5" />
@@ -1608,8 +2223,8 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder={pick(
-                  "N° Bagage, Passager, PNR, Agent, EMD...",
-                  "Bag Tag, Passenger, PNR, Agent, EMD..."
+                  "N° Bagage, Passager, PNR, Dest, Agent...",
+                  "Bag Tag, Passenger, PNR, Dest, Agent..."
                 )}
                 className="w-full pl-8 pr-3 py-1.5 rounded-xl border border-[#E6D7C3] dark:border-[#5C351B] bg-[#FAF7F2] dark:bg-[#28170C] text-xs text-[#321B0A] dark:text-[#FAF7F2] focus:outline-none focus:ring-2 focus:ring-[#E89C1D]"
               />
@@ -1649,7 +2264,7 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         )}
       </div>
 
-      {/* 5-Card KPI Strip */}
+      {/* 5-Card KPI Strip (dynamic, excluding CXLD) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 space-y-1">
           <div className="flex items-center justify-between text-xs font-semibold text-[#6E472B] dark:text-[#DECAB1]">
@@ -1664,39 +2279,37 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
           </div>
         </div>
 
-        <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 space-y-1">
+        <button
+          type="button"
+          onClick={() => {
+            handleSelectViewMode("LIST");
+            setBagStatusFilter(
+              bagStatusFilter === "DEST_MISMATCH" ? "ALL" : "DEST_MISMATCH"
+            );
+          }}
+          className={`text-left bg-white dark:bg-[#1F1209] border rounded-2xl p-4 space-y-1 transition cursor-pointer ${
+            bagStatusFilter === "DEST_MISMATCH"
+              ? "border-amber-500 ring-2 ring-amber-400/40"
+              : quickCounts.destMismatch > 0
+              ? "border-amber-300 dark:border-amber-700 hover:border-amber-500"
+              : "border-[#E6D7C3] dark:border-[#4C2812]"
+          }`}
+        >
           <div className="flex items-center justify-between text-xs font-semibold text-[#6E472B] dark:text-[#DECAB1]">
-            <span>{pick("Actifs & Statuts", "Active & Statuses")}</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <span>{pick("Écarts Destinations", "Dest Mismatches")}</span>
+            <AlertTriangle className="w-4 h-4 text-amber-500" />
           </div>
-          <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-            {summary.activeBags.toLocaleString(locale)}{" "}
-            <span className="text-xs font-semibold">
-              {pick("actifs", "active")}
-            </span>
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-amber-600 dark:text-amber-400">
+            {quickCounts.destMismatch.toLocaleString(locale)}
           </div>
-          <div className="text-[11px] font-mono flex flex-wrap gap-1.5">
-            <span className="text-rose-600 dark:text-rose-400 font-bold">
-              {summary.cancelledBags} CXLD
-            </span>
-            <span>·</span>
-            <span className="text-amber-600 dark:text-amber-400 font-bold">
-              {summary.volSepBags} VOLSEP
-            </span>
-            {summary.priorityBags > 0 && (
-              <>
-                <span>·</span>
-                <span className="text-sky-600 dark:text-sky-400 font-bold">
-                  {summary.priorityBags} PRIO
-                </span>
-              </>
-            )}
+          <div className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1]">
+            {pick("Pax Dest ≠ Bag Dest", "Pax Dest ≠ Bag Dest")}
           </div>
-        </div>
+        </button>
 
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 space-y-1">
           <div className="flex items-center justify-between text-xs font-semibold text-[#6E472B] dark:text-[#DECAB1]">
-            <span>{pick("Poids Total", "Total Weight")}</span>
+            <span>{pick("Poids Actif Total", "Total Active Weight")}</span>
             <Plane className="w-4 h-4 text-indigo-500" />
           </div>
           <div className="text-2xl font-extrabold font-mono tabular-nums text-[#321B0A] dark:text-[#FAF7F2]">
@@ -1707,13 +2320,32 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
             {summary.activeBags > 0
               ? `${(summary.totalWeightKg / summary.activeBags).toFixed(1)} kg / bag`
               : "0 kg / bag"}
+            {" · "}
+            <span className="text-rose-600 dark:text-rose-400 font-bold">
+              {quickCounts.cxld} CXLD
+            </span>
           </div>
         </div>
 
-        <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 space-y-1">
+        <button
+          type="button"
+          onClick={() => {
+            handleSelectViewMode("LIST");
+            setComplianceFilter(
+              complianceFilter === "EMD_DISCREPANCY"
+                ? "ALL"
+                : "EMD_DISCREPANCY"
+            );
+          }}
+          className={`text-left bg-white dark:bg-[#1F1209] border rounded-2xl p-4 space-y-1 transition cursor-pointer ${
+            complianceFilter === "EMD_DISCREPANCY"
+              ? "border-rose-500 ring-2 ring-rose-400/40"
+              : "border-[#E6D7C3] dark:border-[#4C2812] hover:border-rose-400"
+          }`}
+        >
           <div className="flex items-center justify-between text-xs font-semibold text-[#6E472B] dark:text-[#DECAB1]">
-            <span>{pick("Pièces en Excédent", "Excess Pieces")}</span>
-            <AlertTriangle className="w-4 h-4 text-rose-500" />
+            <span>{pick("Excédents & EMD", "Excess & EMD")}</span>
+            <CheckCircle2 className="w-4 h-4 text-rose-500" />
           </div>
           <div className="text-2xl font-extrabold font-mono tabular-nums text-rose-600 dark:text-rose-400">
             {summary.excessPieces.toLocaleString(locale)}{" "}
@@ -1730,12 +2362,12 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
               {summary.coveredEmdPax} EMD
             </span>
           </div>
-        </div>
+        </button>
 
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-4 space-y-1">
           <div className="flex items-center justify-between text-xs font-semibold text-[#6E472B] dark:text-[#DECAB1]">
             <span>{pick("Dossiers Bébé (INF)", "Infant Files (INF)")}</span>
-            <Baby className="w-4 h-4 text-sky-500" />
+            <BabyBottleIcon className="w-4 h-4" variant="blue" />
           </div>
           <div className="text-2xl font-extrabold font-mono tabular-nums text-sky-700 dark:text-sky-400">
             {summary.infantPax.toLocaleString(locale)}{" "}
@@ -1747,7 +2379,7 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
         </div>
       </div>
 
-      {/* Empty Manifest Warning */}
+      {/* Main Content */}
       {allFlights.length === 0 ? (
         <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl p-10 text-center space-y-2">
           <Luggage className="w-9 h-9 text-[#E89C1D] mx-auto" />
@@ -1755,1405 +2387,600 @@ export const BagExcessModule: React.FC<BagExcessModuleProps> = ({
             {pick("Aucun manifeste chargé.", "No manifest loaded.")}
           </div>
         </div>
-      ) : viewMode === "LIST" ? (
-        /* Paginated Bag-per-row Audit Table keyed by Bag Tag Number */
-        <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-xs">
-          {filteredBagRows.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
-              {pick(
-                "Aucun bagage ne correspond aux critères sélectionnés.",
-                "No bags match the selected criteria."
-              )}
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-[#4C2812] dark:bg-[#2E180A] text-[#F7BA42] border-b border-[#321B0A] dark:border-[#5C351B] text-[11px] font-semibold uppercase tracking-wider">
-                    <th className="py-3 pl-5 pr-3">
-                      {pick("N° Bagage", "Bag No.")}
-                    </th>
-                    <th className="py-3 px-3">{pick("Poids", "Weight")}</th>
-                    <th className="py-3 px-3">{pick("Origine", "Origin")}</th>
-                    <th className="py-3 px-3">
-                      {pick("Destination finale", "Final Dest.")}
-                    </th>
-                    <th className="py-3 px-3">
-                      {pick("Passager / PNR", "Passenger / PNR")}
-                    </th>
-                    <th className="py-3 px-3">
-                      {pick("Vol / Date", "Flight / Date")}
-                    </th>
-                    <th className="py-3 px-3">
-                      {pick("Enregistrement", "Check-in")}
-                    </th>
-                    <th className="py-3 pr-5 pl-3 text-right">
-                      {pick("Détails", "Details")}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E6D7C3]/70 dark:divide-[#4C2812]/70 font-mono">
-                  {paginatedBagRows.map((r, rIdx) => {
-                    const b = r.bag;
-                    const p = r.pax;
-                    const rowBg = b.isCancelled
-                      ? "bg-rose-50/75 dark:bg-rose-950/35 hover:bg-rose-100/80 dark:hover:bg-rose-950/55"
-                      : rIdx % 2 === 0
-                      ? "bg-white dark:bg-[#1F1209] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
-                      : "bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]";
-
-                    return (
-                      <tr
-                        key={r.id}
-                        onClick={() => setSelectedBagId(r.id)}
-                        className={`cursor-pointer transition-colors ${rowBg}`}
-                      >
-                        {/* 1. Primary ID: Bag Number + Status */}
-                        <td className="py-3 pl-5 pr-3 font-bold whitespace-nowrap">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={
-                                b.isCancelled
-                                  ? "text-rose-700 dark:text-rose-300"
-                                  : "text-[#4C2812] dark:text-[#F7BA42]"
-                              }
-                            >
-                              {b.carrier || "KP"} {b.tag}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleCopySingleBag(b.tag);
-                              }}
-                              className="p-1 rounded hover:bg-[#E89C1D]/20 text-[#6E472B] dark:text-[#DECAB1] cursor-pointer"
-                              title={pick("Copier N° bagage", "Copy bag number")}
-                            >
-                              {copiedBagTag === b.tag ? (
-                                <Check className="w-3 h-3 text-emerald-600" />
-                              ) : (
-                                <Copy className="w-3 h-3" />
-                              )}
-                            </button>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1 mt-1 font-sans">
-                            {b.isCancelled && (
-                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-black text-[9px] uppercase">
-                                CXLD
-                              </span>
-                            )}
-                            {b.isVolSep && (
-                              <span className="px-1.5 py-0.5 rounded bg-amber-500 text-[#1F1209] font-black text-[9px] uppercase">
-                                VOLSEP
-                              </span>
-                            )}
-                            {b.isPriority && (
-                              <span className="px-1.5 py-0.5 rounded bg-sky-600 text-white font-black text-[9px] uppercase">
-                                PRIO
-                              </span>
-                            )}
-                            {b.isExcessMarked && !b.isCancelled && (
-                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-black text-[9px] uppercase">
-                                {pick("EXCÈS", "EXCESS")}
-                              </span>
-                            )}
-                            {!b.isCancelled &&
-                              !b.isVolSep &&
-                              !b.isPriority &&
-                              !b.isExcessMarked && (
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
-                                    b.fromPnrBt
-                                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300"
-                                      : "bg-[#F3E9D8] dark:bg-[#3A2212] text-[#6E472B] dark:text-[#DECAB1]"
-                                  }`}
-                                >
-                                  {b.fromPnrBt ? "OK" : pick("Manifeste", "Manifest")}
-                                </span>
-                              )}
-                          </div>
-                        </td>
-
-                        {/* 2. Weight */}
-                        <td className="py-3 px-3 whitespace-nowrap">
-                          <span
-                            className={`font-bold ${
-                              b.isCancelled
-                                ? "text-rose-700 dark:text-rose-300"
-                                : "text-[#321B0A] dark:text-[#FAF7F2]"
-                            }`}
-                          >
-                            {b.hasMissingWeight ? "N/D" : `${b.weight} kg`}
-                          </span>
-                        </td>
-
-                        {/* 3. Origin */}
-                        <td className="py-3 px-3 whitespace-nowrap font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                          {r.origin || "—"}
-                        </td>
-
-                        {/* 4. Final Destination */}
-                        <td className="py-3 px-3 whitespace-nowrap font-bold text-[#8C5214] dark:text-[#F7BA42]">
-                          {b.destination || r.destination || "—"}
-                        </td>
-
-                        {/* 5. Passenger / PNR (without seat) */}
-                        <td className="py-3 px-3 font-sans">
-                          <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2] flex flex-wrap items-center gap-1.5">
-                            <span>{p.fullNameDisplay}</span>
-                            {p.hasInfant && (
-                              <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 font-mono text-[9px] font-bold inline-flex items-center gap-0.5">
-                                <Baby className="w-2.5 h-2.5" />
-                                INF
-                              </span>
-                            )}
-                            {p.isWebCheckin && (
-                              <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 font-mono text-[9px] font-bold">
-                                WB
-                              </span>
-                            )}
-                          </div>
-                          <div className="font-mono text-[11px] text-[#6E472B] dark:text-[#DECAB1] flex flex-wrap items-center gap-1.5">
-                            {p.pnr && (
-                              <span className="font-black text-[#8C5214] dark:text-[#F7BA42]">
-                                {p.pnr}
-                              </span>
-                            )}
-                            <span>· {p.cabinClass}</span>
-                          </div>
-                        </td>
-
-                        {/* 6. Flight / Date (without route/parcours) */}
-                        <td className="py-3 px-3 text-[11px] whitespace-nowrap">
-                          <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                            {r.flightLabel}
-                          </div>
-                          <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42]">
-                            {r.date}
-                          </div>
-                        </td>
-
-                        {/* 7. Check-in Station / Agent / Time */}
-                        <td className="py-3 px-3 text-[11px] whitespace-nowrap">
-                          {b.checkinAgent ? (
-                            <div>
-                              <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                                {b.checkinStation || r.origin}{" "}
-                                <span
-                                  className="font-sans font-semibold text-[#6E472B] dark:text-[#DECAB1]"
-                                  title={b.checkinAgent}
-                                >
-                                  ({resolveAgentName({
-                                    compositeCode: b.checkinAgent,
-                                    station: b.checkinStation || r.origin,
-                                  })})
-                                </span>
-                              </div>
-                              <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42]">
-                                {b.checkinTime} · {b.checkinDate}
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="text-[#6E472B] dark:text-[#DECAB1]">
-                              <span className="font-semibold text-[#321B0A] dark:text-[#FAF7F2]">
-                                {r.origin}
-                              </span>
-                              <div className="text-[10px] font-sans opacity-75">
-                                {pick("Manifeste", "Manifest")}
-                              </div>
-                            </div>
-                          )}
-                        </td>
-
-                        {/* 8. Open Drawer Action */}
-                        <td className="py-3 pr-5 pl-3 text-right font-sans">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedBagId(r.id);
-                            }}
-                            className="text-xs font-semibold text-[#4C2812] dark:text-[#F7BA42] hover:underline inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>{pick("Ouvrir", "View")}</span>
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {filteredBagRows.length > 0 && (
-            <TablePagination
-              currentPage={safePage}
-              totalItems={filteredBagRows.length}
-              pageSize={pageSize}
-              onPageChange={setCurrentPage}
-              onPageSizeChange={setPageSize}
-              itemLabel={pick("bagages", "bags")}
-            />
-          )}
-        </div>
+      ) : isViewTransitioning ? (
+        <PageLoader
+          variant="compact"
+          label={pick("Chargement de la vue...", "Loading view...")}
+        />
       ) : (
-        /* Analytics & Expandable Charts View */
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-            {/* Chart 1: Bags & Excess by Station */}
-            <ExpandableChartCard
-              variant="asky"
-              icon={<Building2 className="w-4 h-4 text-[#E89C1D]" />}
-              title={pick(
-                "Stations : Bagages, Excédents & CXLD",
-                "Stations: Bags, Excess & CXLD"
-              )}
-              subtitle={`${summary.stationChart.length} stations`}
-              expandLabel={pick("Agrandir", "Expand")}
-              closeLabel={pick("Fermer", "Close")}
-            >
-              {(isExpanded) => {
-                const stData = isExpanded
-                  ? summary.stationChart
-                  : summary.stationChart.slice(0, 12);
-                if (stData.length === 0) {
-                  return (
-                    <div className="h-72 flex items-center justify-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
-                      {pick("Aucune donnée.", "No data.")}
-                    </div>
-                  );
-                }
-                return (
-                  <div className={isExpanded ? "h-full w-full" : "h-72 w-full"}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <ComposedChart
-                        data={stData}
-                        margin={{ top: 16, right: 16, left: 2, bottom: 16 }}
-                      >
-                        <defs>
-                          <linearGradient id="bagStActive" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#34D399" />
-                            <stop offset="100%" stopColor="#059669" />
-                          </linearGradient>
-                          <linearGradient id="bagStEx" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#FBBF24" />
-                            <stop offset="100%" stopColor="#D97706" />
-                          </linearGradient>
-                          <linearGradient id="bagStCxl" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#FB7185" />
-                            <stop offset="100%" stopColor="#E11D48" />
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                        <XAxis
-                          dataKey="station"
-                          interval={isExpanded ? 0 : "preserveStartEnd"}
-                          angle={stData.length > 8 ? -30 : 0}
-                          textAnchor={stData.length > 8 ? "end" : "middle"}
-                          tick={{ fill: axisTickColor, fontSize: 10.5, fontFamily: "monospace", fontWeight: 700 }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          yAxisId="cnt"
-                          allowDecimals={false}
-                          tick={{ fill: axisTickColor, fontSize: 10.5, fontFamily: "monospace" }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          yAxisId="wt"
-                          orientation="right"
-                          tick={{ fill: "#4F46E5", fontSize: 10.5, fontFamily: "monospace", fontWeight: 700 }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <Tooltip contentStyle={tooltipStyle} />
-                        <Legend wrapperStyle={{ fontSize: "10.5px" }} />
-                        <Bar
-                          yAxisId="cnt"
-                          dataKey="activeBags"
-                          stackId="bags"
-                          name={pick("Bagages Actifs", "Active Bags")}
-                          fill="#10B981"
-                          maxBarSize={32}
-                          shape={(props: unknown) => (
-                            <IsometricBar3DShape
-                              {...(props as Bar3DProps)}
-                              gradId="bagStActive"
-                              sideColor="#065F46"
-                              topColor="#6EE7B7"
-                              showShadow
-                            />
-                          )}
-                        />
-                        <Bar
-                          yAxisId="cnt"
-                          dataKey="excessPieces"
-                          stackId="bags"
-                          name={pick("Pièces Excédent", "Excess Pcs")}
-                          fill="#F59E0B"
-                          maxBarSize={32}
-                          shape={(props: unknown) => (
-                            <IsometricBar3DShape
-                              {...(props as Bar3DProps)}
-                              gradId="bagStEx"
-                              sideColor="#92400E"
-                              topColor="#FCD34D"
-                            />
-                          )}
-                        />
-                        <Bar
-                          yAxisId="cnt"
-                          dataKey="cancelledBags"
-                          stackId="bags"
-                          name="CXLD"
-                          fill="#E11D48"
-                          maxBarSize={32}
-                          shape={(props: unknown) => (
-                            <IsometricBar3DShape
-                              {...(props as Bar3DProps)}
-                              gradId="bagStCxl"
-                              sideColor="#9F1239"
-                              topColor="#FDA4AF"
-                            />
-                          )}
-                        />
-                        <Line
-                          yAxisId="wt"
-                          type="monotone"
-                          dataKey="totalWeightKg"
-                          name={pick("Poids Total (kg)", "Total Weight (kg)")}
-                          stroke="#4F46E5"
-                          strokeWidth={2.5}
-                          dot={{ r: 3.5, fill: "#4F46E5" }}
-                        />
-                      </ComposedChart>
-                    </ResponsiveContainer>
-                  </div>
-                );
-              }}
-            </ExpandableChartCard>
-
-            {/* Chart 2: Top Flights by Baggage Weight & Excess */}
-            <ExpandableChartCard
-              variant="asky"
-              icon={<Plane className="w-4 h-4 text-[#E89C1D]" />}
-              title={pick(
-                "Vols : Poids Bagages (kg) & Excédents",
-                "Flights: Baggage Weight (kg) & Excess"
-              )}
-              subtitle={`${summary.flightChart.length} ${pick("vols", "flights")}`}
-              expandLabel={pick("Agrandir", "Expand")}
-              closeLabel={pick("Fermer", "Close")}
-            >
-              {(isExpanded) => {
-                const flData = isExpanded
-                  ? summary.flightChart
-                  : summary.flightChart.slice(0, 10);
-                if (flData.length === 0) {
-                  return (
-                    <div className="h-72 flex items-center justify-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
-                      {pick("Aucune donnée.", "No data.")}
-                    </div>
-                  );
-                }
-                return (
-                  <div className={isExpanded ? "h-full w-full" : "h-72 w-full"}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <ComposedChart
-                        data={flData}
-                        margin={{ top: 16, right: 16, left: 2, bottom: isExpanded ? 42 : 28 }}
-                      >
-                        <defs>
-                          <linearGradient id="bagFlWt" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#38BDF8" />
-                            <stop offset="100%" stopColor="#0284C7" />
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                        <XAxis
-                          dataKey="flight"
-                          interval={0}
-                          angle={-28}
-                          textAnchor="end"
-                          tick={{ fill: axisTickColor, fontSize: 9.5, fontFamily: "monospace", fontWeight: 700 }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          yAxisId="wt"
-                          tick={{ fill: axisTickColor, fontSize: 10.5, fontFamily: "monospace" }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          yAxisId="ex"
-                          orientation="right"
-                          allowDecimals={false}
-                          tick={{ fill: "#E11D48", fontSize: 10.5, fontFamily: "monospace", fontWeight: 700 }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <Tooltip contentStyle={tooltipStyle} />
-                        <Legend wrapperStyle={{ fontSize: "10.5px" }} />
-                        <Bar
-                          yAxisId="wt"
-                          dataKey="totalWeightKg"
-                          name={pick("Poids Total (kg)", "Total Weight (kg)")}
-                          fill="#0EA5E9"
-                          maxBarSize={30}
-                          shape={(props: unknown) => (
-                            <IsometricBar3DShape
-                              {...(props as Bar3DProps)}
-                              gradId="bagFlWt"
-                              sideColor="#0369A1"
-                              topColor="#7DD3FC"
-                              showShadow
-                            />
-                          )}
-                        />
-                        <Line
-                          yAxisId="ex"
-                          type="monotone"
-                          dataKey="excessPieces"
-                          name={pick("Pièces Excédent", "Excess Pcs")}
-                          stroke="#E11D48"
-                          strokeWidth={2.5}
-                          dot={{ r: 3.5, fill: "#E11D48" }}
-                        />
-                      </ComposedChart>
-                    </ResponsiveContainer>
-                  </div>
-                );
-              }}
-            </ExpandableChartCard>
-          </div>
-
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-            {/* Chart 3: Bag Statuses & Compliance 3D Pie */}
-            <ExpandableChartCard
-              variant="asky"
-              icon={<PieChartIcon className="w-4 h-4 text-[#E89C1D]" />}
-              title={pick(
-                "Répartition Statuts & Conformité",
-                "Status & Compliance Distribution"
-              )}
-              expandLabel={pick("Agrandir", "Expand")}
-              closeLabel={pick("Fermer", "Close")}
-              headerRight={
-                <div className="inline-flex bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#5C351B] p-0.5 rounded-lg text-[11px] font-semibold">
+        <ErrorBoundary>
+          <Suspense
+            fallback={
+              <PageLoader
+                variant="compact"
+                label={pick("Chargement de la vue...", "Loading view...")}
+              />
+            }
+          >
+            {renderedViewMode === "LIST" ? (
+              <div className="space-y-3">
+                {/* Quick Audit Filter Pills */}
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setPieDimension("STATUS")}
-                    className={`px-2.5 py-0.5 rounded-md cursor-pointer transition ${
-                      pieDimension === "STATUS"
-                        ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209]"
-                        : "text-[#6E472B] dark:text-[#DECAB1]"
+                    onClick={() => {
+                      setBagStatusFilter("ALL");
+                      setComplianceFilter("ALL");
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                      bagStatusFilter === "ALL" && complianceFilter === "ALL"
+                        ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] border-[#4C2812] dark:border-[#E89C1D]"
+                        : "bg-white dark:bg-[#1F1209] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#4C2812]"
                     }`}
                   >
-                    {pick("Statuts Bagages", "Bag Statuses")}
+                    {pick("Tous", "All")} ({commonFilteredRows.length})
                   </button>
+
                   <button
                     type="button"
-                    onClick={() => setPieDimension("COMPLIANCE")}
-                    className={`px-2.5 py-0.5 rounded-md cursor-pointer transition ${
-                      pieDimension === "COMPLIANCE"
-                        ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209]"
-                        : "text-[#6E472B] dark:text-[#DECAB1]"
+                    onClick={() =>
+                      setBagStatusFilter(
+                        bagStatusFilter === "DEST_MISMATCH"
+                          ? "ALL"
+                          : "DEST_MISMATCH"
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition inline-flex items-center gap-1 ${
+                      bagStatusFilter === "DEST_MISMATCH"
+                        ? "bg-amber-600 text-white border-amber-600"
+                        : "bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:border-amber-500"
                     }`}
                   >
-                    {pick("Conformité", "Compliance")}
-                  </button>
-                </div>
-              }
-            >
-              {(isExpanded) => (
-                <Donut3DChart
-                  data={
-                    pieDimension === "STATUS"
-                      ? summary.statusPie
-                      : summary.compliancePie
-                  }
-                  variant="pie"
-                  heightClass={isExpanded ? "h-full" : "h-56"}
-                  legendLayout="right"
-                />
-              )}
-            </ExpandableChartCard>
-
-            {/* Chart 4: Daily Baggage Weight & Excess Evolution */}
-            {isMultiDateSelected && summary.dailyChart.length > 0 && (
-              <ExpandableChartCard
-                variant="asky"
-                icon={<TrendingUp className="w-4 h-4 text-indigo-500" />}
-                title={pick(
-                  "Évolution Journalière Poids (kg) & Excédents",
-                  "Daily Weight (kg) & Excess Evolution"
-                )}
-                subtitle={`${summary.dailyChart.length} ${pick("jours", "days")}`}
-                expandLabel={pick("Agrandir", "Expand")}
-                closeLabel={pick("Fermer", "Close")}
-              >
-                {(isExpanded) => (
-                  <div className={isExpanded ? "h-full w-full" : "h-56 w-full"}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <ComposedChart
-                        data={summary.dailyChart}
-                        margin={{ top: 14, right: 16, left: 2, bottom: 4 }}
-                      >
-                        <defs>
-                          <linearGradient id="bagDailyWt" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#818CF8" />
-                            <stop offset="100%" stopColor="#3730A3" />
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                        <XAxis
-                          dataKey="dateKey"
-                          tick={{ fill: axisTickColor, fontSize: 10.5, fontFamily: "monospace" }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          yAxisId="wt"
-                          tick={{ fill: axisTickColor, fontSize: 10.5, fontFamily: "monospace" }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          yAxisId="ex"
-                          orientation="right"
-                          allowDecimals={false}
-                          tick={{ fill: "#E11D48", fontSize: 10.5, fontFamily: "monospace" }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <Tooltip contentStyle={tooltipStyle} />
-                        <Legend wrapperStyle={{ fontSize: "10.5px" }} />
-                        <Bar
-                          yAxisId="wt"
-                          dataKey="totalWeightKg"
-                          name={pick("Poids (kg)", "Weight (kg)")}
-                          fill="#4F46E5"
-                          maxBarSize={34}
-                          shape={(props: unknown) => (
-                            <IsometricBar3DShape
-                              {...(props as Bar3DProps)}
-                              gradId="bagDailyWt"
-                              sideColor="#312E81"
-                              topColor="#A5B4FC"
-                              showShadow
-                            />
-                          )}
-                        />
-                        <Line
-                          yAxisId="ex"
-                          type="monotone"
-                          dataKey="excessPieces"
-                          name={pick("Excédents (pcs)", "Excess (pcs)")}
-                          stroke="#E11D48"
-                          strokeWidth={2.5}
-                          dot={{ r: 3.5, fill: "#E11D48" }}
-                        />
-                      </ComposedChart>
-                    </ResponsiveContainer>
-                  </div>
-                )}
-              </ExpandableChartCard>
-            )}
-            {/* Chart 5: Cancelled Bags (CXLD) by Station */}
-            <ExpandableChartCard
-              variant="asky"
-              icon={<Trash2 className="w-4 h-4 text-rose-500" />}
-              title={pick(
-                "Bagages supprimés (CXLD) par station",
-                "Cancelled Bags (CXLD) by Station"
-              )}
-              subtitle={`${summary.cancelledBags} CXLD · ${summary.cancelledByStationChart.length} station(s)`}
-              expandLabel={pick("Agrandir", "Expand")}
-              closeLabel={pick("Fermer", "Close")}
-            >
-              {(isExpanded) => {
-                const cxldData = isExpanded
-                  ? summary.cancelledByStationChart
-                  : summary.cancelledByStationChart.slice(0, 12);
-                if (cxldData.length === 0) {
-                  return (
-                    <div className="h-56 flex items-center justify-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
-                      {pick(
-                        "Aucun bagage supprimé (CXLD) dans cette sélection.",
-                        "No cancelled (CXLD) bags in this selection."
-                      )}
-                    </div>
-                  );
-                }
-                return (
-                  <div className={isExpanded ? "h-full w-full" : "h-56 w-full"}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <ComposedChart
-                        data={cxldData}
-                        margin={{ top: 16, right: 16, left: 2, bottom: 16 }}
-                      >
-                        <defs>
-                          <linearGradient id="bagCxldSt" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="#FB7185" />
-                            <stop offset="100%" stopColor="#E11D48" />
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
-                        <XAxis
-                          dataKey="station"
-                          interval={isExpanded ? 0 : "preserveStartEnd"}
-                          angle={cxldData.length > 8 ? -30 : 0}
-                          textAnchor={cxldData.length > 8 ? "end" : "middle"}
-                          tick={{ fill: axisTickColor, fontSize: 10.5, fontFamily: "monospace", fontWeight: 700 }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <YAxis
-                          allowDecimals={false}
-                          tick={{ fill: axisTickColor, fontSize: 10.5, fontFamily: "monospace" }}
-                          axisLine={false}
-                          tickLine={false}
-                        />
-                        <Tooltip contentStyle={tooltipStyle} />
-                        <Legend wrapperStyle={{ fontSize: "10.5px" }} />
-                        <Bar
-                          dataKey="cancelledBags"
-                          name={pick("Bagages CXLD", "CXLD Bags")}
-                          fill="#E11D48"
-                          maxBarSize={34}
-                          shape={(props: unknown) => (
-                            <IsometricBar3DShape
-                              {...(props as Bar3DProps)}
-                              gradId="bagCxldSt"
-                              sideColor="#9F1239"
-                              topColor="#FDA4AF"
-                              showShadow
-                            />
-                          )}
-                        />
-                      </ComposedChart>
-                    </ResponsiveContainer>
-                  </div>
-                );
-              }}
-            </ExpandableChartCard>
-          </div>
-        </div>
-      )}
-
-      {/* Fluent Side Drawer keyed on Selected Bag */}
-      {activeSelectedRow && (() => {
-        const pax = activeSelectedRow.pax;
-        const bag = activeSelectedRow.bag;
-        const rec = activeSelectedRow.reconciled;
-        const dossierEmds = Array.from(
-          new Set([
-            ...(pax.emdNumbers || []).map(normalizeEmdNumber).filter(Boolean),
-            ...(pax.ancillaries || [])
-              .map((a) => normalizeEmdNumber(a.emdNumber))
-              .filter(Boolean),
-          ])
-        );
-
-        return (
-          <div className="fixed inset-0 z-50 bg-[#321B0A]/50 dark:bg-black/70 backdrop-blur-xs flex justify-end animate-in fade-in duration-200">
-            <div className="bg-white dark:bg-[#1F1209] w-full max-w-2xl h-full border-l border-[#E6D7C3] dark:border-[#4C2812] shadow-2xl flex flex-col overflow-hidden animate-in slide-in-from-right duration-300">
-              {/* Drawer Header */}
-              <div className="px-6 py-4 border-b border-[#E6D7C3] dark:border-[#4C2812] bg-[#FAF7F2] dark:bg-[#28170C] flex items-center justify-between gap-4 shrink-0">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center flex-wrap gap-2 text-xs font-mono text-[#6E472B] dark:text-[#DECAB1]">
-                    <span className="font-bold text-[#4C2812] dark:text-[#F7BA42] inline-flex items-center gap-1.5">
-                      <Luggage className="w-4 h-4 text-[#E89C1D]" />
-                      {activeSelectedRow.flightLabel} · {activeSelectedRow.origin} →{" "}
-                      {activeSelectedRow.destination} ({activeSelectedRow.date})
+                    <AlertTriangle className="w-3 h-3" />
+                    <span>
+                      {pick("Pax Dest ≠ Bag Dest", "Pax Dest ≠ Bag Dest")} (
+                      {quickCounts.destMismatch})
                     </span>
-                    {pax.pnr && (
-                      <span className="px-2 py-0.5 rounded bg-[#F7BA42] text-[#1F1209] font-black text-[11px]">
-                        PNR: {pax.pnr}
-                      </span>
-                    )}
-                  </div>
+                  </button>
 
-                  <div className="flex flex-wrap items-center gap-2 mt-1.5">
-                    <h3
-                      className={`text-lg font-extrabold font-mono ${
-                        bag.isCancelled
-                          ? "text-rose-700 dark:text-rose-300"
-                          : "text-[#321B0A] dark:text-[#FAF7F2]"
-                      }`}
-                    >
-                      {bag.carrier || "KP"} {activeSelectedRow.bagTag}
-                    </h3>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setComplianceFilter(
+                        complianceFilter === "ECART_NON_COUVERT"
+                          ? "ALL"
+                          : "ECART_NON_COUVERT"
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                      complianceFilter === "ECART_NON_COUVERT"
+                        ? "bg-rose-600 text-white border-rose-600"
+                        : "bg-white dark:bg-[#1F1209] text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-900"
+                    }`}
+                  >
+                    {pick("Écarts sans EMD", "Uncovered Excess")} (
+                    {quickCounts.uncovered})
+                  </button>
 
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setComplianceFilter(
+                        complianceFilter === "EMD_DISCREPANCY"
+                          ? "ALL"
+                          : "EMD_DISCREPANCY"
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                      complianceFilter === "EMD_DISCREPANCY"
+                        ? "bg-indigo-600 text-white border-indigo-600"
+                        : "bg-white dark:bg-[#1F1209] text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-900"
+                    }`}
+                  >
+                    {pick("Écart QTY EMD", "EMD QTY Gap")} (
+                    {quickCounts.emdDiscrepancy})
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setBagStatusFilter(
+                        bagStatusFilter === "EXCESS_BAG" ? "ALL" : "EXCESS_BAG"
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                      bagStatusFilter === "EXCESS_BAG"
+                        ? "bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] border-[#4C2812]"
+                        : "bg-white dark:bg-[#1F1209] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#4C2812]"
+                    }`}
+                  >
+                    {pick("Excès", "Excess")} ({quickCounts.excessBag})
+                  </button>
+
+                  {quickCounts.volSep > 0 && (
                     <button
                       type="button"
-                      onClick={() => handleCopySingleBag(activeSelectedRow.bagTag)}
-                      className="p-1 rounded-md hover:bg-[#E89C1D]/20 text-[#6E472B] dark:text-[#DECAB1] cursor-pointer"
+                      onClick={() =>
+                        setBagStatusFilter(
+                          bagStatusFilter === "VOLSEP" ? "ALL" : "VOLSEP"
+                        )
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                        bagStatusFilter === "VOLSEP"
+                          ? "bg-amber-500 text-[#1F1209] border-amber-500"
+                          : "bg-white dark:bg-[#1F1209] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#4C2812]"
+                      }`}
                     >
-                      {copiedBagTag === activeSelectedRow.bagTag ? (
-                        <Check className="w-3.5 h-3.5 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
+                      VOLSEP ({quickCounts.volSep})
                     </button>
+                  )}
 
-                    {bag.isCancelled && (
-                      <span className="px-2 py-0.5 rounded bg-rose-600 text-white font-black text-[10px]">
-                        CXLD
-                      </span>
-                    )}
-                    {bag.isVolSep && (
-                      <span className="px-2 py-0.5 rounded bg-amber-500 text-[#1F1209] font-black text-[10px]">
-                        VOLSEP
-                      </span>
-                    )}
-                    {bag.isPriority && (
-                      <span className="px-2 py-0.5 rounded bg-sky-600 text-white font-black text-[10px]">
-                        PRIORITY
-                      </span>
-                    )}
-                    {bag.isExcessMarked && !bag.isCancelled && (
-                      <span className="px-2 py-0.5 rounded bg-rose-600 text-white font-black text-[10px]">
-                        {pick("EXCÈS", "EXCESS")}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setSelectedBagId(null)}
-                  className="p-2 rounded-lg text-[#6E472B] dark:text-[#DECAB1] hover:bg-[#E89C1D]/20 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              {/* Drawer Body */}
-              <div className="flex-1 overflow-y-auto p-6 space-y-6 text-xs font-mono">
-                {/* 1. Cohesive Bag & Passenger Details (Zero Duplication) */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 bg-[#FAF7F2] dark:bg-[#28170C] p-4 rounded-xl border border-[#E6D7C3] dark:border-[#4C2812]">
-                  <div className="col-span-2">
-                    <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                      {pick("Passager", "Passenger")}
-                    </div>
-                    <div className="font-sans font-bold text-sm text-[#321B0A] dark:text-[#FAF7F2] mt-0.5 flex flex-wrap items-center gap-1.5">
-                      <span>{pax.fullNameDisplay}</span>
-                      {pax.hasInfant && (
-                        <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 font-mono text-[10px] font-bold inline-flex items-center gap-0.5">
-                          <Baby className="w-3 h-3" />
-                          INF
-                        </span>
-                      )}
-                      {pax.isWebCheckin && (
-                        <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 font-mono text-[10px] font-bold">
-                          WB
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                      {pick("Siège / Cabine", "Seat / Cabin")}
-                    </div>
-                    <div className="font-bold text-sm text-[#321B0A] dark:text-[#FAF7F2] mt-0.5">
-                      {pax.seat || "—"} · {pax.cabinClass}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                      {pick("Poids Bagage", "Bag Weight")}
-                    </div>
-                    <div
-                      className={`font-bold text-sm mt-0.5 ${
-                        bag.isCancelled
-                          ? "text-rose-600 dark:text-rose-400"
-                          : "text-[#321B0A] dark:text-[#FAF7F2]"
+                  {quickCounts.priority > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBagStatusFilter(
+                          bagStatusFilter === "PRIORITY" ? "ALL" : "PRIORITY"
+                        )
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                        bagStatusFilter === "PRIORITY"
+                          ? "bg-sky-600 text-white border-sky-600"
+                          : "bg-white dark:bg-[#1F1209] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#4C2812]"
                       }`}
                     >
-                      {bag.hasMissingWeight ? "N/D" : `${bag.weight} kg`}
-                    </div>
-                  </div>
+                      PRIO ({quickCounts.priority})
+                    </button>
+                  )}
 
-                  <div>
-                    <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                      {pick("Destination finale", "Final Destination")}
-                    </div>
-                    <div className="font-bold text-sm text-[#321B0A] dark:text-[#FAF7F2] mt-0.5">
-                      {bag.destination || activeSelectedRow.destination || "—"}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                      {pick("Transporté / Franchise", "Carried / Allowance")}
-                    </div>
-                    <div className="font-bold text-sm text-[#321B0A] dark:text-[#FAF7F2] mt-0.5">
-                      {rec.activeBagsCount}/{pax.allowedBagsCount} pcs ·{" "}
-                      {rec.activeTotalWeight}/{pax.allowedTotalWeight} kg
-                    </div>
-                  </div>
-
-                  <div className="col-span-2 sm:col-span-3 pt-2 border-t border-[#E6D7C3]/70 dark:border-[#4C2812]">
-                    <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                      {pick("Routing complet", "Complete Routing")}
-                    </div>
-                    <div className="font-bold text-xs text-[#321B0A] dark:text-[#FAF7F2] mt-0.5">
-                      {activeSelectedRow.fullRouting ||
-                        `${activeSelectedRow.origin} → ${bag.destination || activeSelectedRow.destination}`}
-                    </div>
-                  </div>
-
-                  <div className="col-span-2 sm:col-span-3 pt-2 border-t border-[#E6D7C3]/70 dark:border-[#4C2812] flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                        {pick("Enregistrement", "Check-in")}
-                      </div>
-                      <div
-                        className="font-bold text-xs text-[#321B0A] dark:text-[#FAF7F2] mt-0.5"
-                        title={bag.checkinAgent || ""}
-                      >
-                        {bag.checkinAgent
-                          ? `${bag.checkinStation || activeSelectedRow.origin} (${resolveAgentName({
-                              compositeCode: bag.checkinAgent,
-                              station: bag.checkinStation || activeSelectedRow.origin,
-                            })}) · ${bag.checkinTime || ""} ${bag.checkinDate || ""}`.trim()
-                          : `${activeSelectedRow.origin} · ${pick("Manifeste DCS", "DCS Manifest")}`}
-                      </div>
-                    </div>
-
-                    <span
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded font-sans font-bold text-[11px] ${
-                        pax.baggageCompliance === "ECART_NON_COUVERT"
-                          ? "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
-                          : pax.baggageCompliance === "COUVERT_EMD"
-                          ? "bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300"
-                          : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                  {quickCounts.missingWeight > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBagStatusFilter(
+                          bagStatusFilter === "MISSING_WEIGHT"
+                            ? "ALL"
+                            : "MISSING_WEIGHT"
+                        )
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                        bagStatusFilter === "MISSING_WEIGHT"
+                          ? "bg-[#4C2812] text-[#F7BA42] border-[#4C2812]"
+                          : "bg-white dark:bg-[#1F1209] text-[#6E472B] dark:text-[#DECAB1] border-[#E6D7C3] dark:border-[#4C2812]"
                       }`}
                     >
-                      {pax.baggageCompliance === "ECART_NON_COUVERT"
-                        ? pick("Écart sans EMD", "Uncovered Excess")
-                        : pax.baggageCompliance === "COUVERT_EMD"
-                        ? pick("Couvert EMD", "EMD Covered")
-                        : pick("Conforme Franchise", "Compliant")}
-                    </span>
-                  </div>
-
-                  {bag.excessReason && !bag.isCancelled && (
-                    <div className="col-span-2 sm:col-span-3 pt-2 border-t border-[#E6D7C3]/70 dark:border-[#4C2812] text-rose-700 dark:text-rose-300 font-sans font-bold">
-                      {bag.excessReason}
-                    </div>
+                      {pick("Sans poids", "No Weight")} (
+                      {quickCounts.missingWeight})
+                    </button>
                   )}
                 </div>
 
-                {/* 2. All Bags on Same Dossier with Excess Count */}
-                <div className="space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-sans font-bold text-xs text-[#4C2812] dark:text-[#F7BA42] uppercase tracking-wider flex items-center gap-1.5">
-                      <Luggage className="w-3.5 h-3.5" />
-                      <span>
-                        {pick(
-                          `Bagages du dossier (${rec.bags.length})`,
-                          `Bags on Dossier (${rec.bags.length})`
-                        )}
-                      </span>
+                {/* Dedicated Pax Dest ≠ Bag Dest Audit Banner */}
+                {bagStatusFilter === "DEST_MISMATCH" && (
+                  <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold">
+                          {pick(
+                            `Audit des écarts Pax Dest / Bag Dest (${filteredBagRows.length} bagage(s))`,
+                            `Pax Dest / Bag Dest Mismatch Audit (${filteredBagRows.length} bag(s))`
+                          )}
+                        </div>
+                        <div className="text-[11px] opacity-90">
+                          {summary.destMismatchByStationChart.length > 0
+                            ? `${pick("Stations concernées :", "Impacted stations:")} ${summary.destMismatchByStationChart
+                                .slice(0, 6)
+                                .map((s) => `${s.station} (${s.mismatchCount})`)
+                                .join(", ")}`
+                            : pick(
+                                "Aucun écart détecté dans ce périmètre.",
+                                "No mismatches detected in this scope."
+                              )}
+                        </div>
+                      </div>
                     </div>
 
-                    <span
-                      className={`px-2.5 py-0.5 rounded font-sans font-bold text-[11px] ${
-                        rec.excessMarkedCount > 0
-                          ? "bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-300 dark:border-rose-800"
-                          : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-                      }`}
-                    >
-                      {rec.excessMarkedCount}{" "}
-                      {pick(
-                        rec.excessMarkedCount > 1 ? "excédents" : "excédent",
-                        rec.excessMarkedCount > 1 ? "excess bags" : "excess bag"
-                      )}
-                      {rec.excessMarkedWeight > 0
-                        ? ` (${rec.excessMarkedWeight} kg)`
-                        : ""}
-                    </span>
-                  </div>
-
-                  <div className="space-y-2">
-                    {rec.bags.map((b, i) => {
-                      const isCurrent = b.tag === activeSelectedRow.bagTag;
-                      const matchRow = scopedBagRows.find(
-                        (r) =>
-                          r.flightId === activeSelectedRow.flightId &&
-                          r.pax.id === pax.id &&
-                          r.bagTag === b.tag
-                      );
-                      return (
-                        <div
-                          key={`${b.tag}-${i}`}
-                          onClick={() => {
-                            if (matchRow) setSelectedBagId(matchRow.id);
-                          }}
-                          className={`p-3 rounded-xl border space-y-1.5 transition ${
-                            matchRow ? "cursor-pointer" : ""
-                          } ${isCurrent ? "ring-2 ring-[#E89C1D]" : ""} ${
-                            b.isCancelled
-                              ? "bg-rose-50 dark:bg-rose-950/40 border-rose-500 text-rose-800 dark:text-rose-200"
-                              : b.isExcessMarked
-                              ? "bg-amber-50 dark:bg-amber-950/30 border-amber-400"
-                              : "bg-[#FAF7F2] dark:bg-[#28170C] border-[#E6D7C3] dark:border-[#4C2812]"
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`font-bold text-sm ${
-                                  b.isCancelled
-                                    ? "text-rose-700 dark:text-rose-300"
-                                    : "text-[#321B0A] dark:text-[#FAF7F2]"
-                                }`}
-                              >
-                                {b.carrier || "KP"} {b.tag}
-                              </span>
-                              <span
-                                className={`font-bold ${
-                                  b.isCancelled
-                                    ? "text-rose-700 dark:text-rose-300"
-                                    : "text-[#4C2812] dark:text-[#F7BA42]"
-                                }`}
-                              >
-                                {b.hasMissingWeight ? "N/D" : `${b.weight} KG`}
-                              </span>
-                              {b.destination && (
-                                <span className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] text-[10px]">
-                                  → {b.destination}
-                                </span>
-                              )}
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {b.isCancelled && (
-                                <span className="px-2 py-0.5 rounded bg-rose-600 text-white font-black text-[10px]">
-                                  CXLD
-                                </span>
-                              )}
-                              {b.isVolSep && (
-                                <span className="px-2 py-0.5 rounded bg-amber-500 text-[#1F1209] font-black text-[10px]">
-                                  VOLSEP
-                                </span>
-                              )}
-                              {b.isPriority && (
-                                <span className="px-2 py-0.5 rounded bg-sky-600 text-white font-black text-[10px]">
-                                  PRIORITY
-                                </span>
-                              )}
-                              {b.isExcessMarked && !b.isCancelled && (
-                                <span className="px-2 py-0.5 rounded bg-rose-600 text-white font-black text-[10px]">
-                                  {pick("EXCÈS", "EXCESS")}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] opacity-90">
-                            <div>
-                              {b.checkinAgent ? (
-                                <span title={b.checkinAgent}>
-                                  BY{" "}
-                                  <strong>
-                                    {resolveAgentName({
-                                      compositeCode: b.checkinAgent,
-                                      station: b.checkinStation || activeSelectedRow.origin,
-                                    })}
-                                  </strong>{" "}
-                                  ({b.checkinStation}) · {b.checkinTime} /{" "}
-                                  {b.checkinDate}
-                                </span>
-                              ) : (
-                                <span>
-                                  {pick("Manifeste DCS", "DCS Manifest")}
-                                </span>
-                              )}
-                            </div>
-                            {b.excessReason && !b.isCancelled && (
-                              <span className="font-sans font-bold text-rose-700 dark:text-rose-300">
-                                {b.excessReason}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* 3. EMD Details Issued on This Dossier + Excess QTY & Franchise Discrepancy Check */}
-                {(dossierEmds.length > 0 || rec.excessMarkedCount > 0) && (() => {
-                  const emdItemsWithQty = dossierEmds.map((cleanEmd) => {
-                    const detail = emdDetailsMap[cleanEmd];
-                    const matchingAnc = (pax.ancillaries || []).filter(
-                      (a) => normalizeEmdNumber(a.emdNumber) === cleanEmd
-                    );
-
-                    let purchasedExcessQty = 0;
-                    if (detail) {
-                      const cls = classifyEmdBaggagePieces(detail);
-                      if (cls.isExcessBaggage) {
-                        purchasedExcessQty =
-                          cls.pieces32kg + cls.pieces23kg + cls.specialBagPieces;
-                      }
-                    } else if (matchingAnc.length > 0) {
-                      const bgAncs = matchingAnc.filter((a) => {
-                        const st = (a.serviceType || "").toUpperCase();
-                        const desc = (a.description || "").toUpperCase();
-                        return (
-                          st === "BG" ||
-                          desc.includes("BAG") ||
-                          desc.includes("KG") ||
-                          desc.includes("LB") ||
-                          desc.includes("PIECE") ||
-                          desc.includes("PC")
-                        );
-                      });
-                      const byCoupon = new Map<string, number>();
-                      bgAncs.forEach((a, idx) => {
-                        const k = (a.emdCoupon || `IDX-${idx}`).toUpperCase();
-                        const qVal = a.quantity && a.quantity > 0 ? a.quantity : 1;
-                        byCoupon.set(k, Math.max(byCoupon.get(k) || 0, qVal));
-                      });
-                      purchasedExcessQty = Array.from(byCoupon.values()).reduce(
-                        (s, v) => s + v,
-                        0
-                      );
-                    }
-
-                    return { cleanEmd, detail, matchingAnc, purchasedExcessQty };
-                  });
-
-                  const totalEmdExcessQty = emdItemsWithQty.reduce(
-                    (sum, item) => sum + item.purchasedExcessQty,
-                    0
-                  );
-                  const excessRequired = rec.excessMarkedCount;
-                  const hasDiscrepancy =
-                    excessRequired !== totalEmdExcessQty &&
-                    (excessRequired > 0 || totalEmdExcessQty > 0);
-                  const isCoveredMatch =
-                    excessRequired > 0 && totalEmdExcessQty === excessRequired;
-
-                  return (
-                    <div className="space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="font-sans font-bold text-xs text-[#4C2812] dark:text-[#F7BA42] uppercase tracking-wider flex items-center gap-1.5">
-                          <CreditCard className="w-3.5 h-3.5" />
-                          <span>
-                            {pick(
-                              `EMDs émis dans le dossier (${dossierEmds.length})`,
-                              `EMDs Issued on Dossier (${dossierEmds.length})`
-                            )}
-                          </span>
-                        </div>
-
-                        {dossierEmds.length > 0 && (
-                          <span className="px-2.5 py-0.5 rounded bg-[#4C2812] dark:bg-[#E89C1D] text-[#F7BA42] dark:text-[#1F1209] font-mono font-black text-[11px]">
-                            {pick("Total QTY Excédent EMD:", "Total EMD Excess QTY:")}{" "}
-                            {totalEmdExcessQty}
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Franchise vs EMD QTY Discrepancy Comparison Banner */}
-                      <div
-                        className={`p-3 rounded-xl border font-sans flex flex-wrap items-center justify-between gap-2 text-xs ${
-                          hasDiscrepancy
-                            ? "bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200"
-                            : isCoveredMatch
-                            ? "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200"
-                            : "bg-[#FAF7F2] dark:bg-[#28170C] border-[#E6D7C3] dark:border-[#4C2812] text-[#321B0A] dark:text-[#FAF7F2]"
-                        }`}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={filteredBagRows.length === 0}
+                        onClick={() =>
+                          exportDestMismatchToPDF({
+                            rows: filteredBagRows,
+                            scopeLabel,
+                            language: locale === "fr-FR" ? "fr" : "en",
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-xl border border-amber-400 dark:border-amber-700 bg-white dark:bg-[#1F1209] hover:bg-amber-100/70 text-amber-900 dark:text-amber-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 whitespace-nowrap"
                       >
-                        <div className="flex items-center gap-2 font-bold">
-                          {hasDiscrepancy ? (
-                            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                          ) : (
-                            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                          )}
-                          <span>
-                            {hasDiscrepancy
-                              ? pick(
-                                  "Discrepancy détectée (Franchise vs QTY EMD)",
-                                  "Discrepancy Detected (Allowance vs EMD QTY)"
-                                )
-                              : isCoveredMatch
-                              ? pick(
-                                  "Conforme : QTY EMD couvre exactement l'excédent",
-                                  "Compliant: EMD QTY matches excess bags"
-                                )
-                              : pick(
-                                  "Aucun excédent bagage requis",
-                                  "No excess bag required"
-                                )}
-                          </span>
-                        </div>
-                        <div className="font-mono font-bold text-[11px]">
-                          {pick("Excédents:", "Excess:")} {excessRequired} ·{" "}
-                          {pick("QTY EMD:", "EMD QTY:")} {totalEmdExcessQty}
-                        </div>
-                      </div>
+                        <FileText className="w-3.5 h-3.5 text-amber-600" />
+                        <span>{pick("Audit PDF", "Audit PDF")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={filteredBagRows.length === 0}
+                        onClick={() =>
+                          exportBagExcessListToExcel({
+                            rows: filteredBagRows,
+                            language: locale === "fr-FR" ? "fr" : "en",
+                            filePrefix: "ASKY_Ecarts_Destinations_Bagages",
+                            sheetName: pick(
+                              "Écarts Destinations",
+                              "Dest Mismatches"
+                            ),
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 whitespace-nowrap"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        <span>{pick("Audit Excel", "Audit Excel")}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
-                      {emdItemsWithQty.length > 0 && (
-                        <div className="space-y-3">
-                          {emdItemsWithQty.map(
-                            ({
-                              cleanEmd,
-                              detail,
-                              matchingAnc,
-                              purchasedExcessQty,
-                            }) => {
-                              const statusBadge = getEmdStatusBadge(detail);
-                              const issuance = getEmdIssuanceInfo(detail);
-                              const langCode = locale === "fr-FR" ? "fr" : "en";
+                {/* Paginated Bag-per-row Audit Table */}
+                <div className="bg-white dark:bg-[#1F1209] border border-[#E6D7C3] dark:border-[#4C2812] rounded-2xl overflow-hidden shadow-xs">
+                  {filteredBagRows.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-[#6E472B] dark:text-[#DECAB1]">
+                      {pick(
+                        "Aucun bagage ne correspond aux critères sélectionnés.",
+                        "No bags match the selected criteria."
+                      )}
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-[#4C2812] dark:bg-[#2E180A] text-[#F7BA42] border-b border-[#321B0A] dark:border-[#5C351B] text-[11px] font-semibold uppercase tracking-wider">
+                            <th className="py-3 pl-5 pr-3">
+                              {pick("N° Bagage", "Bag No.")}
+                            </th>
+                            <th className="py-3 px-3">
+                              {pick("Poids", "Weight")}
+                            </th>
+                            <th className="py-3 px-3">
+                              {pick("Origine", "Origin")}
+                            </th>
+                            <th className="py-3 px-2.5 whitespace-nowrap">
+                              Pax Dest
+                            </th>
+                            <th className="py-3 px-2.5 whitespace-nowrap">
+                              Bag Dest
+                            </th>
+                            <th className="py-3 px-3">
+                              {pick("Passager / PNR", "Passenger / PNR")}
+                            </th>
+                            <th className="py-3 px-3">
+                              {pick("Vol / Date", "Flight / Date")}
+                            </th>
+                            <th className="py-3 px-3">
+                              {pick("Enregistrement", "Check-in")}
+                            </th>
+                            <th className="py-3 pr-5 pl-3 text-right">
+                              {pick("Détails", "Details")}
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E6D7C3]/70 dark:divide-[#4C2812]/70 font-mono">
+                          {paginatedBagRows.map((r, rIdx) => {
+                            const b = r.bag;
+                            const p = r.pax;
+                            const paxD = (
+                              r.paxDestination ||
+                              r.destination ||
+                              ""
+                            ).toUpperCase();
+                            const bagD = (
+                              r.bagDestination ||
+                              b.destination ||
+                              r.destination ||
+                              ""
+                            ).toUpperCase();
+                            const isDiff = Boolean(r.hasDestMismatch);
+                            const rowBg = b.isCancelled
+                              ? "bg-rose-50/75 dark:bg-rose-950/35 hover:bg-rose-100/80 dark:hover:bg-rose-950/55"
+                              : isDiff
+                              ? "bg-amber-50/55 dark:bg-amber-950/20 hover:bg-amber-100/60 dark:hover:bg-amber-950/35"
+                              : rIdx % 2 === 0
+                              ? "bg-white dark:bg-[#1F1209] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]"
+                              : "bg-[#FAF7F2] dark:bg-[#28170C] hover:bg-[#FDF4E3] dark:hover:bg-[#351F11]";
 
-                              return (
-                                <div
-                                  key={cleanEmd}
-                                  className="p-4 rounded-xl bg-[#FAF7F2] dark:bg-[#28170C] border border-[#E6D7C3] dark:border-[#4C2812] space-y-3"
-                                >
-                                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E6D7C3]/70 dark:border-[#4C2812] pb-2">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="font-extrabold text-sm text-[#4C2812] dark:text-[#F7BA42]">
-                                        EMD {cleanEmd}
+                            return (
+                              <tr
+                                key={r.id}
+                                onClick={() => setSelectedBagId(r.id)}
+                                className={`cursor-pointer transition-colors ${rowBg}`}
+                              >
+                                <td className="py-3 pl-5 pr-3 font-bold whitespace-nowrap">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={
+                                        b.isCancelled
+                                          ? "text-rose-700 dark:text-rose-300"
+                                          : "text-[#4C2812] dark:text-[#F7BA42]"
+                                      }
+                                    >
+                                      {b.carrier || "KP"} {b.tag}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleCopySingleBag(b.tag);
+                                      }}
+                                      className="p-1 rounded hover:bg-[#E89C1D]/20 text-[#6E472B] dark:text-[#DECAB1] cursor-pointer"
+                                      title={pick(
+                                        "Copier N° bagage",
+                                        "Copy bag number"
+                                      )}
+                                    >
+                                      {copiedBagTag === b.tag ? (
+                                        <Check className="w-3 h-3 text-emerald-600" />
+                                      ) : (
+                                        <Copy className="w-3 h-3" />
+                                      )}
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1 mt-1 font-sans">
+                                    {b.isCancelled && (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-black text-[9px] uppercase">
+                                        CXLD
                                       </span>
-                                      {detail && (
+                                    )}
+                                    {b.isVolSep && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-500 text-[#1F1209] font-black text-[9px] uppercase">
+                                        VOLSEP
+                                      </span>
+                                    )}
+                                    {b.isPriority && (
+                                      <span className="px-1.5 py-0.5 rounded bg-sky-600 text-white font-black text-[9px] uppercase">
+                                        PRIO
+                                      </span>
+                                    )}
+                                    {b.isExcessMarked && !b.isCancelled && (
+                                      <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-black text-[9px] uppercase">
+                                        {pick("EXCÈS", "EXCESS")}
+                                      </span>
+                                    )}
+                                    {!b.isCancelled && r.hasEmdDiscrepancy && (
+                                      <span
+                                        className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300 font-black text-[9px] uppercase"
+                                        title={pick(
+                                          `Excédents actifs: ${r.excessRequiredCount || 0} vs QTY EMD: ${r.emdExcessQty || 0}${
+                                            r.emdExcessWeightKg ? ` (${r.emdExcessWeightKg} kg payés)` : ""
+                                          }`,
+                                          `Active excess: ${r.excessRequiredCount || 0} vs EMD QTY: ${r.emdExcessQty || 0}${
+                                            r.emdExcessWeightKg ? ` (${r.emdExcessWeightKg} kg paid)` : ""
+                                          }`
+                                        )}
+                                      >
+                                        EMD {r.emdExcessQty || 0}/
+                                        {r.excessRequiredCount || 0}
+                                      </span>
+                                    )}
+                                    {!b.isCancelled &&
+                                      !b.isVolSep &&
+                                      !b.isPriority &&
+                                      !b.isExcessMarked &&
+                                      !r.hasEmdDiscrepancy && (
                                         <span
-                                          className={`px-2 py-0.5 rounded font-black text-[10px] ${
-                                            statusBadge.isUsed
-                                              ? "bg-emerald-600 text-white"
-                                              : "bg-amber-500 text-[#1F1209]"
+                                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                            b.fromPnrBt
+                                              ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300"
+                                              : "bg-[#F3E9D8] dark:bg-[#3A2212] text-[#6E472B] dark:text-[#DECAB1]"
                                           }`}
                                         >
-                                          {statusBadge.code}
+                                          {b.fromPnrBt
+                                            ? "OK"
+                                            : pick("Manifeste", "Manifest")}
                                         </span>
                                       )}
-                                      <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-900 dark:bg-sky-950/70 dark:text-sky-200 font-black text-[10px]">
-                                        QTY {purchasedExcessQty}
+                                  </div>
+                                </td>
+
+                                <td className="py-3 px-3 whitespace-nowrap">
+                                  <span
+                                    className={`font-bold ${
+                                      b.isCancelled
+                                        ? "text-rose-700 dark:text-rose-300"
+                                        : "text-[#321B0A] dark:text-[#FAF7F2]"
+                                    }`}
+                                  >
+                                    {b.hasMissingWeight
+                                      ? "N/D"
+                                      : `${b.weight} kg`}
+                                  </span>
+                                </td>
+
+                                <td className="py-3 px-3 whitespace-nowrap font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                                  {r.origin || "—"}
+                                </td>
+
+                                <td className="py-3 px-2.5 whitespace-nowrap font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                                  {paxD || "—"}
+                                </td>
+
+                                <td className="py-3 px-2.5 whitespace-nowrap">
+                                  <span
+                                    className={
+                                      isDiff
+                                        ? "inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-300 dark:border-amber-700 font-bold"
+                                        : "font-bold text-[#8C5214] dark:text-[#F7BA42]"
+                                    }
+                                    title={
+                                      isDiff
+                                        ? pick(
+                                            `Destination bagage différente de la destination passager (${paxD})`,
+                                            `Bag destination differs from passenger destination (${paxD})`
+                                          )
+                                        : undefined
+                                    }
+                                  >
+                                    {isDiff && (
+                                      <AlertTriangle className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                    )}
+                                    <span>{bagD || "—"}</span>
+                                  </span>
+                                </td>
+
+                                <td className="py-3 px-3 font-sans">
+                                  <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2] flex flex-wrap items-center gap-1.5">
+                                    <span>{p.fullNameDisplay}</span>
+                                    {p.hasInfant && (
+                                      <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 font-mono text-[9px] font-bold inline-flex items-center gap-0.5">
+                                        <BabyBottleIcon className="w-3 h-3" variant="blue" />
+                                        INF
                                       </span>
-                                    </div>
-                                    {detail?.totalValue && (
-                                      <span className="font-extrabold text-sm text-emerald-700 dark:text-emerald-400">
-                                        {formatEmdMonetaryValue(
-                                          detail.totalValue,
-                                          locale
-                                        )}
+                                    )}
+                                    {p.isWebCheckin && (
+                                      <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 font-mono text-[9px] font-bold">
+                                        WB
                                       </span>
                                     )}
                                   </div>
+                                  <div className="font-mono text-[11px] text-[#6E472B] dark:text-[#DECAB1] flex flex-wrap items-center gap-1.5">
+                                    {p.pnr && (
+                                      <span className="font-black text-[#8C5214] dark:text-[#F7BA42]">
+                                        {p.pnr}
+                                      </span>
+                                    )}
+                                    <span>· {p.cabinClass}</span>
+                                  </div>
+                                </td>
 
-                                  {detail ? (
-                                    <div className="space-y-2.5">
-                                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[11px]">
-                                        <div>
-                                          <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                                            {pick(
-                                              "Raison d'émission",
-                                              "Reason for Issuance"
-                                            )}
-                                          </div>
-                                          <div className="font-sans font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                                            {detail.reasonForIssuance || "—"}
-                                          </div>
-                                        </div>
+                                <td className="py-3 px-3 text-[11px] whitespace-nowrap">
+                                  <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                                    {r.flightLabel}
+                                  </div>
+                                  <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42]">
+                                    {r.date}
+                                  </div>
+                                </td>
 
-                                        <div>
-                                          <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                                            {pick("Date d'émission", "Issue Date")}
-                                          </div>
-                                          <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                                            {detail.dateOfIssue || "—"}
-                                          </div>
-                                        </div>
-
-                                        <div>
-                                          <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                                            {pick(
-                                              "Billet associé",
-                                              "Connected Ticket"
-                                            )}
-                                          </div>
-                                          <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                                            {detail.issuedInConnectionWith || "—"}
-                                          </div>
-                                        </div>
-
-                                        <div>
-                                          <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                                            {pick(
-                                              "Montant de base",
-                                              "Base Amount"
-                                            )}
-                                          </div>
-                                          <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                                            {formatEmdMonetaryValue(
-                                              detail.baseValue,
-                                              locale
-                                            )}
-                                          </div>
-                                        </div>
-
-                                        <div>
-                                          <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                                            {pick(
-                                              "Paiement (FOP)",
-                                              "Form of Payment"
-                                            )}
-                                          </div>
-                                          <div className="font-sans font-bold text-[#321B0A] dark:text-[#FAF7F2]">
-                                            {detail.fopSummary ||
-                                              detail.fopEntries
-                                                .map((f) =>
-                                                  formatFopMethodLabel(
-                                                    f.methodCode,
-                                                    langCode
-                                                  )
-                                                )
-                                                .join(", ") ||
-                                              "—"}
-                                          </div>
-                                        </div>
-
-                                        <div>
-                                          <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42] font-sans uppercase font-semibold">
-                                            {pick(
-                                              "Émetteur / Station",
-                                              "Issuer / Station"
-                                            )}
-                                          </div>
-                                          <div
-                                            className="font-bold text-[#321B0A] dark:text-[#FAF7F2]"
-                                            title={issuance.issuingAgent || ""}
-                                          >
-                                            {[
-                                              issuance.issuingStation,
-                                              issuance.issuingAgent
-                                                ? resolveAgentName({
-                                                    compositeCode: issuance.issuingAgent,
-                                                    station: issuance.issuingStation,
-                                                    signIn: issuance.issuingAgentSignIn,
-                                                  })
-                                                : "",
-                                              issuance.issuingStationNumber
-                                                ? `STA-${issuance.issuingStationNumber}`
-                                                : "",
-                                            ]
-                                              .filter(Boolean)
-                                              .join(" · ") ||
-                                              detail.issuedAt ||
-                                              "—"}
-                                          </div>
-                                        </div>
+                                <td className="py-3 px-3 text-[11px] whitespace-nowrap">
+                                  {b.checkinAgent ? (
+                                    <div>
+                                      <div className="font-bold text-[#321B0A] dark:text-[#FAF7F2]">
+                                        {b.checkinStation || r.origin}{" "}
+                                        <span
+                                          className="font-sans font-semibold text-[#6E472B] dark:text-[#DECAB1]"
+                                          title={b.checkinAgent}
+                                        >
+                                          ({resolveAgentName({
+                                            compositeCode: b.checkinAgent,
+                                            station:
+                                              b.checkinStation || r.origin,
+                                          })})
+                                        </span>
                                       </div>
-
-                                      {detail.coupons.length > 0 && (
-                                        <div className="pt-2 border-t border-[#E6D7C3]/70 dark:border-[#4C2812] space-y-1">
-                                          {detail.coupons.map((cpn, cIdx) => (
-                                            <div
-                                              key={`${cpn.couponNumber}-${cIdx}`}
-                                              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#1F1209] border border-[#E6D7C3]/60 dark:border-[#4C2812] text-[11px]"
-                                            >
-                                              <div className="flex flex-wrap items-center gap-2">
-                                                <span className="font-bold text-[#8C5214] dark:text-[#F7BA42]">
-                                                  {formatEmdRouteCouponLabel(cpn.route, cpn.couponNumber)}
-                                                </span>
-                                                {cpn.rfisc && (
-                                                  <span className="text-[10px] opacity-80">
-                                                    {cpn.rfisc}
-                                                    {cpn.reasonForIssuanceSubCode
-                                                      ? ` · ${cpn.reasonForIssuanceSubCode}`
-                                                      : ""}
-                                                  </span>
-                                                )}
-                                              </div>
-                                              <span className="font-bold text-[10px] uppercase">
-                                                {cpn.status}
-                                                {cpn.quantity !== undefined
-                                                  ? ` · QTY ${cpn.quantity}`
-                                                  : ""}
-                                              </span>
-                                            </div>
-                                          ))}
-                                        </div>
-                                      )}
+                                      <div className="text-[10px] text-[#8C5214] dark:text-[#F7BA42]">
+                                        {b.checkinTime} · {b.checkinDate}
+                                      </div>
                                     </div>
                                   ) : (
-                                    <div className="text-[11px] font-sans text-[#6E472B] dark:text-[#DECAB1] space-y-1">
-                                      {matchingAnc.length > 0 ? (
-                                        matchingAnc.map((anc, aIdx) => {
-                                          const pair = formatEmdRouteCouponLabel(
-                                            anc.route,
-                                            anc.emdCoupon
-                                          );
-                                          return (
-                                            <div key={aIdx} className="flex flex-wrap items-center gap-1.5">
-                                              <strong className="font-mono">
-                                                {anc.serviceType || anc.flightCode}
-                                              </strong>
-                                              {pair && (
-                                                <span className="px-1.5 py-0.5 rounded bg-[#E6D7C3]/70 dark:bg-[#3A2212] text-[#4C2812] dark:text-[#F7BA42] font-mono font-bold text-[10px]">
-                                                  {pair}
-                                                </span>
-                                              )}
-                                              {anc.description
-                                                ? <span>· {anc.description}</span>
-                                                : null}
-                                              {anc.quantity
-                                                ? <span>(QTY {anc.quantity})</span>
-                                                : null}
-                                            </div>
-                                          );
-                                        })
-                                      ) : (
-                                        <div>
-                                          {pick(
-                                            "Détails WEMD non encore importés dans Ancilliaries.",
-                                            "WEMD details not yet imported in Ancilliaries."
-                                          )}
-                                        </div>
-                                      )}
+                                    <div className="text-[#6E472B] dark:text-[#DECAB1]">
+                                      <span className="font-semibold text-[#321B0A] dark:text-[#FAF7F2]">
+                                        {r.origin}
+                                      </span>
+                                      <div className="text-[10px] font-sans opacity-75">
+                                        {pick("Manifeste", "Manifest")}
+                                      </div>
                                     </div>
                                   )}
-                                </div>
-                              );
-                            }
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
-              </div>
+                                </td>
 
-              {/* Drawer Footer */}
-              <div className="px-6 py-4 bg-[#FAF7F2] dark:bg-[#28170C] border-t border-[#E6D7C3] dark:border-[#4C2812] flex items-center justify-between shrink-0">
-                <span className="text-[11px] font-mono text-[#6E472B] dark:text-[#DECAB1]">
-                  {bag.carrier || "KP"} {activeSelectedRow.bagTag} ·{" "}
-                  {pax.pnr || pax.fullNameDisplay}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSelectedBagId(null)}
-                  className="px-4 py-2 rounded-xl bg-[#4C2812] text-[#F7BA42] font-bold text-xs cursor-pointer hover:bg-[#321B0A]"
-                >
-                  {pick("Fermer", "Close")}
-                </button>
+                                <td className="py-3 pr-5 pl-3 text-right font-sans">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedBagId(r.id);
+                                    }}
+                                    className="text-xs font-semibold text-[#4C2812] dark:text-[#F7BA42] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Eye className="w-3.5 h-3.5" />
+                                    <span>{pick("Ouvrir", "View")}</span>
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {filteredBagRows.length > 0 && (
+                    <TablePagination
+                      currentPage={safePage}
+                      totalItems={filteredBagRows.length}
+                      pageSize={pageSize}
+                      onPageChange={setCurrentPage}
+                      onPageSizeChange={setPageSize}
+                      itemLabel={pick("bagages", "bags")}
+                    />
+                  )}
+                </div>
               </div>
-            </div>
-          </div>
-        );
-      })()}
+            ) : renderedViewMode === "CXLD" ? (
+              <BagCancelledAuditView
+                rows={commonFilteredRows}
+                scopeLabel={scopeLabel}
+                onSelectBag={setSelectedBagId}
+              />
+            ) : renderedViewMode === "ANALYTICS" ? (
+              <BagAnalyticsView
+                summary={summary}
+                pieDimension={pieDimension}
+                onPieDimensionChange={setPieDimension}
+                isMultiDateSelected={isMultiDateSelected}
+              />
+            ) : (
+              <BagMissingDetailsView
+                rows={missingBtAudit.rows}
+                filteredRows={filteredMissingBtRows}
+                paginatedRows={paginatedMissingBtRows}
+                summary={missingBtAudit.summary}
+                filterMode={missingFilterMode}
+                onFilterModeChange={setMissingFilterMode}
+                selectedPnrs={selectedMissingPnrs}
+                onClearSelectedPnrs={() => setSelectedMissingPnrs(new Set())}
+                onTogglePnr={handleToggleMissingPnr}
+                onToggleSelectAll={handleToggleSelectAllMissing}
+                allFilteredValidSelected={allFilteredValidSelected}
+                filteredValidMissingPnrsCount={filteredValidMissingPnrs.length}
+                targetPnrsCount={missingBtTargetPnrs.length}
+                showPreview={showMissingPreview}
+                onTogglePreview={() => setShowMissingPreview((v) => !v)}
+                previewText={missingPreviewText}
+                copiedMissing={copiedMissingRequests}
+                copiedSinglePnr={copiedSinglePnr}
+                onCopyMissing={handleCopyMissingRequests}
+                onDownloadMissing={handleDownloadMissingRequests}
+                onCopySinglePnr={handleCopySinglePnrRequest}
+                page={missingPage}
+                pageSize={missingPageSize}
+                onPageChange={setMissingPage}
+                onPageSizeChange={setMissingPageSize}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
+      {/* Enhanced Side Drawer */}
+      {activeSelectedRow && (
+        <BagDetailDrawer
+          activeSelectedRow={activeSelectedRow}
+          scopedBagRows={scopedBagRows}
+          emdDetailsMap={emdDetailsMap}
+          copiedBagTag={copiedBagTag}
+          onCopyBagTag={handleCopySingleBag}
+          onSelectBag={setSelectedBagId}
+          onClose={() => setSelectedBagId(null)}
+        />
+      )}
     </div>
   );
 };

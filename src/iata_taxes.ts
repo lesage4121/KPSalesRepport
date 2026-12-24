@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { idbGetItem, idbSetItem } from "./utils/idbStorage";
+
 export type IataTaxCategory =
   | "Security"
   | "Airport/Passenger"
@@ -523,10 +525,7 @@ export function normalizeTaxCode(code: string): string {
 
 export function loadCustomIataTaxes(): Record<string, IataTaxDefinition> {
   try {
-    if (typeof localStorage === "undefined") {
-      return { ...memoryCustomTaxesFallback };
-    }
-    const raw = localStorage.getItem(CUSTOM_IATA_TAXES_STORAGE_KEY);
+    const raw = idbGetItem(CUSTOM_IATA_TAXES_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return {};
@@ -553,9 +552,7 @@ export function loadCustomIataTaxes(): Record<string, IataTaxDefinition> {
 export function saveCustomIataTaxes(map: Record<string, IataTaxDefinition>): void {
   memoryCustomTaxesFallback = { ...map };
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(CUSTOM_IATA_TAXES_STORAGE_KEY, JSON.stringify(map));
-    }
+    idbSetItem(CUSTOM_IATA_TAXES_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage quota errors cleanly
   }

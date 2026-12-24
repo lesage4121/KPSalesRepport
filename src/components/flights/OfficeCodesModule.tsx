@@ -660,8 +660,8 @@ export const OfficeCodesModule: React.FC<OfficeCodesModuleProps> = ({
                 </h4>
                 <p className="text-xs text-[#6E472B] dark:text-[#DECAB1]">
                   {pick(
-                    `${ptrStations.length} station(s) · WINCMD("PTRWJ*XXX")`,
-                    `${ptrStations.length} station(s) · WINCMD("PTRWJ*XXX")`
+                    `${ptrStations.length} station(s) · Export fichier ANSI (.txt)`,
+                    `${ptrStations.length} station(s) · ANSI file export (.txt)`
                   )}
                 </p>
               </div>

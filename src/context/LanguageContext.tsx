@@ -5,6 +5,7 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Languages } from "lucide-react";
+import { idbGetItem, idbSetItem } from "../utils/idbStorage";
 
 export type Language = "fr" | "en";
 
@@ -23,7 +24,7 @@ const LanguageContext = createContext<LanguageContextType | undefined>(undefined
 
 function readInitialLanguage(): Language {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = idbGetItem(STORAGE_KEY);
     if (saved === "en" || saved === "fr") return saved;
   } catch {
     // Ignore storage errors in restricted contexts
@@ -37,7 +38,7 @@ export const LanguageProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const setLanguage = useCallback((lang: Language) => {
     setLanguageState(lang);
     try {
-      localStorage.setItem(STORAGE_KEY, lang);
+      idbSetItem(STORAGE_KEY, lang);
     } catch {
       // Ignore storage errors
     }

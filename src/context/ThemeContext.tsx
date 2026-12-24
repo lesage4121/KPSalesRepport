@@ -12,6 +12,7 @@ import React, {
   useState,
 } from "react";
 import { Moon, Sun } from "lucide-react";
+import { idbGetItem, idbSetItem } from "../utils/idbStorage";
 import { useLanguage } from "./LanguageContext";
 
 export type ThemeMode = "light" | "dark";
@@ -39,7 +40,7 @@ function applyThemeToDom(mode: ThemeMode) {
 
 function readInitialTheme(): ThemeMode {
   try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    const saved = idbGetItem(THEME_STORAGE_KEY);
     if (saved === "dark" || saved === "light") {
       applyThemeToDom(saved);
       return saved;
@@ -60,7 +61,7 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({
     setThemeState(mode);
     applyThemeToDom(mode);
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, mode);
+      idbSetItem(THEME_STORAGE_KEY, mode);
     } catch {
       // Ignore storage errors
     }

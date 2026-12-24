@@ -4,6 +4,7 @@
  */
 
 import { OfficeCodeImportResult, OfficeCodeRecord } from "../types";
+import { idbGetItem, idbRemoveItem } from "./idbStorage";
 
 const DB_NAME = "kp_office_codes_db";
 const DB_VERSION = 1;
@@ -83,7 +84,7 @@ function openDb(): Promise<IDBDatabase> {
 function readLegacyLocalStorage(): OfficeCodeRecord[] {
   if (typeof window === "undefined") return [];
   try {
-    const raw = window.localStorage.getItem(LEGACY_STORAGE_KEY);
+    const raw = idbGetItem(LEGACY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as OfficeCodeRecord[]) : [];
@@ -95,7 +96,7 @@ function readLegacyLocalStorage(): OfficeCodeRecord[] {
 function clearLegacyLocalStorage(): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+    idbRemoveItem(LEGACY_STORAGE_KEY);
   } catch {
     // ignore
   }

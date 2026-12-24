@@ -7,6 +7,7 @@ import {
 } from "../auth/msalConfig";
 import { ManifestFlight } from "../types";
 import { normalizeDcsFlightDate } from "./manifestParser";
+import { idbGetItem, idbSetItem } from "./idbStorage";
 
 export interface SharePointConfig {
   clientId: string;
@@ -67,7 +68,7 @@ export function formatSharePointManifestFolderName(
 
 export function loadSharePointConfig(): SharePointConfig {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = idbGetItem(STORAGE_KEY);
     if (!raw) return { ...envDefaults };
     const parsed = JSON.parse(raw) as Partial<SharePointConfig>;
     return {
@@ -100,7 +101,7 @@ export function loadSharePointConfig(): SharePointConfig {
 
 export function saveSharePointConfig(config: SharePointConfig): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(config));
+    idbSetItem(STORAGE_KEY, JSON.stringify(config));
   } catch {
     // Ignore storage quota errors
   }

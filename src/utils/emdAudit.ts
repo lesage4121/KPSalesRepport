@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
+
 import {
   EmdCouponDetail,
   EmdDocumentDetail,
@@ -730,6 +732,166 @@ export interface EmdBaggagePieceBreakdown {
   specialBagPieces: number;
   inFlightUpgradeCount: number;
   otherServiceCount: number;
+  excessWeightKg: number;
+  unitWeightsKg: number[];
+  segmentsCount: number;
+  journeyLabel?: string;
+}
+
+export interface AncillaryBaggageSummary {
+  qty: number;
+  paidWeightKg: number;
+  unitWeightsKg: number[];
+  segmentsCount: number;
+  routes: string[];
+  journeyLabel?: string;
+}
+
+export function parseBaggageUnitWeightKg(text?: string): number | null {
+  if (!text) return null;
+  const upper = text.toUpperCase();
+  const kgMatch = upper.match(/(\d{1,3}(?:[.,]\d+)?)\s*KG\b/);
+  if (kgMatch) {
+    const val = parseFloat(kgMatch[1].replace(",", "."));
+    if (Number.isFinite(val) && val > 0 && val <= 200) return val;
+  }
+  if (/0C6|UPTO70LB/.test(upper)) return 32;
+  if (/0C3|UPTO50LB/.test(upper)) return 23;
+  return null;
+}
+
+export function buildJourneyChainLabel(routes: string[]): string | undefined {
+  const valid = routes
+    .map((r) => r.trim().toUpperCase().replace(/[^A-Z]/g, ""))
+    .filter((r) => r.length === 6);
+  const unique = Array.from(new Set(valid));
+  if (unique.length < 2) return undefined;
+
+  const pairs = unique.map((r) => ({ from: r.slice(0, 3), to: r.slice(3, 6) }));
+  const destinations = new Set(pairs.map((p) => p.to));
+  const start = pairs.find((p) => !destinations.has(p.from)) || pairs[0];
+
+  const remaining = [...pairs];
+  const chain: string[] = [start.from, start.to];
+  const startIdx = remaining.indexOf(start);
+  if (startIdx >= 0) remaining.splice(startIdx, 1);
+
+  let guard = 0;
+  while (remaining.length > 0 && guard < 20) {
+    guard++;
+    const last = chain[chain.length - 1];
+    const nextIdx = remaining.findIndex((p) => p.from === last);
+    if (nextIdx === -1) break;
+    chain.push(remaining[nextIdx].to);
+    remaining.splice(nextIdx, 1);
+  }
+
+  if (remaining.length === 0 && chain.length >= 3) {
+    return chain.join(" → ");
+  }
+  return undefined;
+}
+
+export function summarizeBaggageAncillariesForEmd(
+  ancillaries: ManifestAncillaryItem[]
+): AncillaryBaggageSummary {
+  const bgAncs = (ancillaries || []).filter((a) => {
+    const st = (a.serviceType || "").toUpperCase();
+    const desc = (a.description || "").toUpperCase();
+    return (
+      st === "BG" ||
+      desc.includes("BAG") ||
+      desc.includes("KG") ||
+      desc.includes("LB") ||
+      desc.includes("PIECE") ||
+      desc.includes("PC")
+    );
+  });
+
+  if (bgAncs.length === 0) {
+    return {
+      qty: 0,
+      paidWeightKg: 0,
+      unitWeightsKg: [],
+      segmentsCount: 0,
+      routes: [],
+      journeyLabel: undefined,
+    };
+  }
+
+  type CouponEntry = { qty: number; unitWeightKg: number | null };
+  const byRoute = new Map<string, Map<string, CouponEntry>>();
+  const routeOrder: string[] = [];
+  const unitWeightSet = new Set<number>();
+
+  bgAncs.forEach((anc, idx) => {
+    const cleanRoute = (anc.route || "").trim().toUpperCase().replace(/[^A-Z]/g, "");
+    const routeKey = cleanRoute.length === 6 ? cleanRoute : "__NO_ROUTE__";
+    const couponKey = (anc.emdCoupon || `IDX-${idx}`).trim().toUpperCase();
+    const qVal = anc.quantity && anc.quantity > 0 ? anc.quantity : 1;
+    const unitWeight =
+      parseBaggageUnitWeightKg(`${anc.description || ""} ${anc.rawHeader || ""}`);
+    if (unitWeight !== null) unitWeightSet.add(unitWeight);
+
+    let couponMap = byRoute.get(routeKey);
+    if (!couponMap) {
+      couponMap = new Map<string, CouponEntry>();
+      byRoute.set(routeKey, couponMap);
+      if (routeKey !== "__NO_ROUTE__") routeOrder.push(routeKey);
+    }
+
+    const prev = couponMap.get(couponKey);
+    if (!prev) {
+      couponMap.set(couponKey, { qty: qVal, unitWeightKg: unitWeight });
+    } else {
+      couponMap.set(couponKey, {
+        qty: Math.max(prev.qty, qVal),
+        unitWeightKg:
+          unitWeight !== null && prev.unitWeightKg !== null
+            ? Math.max(prev.unitWeightKg, unitWeight)
+            : unitWeight ?? prev.unitWeightKg,
+      });
+    }
+  });
+
+  let maxRouteQty = 0;
+  let maxRouteWeightKg = 0;
+
+  for (const [routeKey, couponMap] of byRoute.entries()) {
+    const entries = Array.from(couponMap.values());
+    if (routeKey === "__NO_ROUTE__") {
+      // Without explicit route info, multiple coupons in one EMD may be connecting legs:
+      // take max across coupons to avoid double-counting.
+      for (const e of entries) {
+        maxRouteQty = Math.max(maxRouteQty, e.qty);
+        if (e.unitWeightKg !== null) {
+          maxRouteWeightKg = Math.max(maxRouteWeightKg, e.qty * e.unitWeightKg);
+        }
+      }
+    } else {
+      // Within the exact same route, sum distinct coupons (multiple bags bought on same leg).
+      // Across different routes (connecting legs or return leg), take max (single journey allowance).
+      let routeQty = 0;
+      let routeWeight = 0;
+      for (const e of entries) {
+        routeQty += e.qty;
+        if (e.unitWeightKg !== null) {
+          routeWeight += e.qty * e.unitWeightKg;
+        }
+      }
+      maxRouteQty = Math.max(maxRouteQty, routeQty);
+      maxRouteWeightKg = Math.max(maxRouteWeightKg, routeWeight);
+    }
+  }
+
+  return {
+    qty: maxRouteQty,
+    paidWeightKg: maxRouteWeightKg,
+    unitWeightsKg: Array.from(unitWeightSet).sort((a, b) => b - a),
+    segmentsCount: routeOrder.length,
+    routes: routeOrder,
+    journeyLabel: buildJourneyChainLabel(routeOrder),
+  };
 }
 
 export function classifyEmdBaggagePieces(
@@ -742,33 +904,100 @@ export function classifyEmdBaggagePieces(
     detail.reasonForIssuance || ""
   );
 
-  // Use max quantity per category across coupons so multi-leg EMDs count billed pieces once
+  type RouteBucket = {
+    coupons32: Map<string, number>;
+    coupons23: Map<string, number>;
+    couponsSpecial: Map<string, number>;
+    couponsUpgrade: Map<string, number>;
+    couponsOther: Map<string, number>;
+    weightByCoupon: Map<string, { qty: number; unitWeightKg: number }>;
+  };
+
+  const byRoute = new Map<string, RouteBucket>();
+  const routeOrder: string[] = [];
+  const unitWeightSet = new Set<number>();
+
+  const getBucket = (routeKey: string): RouteBucket => {
+    let b = byRoute.get(routeKey);
+    if (!b) {
+      b = {
+        coupons32: new Map(),
+        coupons23: new Map(),
+        couponsSpecial: new Map(),
+        couponsUpgrade: new Map(),
+        couponsOther: new Map(),
+        weightByCoupon: new Map(),
+      };
+      byRoute.set(routeKey, b);
+      if (routeKey !== "__NO_ROUTE__") routeOrder.push(routeKey);
+    }
+    return b;
+  };
+
+  const coupons = detail.coupons || [];
+  coupons.forEach((cpn, idx) => {
+    const qty = cpn.quantity && cpn.quantity > 0 ? cpn.quantity : 1;
+    const sub = `${cpn.rfisc || ""} ${cpn.reasonForIssuanceSubCode || ""}`.toUpperCase();
+    const cleanRoute = (cpn.route || "").trim().toUpperCase().replace(/[^A-Z]/g, "");
+    const routeKey = cleanRoute.length === 6 ? cleanRoute : "__NO_ROUTE__";
+    const cpnKey = (cpn.couponNumber || `IDX-${idx}`).trim().toUpperCase();
+    const bucket = getBucket(routeKey);
+
+    const parsedWeight = parseBaggageUnitWeightKg(sub);
+    if (parsedWeight !== null) {
+      unitWeightSet.add(parsedWeight);
+      const prevW = bucket.weightByCoupon.get(cpnKey);
+      if (!prevW || qty * parsedWeight > prevW.qty * prevW.unitWeightKg) {
+        bucket.weightByCoupon.set(cpnKey, { qty, unitWeightKg: parsedWeight });
+      }
+    }
+
+    if (/0C6|UPTO70LB|32KG/.test(sub)) {
+      bucket.coupons32.set(cpnKey, Math.max(bucket.coupons32.get(cpnKey) || 0, qty));
+    } else if (/0C3|UPTO50LB|23KG BAGGAGE/.test(sub)) {
+      bucket.coupons23.set(cpnKey, Math.max(bucket.coupons23.get(cpnKey) || 0, qty));
+    } else if (/0HQ|026|OBT|PET|GOLF|SPORT|BIKE|BULK/.test(sub)) {
+      bucket.couponsSpecial.set(cpnKey, Math.max(bucket.couponsSpecial.get(cpnKey) || 0, qty));
+    } else if (/0BJ|UPGRADE/.test(sub) || isInFlightReason) {
+      bucket.couponsUpgrade.set(cpnKey, Math.max(bucket.couponsUpgrade.get(cpnKey) || 0, qty));
+    } else if (isBaggageReason) {
+      bucket.couponsSpecial.set(cpnKey, Math.max(bucket.couponsSpecial.get(cpnKey) || 0, qty));
+    } else {
+      bucket.couponsOther.set(cpnKey, Math.max(bucket.couponsOther.get(cpnKey) || 0, qty));
+    }
+  });
+
+  const aggregateMap = (m: Map<string, number>, isNoRoute: boolean): number => {
+    const vals = Array.from(m.values());
+    if (vals.length === 0) return 0;
+    return isNoRoute ? Math.max(...vals) : vals.reduce((s, v) => s + v, 0);
+  };
+
   let max32 = 0;
   let max23 = 0;
   let maxSpecial = 0;
   let maxUpgrade = 0;
   let maxOther = 0;
+  let maxWeightKg = 0;
 
-  for (const cpn of detail.coupons || []) {
-    const qty = cpn.quantity && cpn.quantity > 0 ? cpn.quantity : 1;
-    const sub = `${cpn.rfisc || ""} ${cpn.reasonForIssuanceSubCode || ""}`.toUpperCase();
+  for (const [routeKey, bucket] of byRoute.entries()) {
+    const isNoRoute = routeKey === "__NO_ROUTE__";
+    max32 = Math.max(max32, aggregateMap(bucket.coupons32, isNoRoute));
+    max23 = Math.max(max23, aggregateMap(bucket.coupons23, isNoRoute));
+    maxSpecial = Math.max(maxSpecial, aggregateMap(bucket.couponsSpecial, isNoRoute));
+    maxUpgrade = Math.max(maxUpgrade, aggregateMap(bucket.couponsUpgrade, isNoRoute));
+    maxOther = Math.max(maxOther, aggregateMap(bucket.couponsOther, isNoRoute));
 
-    if (/0C6|UPTO70LB|32KG/.test(sub)) {
-      max32 = Math.max(max32, qty);
-    } else if (/0C3|UPTO50LB|23KG BAGGAGE/.test(sub)) {
-      max23 = Math.max(max23, qty);
-    } else if (/0HQ|026|OBT|PET|GOLF|SPORT|BIKE|BULK/.test(sub)) {
-      maxSpecial = Math.max(maxSpecial, qty);
-    } else if (/0BJ|UPGRADE/.test(sub) || isInFlightReason) {
-      maxUpgrade = Math.max(maxUpgrade, qty);
-    } else if (isBaggageReason) {
-      maxSpecial = Math.max(maxSpecial, qty);
-    } else {
-      maxOther = Math.max(maxOther, qty);
+    const wEntries = Array.from(bucket.weightByCoupon.values());
+    if (wEntries.length > 0) {
+      const routeWeight = isNoRoute
+        ? Math.max(...wEntries.map((w) => w.qty * w.unitWeightKg))
+        : wEntries.reduce((s, w) => s + w.qty * w.unitWeightKg, 0);
+      maxWeightKg = Math.max(maxWeightKg, routeWeight);
     }
   }
 
-  if ((detail.coupons || []).length === 0) {
+  if (coupons.length === 0) {
     if (isBaggageReason) maxSpecial = 1;
     else if (isInFlightReason) maxUpgrade = 1;
     else maxOther = 1;
@@ -781,6 +1010,10 @@ export function classifyEmdBaggagePieces(
     specialBagPieces: maxSpecial,
     inFlightUpgradeCount: maxUpgrade,
     otherServiceCount: maxOther,
+    excessWeightKg: maxWeightKg,
+    unitWeightsKg: Array.from(unitWeightSet).sort((a, b) => b - a),
+    segmentsCount: routeOrder.length,
+    journeyLabel: buildJourneyChainLabel(routeOrder),
   };
 }
 
@@ -852,7 +1085,7 @@ export const DEFAULT_XOF_RATES: Record<string, number> = {
 export function loadXofRates(): Record<string, number> {
   if (typeof window === "undefined") return { ...DEFAULT_XOF_RATES };
   try {
-    const raw = window.localStorage.getItem(XOF_RATES_STORAGE_KEY);
+    const raw = idbGetItem(XOF_RATES_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_XOF_RATES };
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -885,7 +1118,7 @@ export function saveXofRates(rates: Record<string, number>): void {
     }
     clean.XOF = 1;
     clean.XAF = 1;
-    window.localStorage.setItem(XOF_RATES_STORAGE_KEY, JSON.stringify(clean));
+    idbSetItem(XOF_RATES_STORAGE_KEY, JSON.stringify(clean));
     window.dispatchEvent(new CustomEvent("kp-xof-rates-updated"));
   } catch {
     // Ignore storage quota errors
@@ -895,7 +1128,7 @@ export function saveXofRates(rates: Record<string, number>): void {
 export function resetXofRates(): Record<string, number> {
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.removeItem(XOF_RATES_STORAGE_KEY);
+      idbRemoveItem(XOF_RATES_STORAGE_KEY);
       window.dispatchEvent(new CustomEvent("kp-xof-rates-updated"));
     } catch {
       // Ignore
@@ -992,7 +1225,7 @@ export const ZERO_DECIMAL_CURRENCIES = new Set([
 export function loadDisplayCurrency(): string {
   if (typeof window === "undefined") return "XOF";
   try {
-    const raw = window.localStorage.getItem(DISPLAY_CURRENCY_STORAGE_KEY);
+    const raw = idbGetItem(DISPLAY_CURRENCY_STORAGE_KEY);
     const clean = (raw || "").trim().toUpperCase();
     if (clean && /^[A-Z]{3}$/.test(clean)) return clean;
   } catch {
@@ -1006,7 +1239,7 @@ export function saveDisplayCurrency(currency: string): void {
   const clean = (currency || "").trim().toUpperCase();
   if (!/^[A-Z]{3}$/.test(clean)) return;
   try {
-    window.localStorage.setItem(DISPLAY_CURRENCY_STORAGE_KEY, clean);
+    idbSetItem(DISPLAY_CURRENCY_STORAGE_KEY, clean);
     window.dispatchEvent(new CustomEvent("kp-display-currency-updated"));
   } catch {
     // Ignore
@@ -1866,7 +2099,7 @@ export function parseWemdOutputFile(content: string): WemdParseResult {
 export function loadStoredEmdDetails(): Record<string, EmdDocumentDetail> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(EMD_AUDIT_STORAGE_KEY);
+    const raw = idbGetItem(EMD_AUDIT_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -1883,7 +2116,7 @@ export function saveStoredEmdDetails(
 ): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(EMD_AUDIT_STORAGE_KEY, JSON.stringify(map));
+    idbSetItem(EMD_AUDIT_STORAGE_KEY, JSON.stringify(map));
     window.dispatchEvent(new CustomEvent("kp-emd-details-updated"));
   } catch {
     // Ignore storage quota errors cleanly
@@ -1906,7 +2139,7 @@ export function upsertEmdDetails(
 export function clearStoredEmdDetails(): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(EMD_AUDIT_STORAGE_KEY);
+    idbRemoveItem(EMD_AUDIT_STORAGE_KEY);
     window.dispatchEvent(new CustomEvent("kp-emd-details-updated"));
   } catch {
     // Ignore

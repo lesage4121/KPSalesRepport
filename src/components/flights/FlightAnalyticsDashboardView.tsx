@@ -24,10 +24,12 @@ import {
   Armchair,
   Globe,
   CreditCard,
+  Loader2,
 } from "lucide-react";
 import { Bar3DProps, HorizontalBar3DShape, IsometricBar3DShape } from "../ui/Bar3DShapes";
 import { dcsDateToIso } from "../ui/DateRangePicker";
 import { Donut3DChart } from "../ui/Donut3DChart";
+import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { PageLoader } from "../ui/PageLoader";
 import { WebCheckinBadge } from "../ui/WebCheckinBadge";
 import { ExpandableChartCard } from "../ui/ExpandableChartCard";
@@ -200,11 +202,30 @@ export const FlightAnalyticsDashboardView: React.FC<
   // BI Dashboard Lens & Tail Sort (Global View with charts only by default)
   const [internalBiLens, setInternalBiLens] = useState<BiLens>("ALL");
   const biLens = controlledActiveLens ?? internalBiLens;
+  const [renderedBiLens, setRenderedBiLens] = useState<BiLens>(biLens);
   const setBiLens = (nextLens: BiLens) => {
     setInternalBiLens(nextLens);
     onChangeLens?.(nextLens);
   };
+
+  useEffect(() => {
+    if (renderedBiLens === biLens) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        setRenderedBiLens(biLens);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [biLens, renderedBiLens]);
+
+  const isLensTransitioning = renderedBiLens !== biLens;
   const [tailSortMode, setTailSortMode] = useState<"PAX" | "LF">("PAX");
+  const [wbStationSortMode, setWbStationSortMode] = useState<"VOL" | "RATE">("VOL");
 
   useEffect(() => {
     if (focusedFlightNumber) {
@@ -741,6 +762,91 @@ export const FlightAnalyticsDashboardView: React.FC<
     return rows;
   }, [analytics.tailUtilization, tailSortMode]);
 
+  const sortedWebCheckinStations = useMemo(() => {
+    const rows = [...analytics.webCheckinStationBreakdown];
+    if (wbStationSortMode === "RATE") {
+      rows.sort(
+        (a, b) =>
+          b.webCheckinRatePct - a.webCheckinRatePct ||
+          b.webCheckinCount - a.webCheckinCount
+      );
+    } else {
+      rows.sort(
+        (a, b) =>
+          b.webCheckinCount - a.webCheckinCount ||
+          b.webCheckinRatePct - a.webCheckinRatePct
+      );
+    }
+    return rows;
+  }, [analytics.webCheckinStationBreakdown, wbStationSortMode]);
+
+  const baggageStationBreakdown = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        station: string;
+        segmentsCount: number;
+        traveledTotal: number;
+        bagsCount: number;
+        totalWeight: number;
+        emdCount: number;
+        uncoveredDeviations: number;
+        missingBagWeightCount: number;
+      }
+    >();
+    for (const seg of analytics.segmentMetrics) {
+      const st = (seg.flight.origin || "N/D").trim().toUpperCase() || "N/D";
+      const curr = map.get(st) || {
+        station: st,
+        segmentsCount: 0,
+        traveledTotal: 0,
+        bagsCount: 0,
+        totalWeight: 0,
+        emdCount: 0,
+        uncoveredDeviations: 0,
+        missingBagWeightCount: 0,
+      };
+      curr.segmentsCount += 1;
+      curr.traveledTotal += seg.traveledTotal;
+      curr.bagsCount += seg.bagsCount;
+      curr.totalWeight += seg.totalWeight;
+      curr.emdCount += seg.flight.emdCount;
+      curr.uncoveredDeviations += seg.flight.baggageUncoveredDeviationsCount;
+      curr.missingBagWeightCount += seg.flight.baggageMissingWeightCount || 0;
+      map.set(st, curr);
+    }
+    return Array.from(map.values()).map((r) => ({
+      ...r,
+      totalWeightRounded: Math.round(r.totalWeight),
+      avgKgPerBag:
+        r.bagsCount > 0 ? Number((r.totalWeight / r.bagsCount).toFixed(1)) : 0,
+      avgKgPerPax:
+        r.traveledTotal > 0
+          ? Number((r.totalWeight / r.traveledTotal).toFixed(1))
+          : 0,
+      avgBagsPerPax:
+        r.traveledTotal > 0
+          ? Number((r.bagsCount / r.traveledTotal).toFixed(2))
+          : 0,
+    }));
+  }, [analytics.segmentMetrics]);
+
+  const baggageStationsByWeight = useMemo(
+    () =>
+      [...baggageStationBreakdown].sort(
+        (a, b) => b.totalWeight - a.totalWeight || b.bagsCount - a.bagsCount
+      ),
+    [baggageStationBreakdown]
+  );
+
+  const baggageStationsByCount = useMemo(
+    () =>
+      [...baggageStationBreakdown].sort(
+        (a, b) => b.bagsCount - a.bagsCount || b.totalWeight - a.totalWeight
+      ),
+    [baggageStationBreakdown]
+  );
+
   const filteredBaggageSegments = useMemo(() => {
     const q = baggageSearch.trim().toLowerCase();
     return analytics.segmentMetrics
@@ -1234,113 +1340,149 @@ export const FlightAnalyticsDashboardView: React.FC<
 
         {/* BI Lens Switcher (Vue Globale Graphs-Only first, then Detailed Modules) */}
         <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700">
+          <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100/90 dark:bg-slate-800/90 rounded-xl border border-slate-200/80 dark:border-slate-700/80">
             <button
               type="button"
               onClick={() => setBiLens("ALL")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "ALL"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <LayoutGrid className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "ALL" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <LayoutGrid className="w-3.5 h-3.5" />
+              )}
               {pick("Vue Globale", "Global View")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("TRAFFIC")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "TRAFFIC"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <TrendingUp className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "TRAFFIC" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <TrendingUp className="w-3.5 h-3.5" />
+              )}
               {pick("Trafic & O&D", "Traffic & O&D")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("MAP")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "MAP"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <Globe className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "MAP" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Globe className="w-3.5 h-3.5" />
+              )}
               {pick("Réseau & Carte", "Network Map")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("FLEET")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "FLEET"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <Plane className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "FLEET" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Plane className="w-3.5 h-3.5" />
+              )}
               {pick("Flotte & Vols", "Fleet & Flights")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("CABIN_SEATS")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "CABIN_SEATS"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <Armchair className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "CABIN_SEATS" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Armchair className="w-3.5 h-3.5" />
+              )}
               {pick("Cabines & Sièges", "Cabins & Seats")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("WEB_CHECKIN")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "WEB_CHECKIN"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <WebCheckinBadge size="xs" />
+              {isLensTransitioning && biLens === "WEB_CHECKIN" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <WebCheckinBadge size="xs" />
+              )}
               {pick("Check-in Web (WB)", "Web Check-in (WB)")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("BAGGAGE")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "BAGGAGE"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <Briefcase className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "BAGGAGE" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Briefcase className="w-3.5 h-3.5" />
+              )}
               {pick("Bagages", "Baggage")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("EMD")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "EMD"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <CreditCard className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "EMD" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <CreditCard className="w-3.5 h-3.5" />
+              )}
               {pick("EMDs & Excédents", "EMDs & Excess")}
             </button>
             <button
               type="button"
               onClick={() => setBiLens("NOSHOW")}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 biLens === "NOSHOW"
-                  ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
-                  : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                  ? "bg-gradient-to-r from-indigo-600 to-blue-600 text-white shadow-md shadow-indigo-600/25 dark:from-indigo-500 dark:to-blue-500 dark:shadow-indigo-500/20"
+                  : "text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 hover:text-slate-900 dark:hover:text-white"
               }`}
             >
-              <UserX className="w-3.5 h-3.5" />
+              {isLensTransitioning && biLens === "NOSHOW" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <UserX className="w-3.5 h-3.5" />
+              )}
               No-Show
             </button>
           </div>
@@ -1382,7 +1524,22 @@ export const FlightAnalyticsDashboardView: React.FC<
             )}
           </div>
         </div>
+      ) : isLensTransitioning ? (
+        <PageLoader
+          variant="compact"
+          label={pick("Chargement de la section...", "Loading section...")}
+        />
       ) : (
+        <ErrorBoundary
+          key={renderedBiLens}
+          title={pick("Erreur d'affichage de la section", "Section render error")}
+          description={pick(
+            "Une erreur est survenue dans ce graphique. Vous pouvez réessayer sans perdre vos filtres.",
+            "An unexpected error occurred in this view. You can retry without losing your filters."
+          )}
+          retryLabel={pick("Réessayer", "Retry")}
+          onReset={() => setBiLens("ALL")}
+        >
         <div className="space-y-5">
           {isScheduleOnlyView && biLens !== "EMD" && (
             <div className="bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1390,8 +1547,8 @@ export const FlightAnalyticsDashboardView: React.FC<
                 <Clock className="w-4 h-4 text-sky-600 dark:text-sky-400 shrink-0" />
                 <span>
                   {pick(
-                    "Mode Programme des Vols (sans manifeste) — Les temps de vol et d'escale en GMT sont calculés depuis le programme importé (ESTIME / PTRG*).",
-                    "Flight Schedule Mode (no manifest) — Flight & turnaround times in GMT are computed from the imported schedule (ESTIME / PTRG*)."
+                    "Mode Programme des Vols (sans manifeste) — Les temps de vol et d'escale en GMT sont calculés depuis le programme importé (heures estimées / détails vol).",
+                    "Flight Schedule Mode (no manifest) — Flight & turnaround times in GMT are computed from the imported schedule (estimated times / flight details)."
                   )}
                 </span>
               </div>
@@ -4349,11 +4506,37 @@ export const FlightAnalyticsDashboardView: React.FC<
                       "Check-in Web par Escale de Départ",
                       "Web Check-in by Origin Station"
                     )}
+                    headerRight={
+                      <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => setWbStationSortMode("VOL")}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition cursor-pointer ${
+                            wbStationSortMode === "VOL"
+                              ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
+                              : "text-slate-600 dark:text-slate-300"
+                          }`}
+                        >
+                          {pick("Volume", "Volume")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setWbStationSortMode("RATE")}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold transition cursor-pointer ${
+                            wbStationSortMode === "RATE"
+                              ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs"
+                              : "text-slate-600 dark:text-slate-300"
+                          }`}
+                        >
+                          {pick("Taux %", "Rate %")}
+                        </button>
+                      </div>
+                    }
                     expandedDetails={
-                      analytics.webCheckinStationBreakdown.length > 0 ? (
+                      sortedWebCheckinStations.length > 0 ? (
                         <div className="space-y-3">
                           <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                            {pick("Performance WB Détaillée par Escale", "Detailed WB Performance by Origin Station")} ({analytics.webCheckinStationBreakdown.length})
+                            {pick("Performance WB Détaillée par Escale", "Detailed WB Performance by Origin Station")} ({sortedWebCheckinStations.length})
                           </div>
                           <div className="max-h-60 overflow-y-auto rounded-lg border border-slate-200/80 dark:border-slate-700/80">
                             <table className="w-full text-left text-xs border-collapse">
@@ -4371,14 +4554,30 @@ export const FlightAnalyticsDashboardView: React.FC<
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800 font-mono tabular-nums">
-                                {analytics.webCheckinStationBreakdown.map((st) => (
+                                {sortedWebCheckinStations.map((st) => (
                                   <tr key={st.origin} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
                                     <td className="py-1.5 px-3 font-bold text-slate-900 dark:text-slate-100">{st.origin}</td>
                                     <td className="py-1.5 px-3 text-right">{st.segmentsCount}</td>
                                     <td className="py-1.5 px-3 text-right">{st.localTotal.toLocaleString(locale)}</td>
-                                    <td className="py-1.5 px-3 text-right font-bold text-blue-600 dark:text-blue-400">{st.webCheckinCount.toLocaleString(locale)}</td>
+                                    <td
+                                      className={`py-1.5 px-3 text-right ${
+                                        wbStationSortMode === "VOL"
+                                          ? "font-bold text-blue-600 dark:text-blue-400"
+                                          : ""
+                                      }`}
+                                    >
+                                      {st.webCheckinCount.toLocaleString(locale)}
+                                    </td>
                                     <td className="py-1.5 px-3 text-right">{st.airportCount.toLocaleString(locale)}</td>
-                                    <td className="py-1.5 px-3 text-right font-bold">{st.webCheckinRatePct}%</td>
+                                    <td
+                                      className={`py-1.5 px-3 text-right font-bold ${
+                                        wbStationSortMode === "RATE"
+                                          ? "text-blue-600 dark:text-blue-400"
+                                          : ""
+                                      }`}
+                                    >
+                                      {st.webCheckinRatePct}%
+                                    </td>
                                     <td className="py-1.5 px-3 text-right">{st.ecoRatePct}%</td>
                                     <td className="py-1.5 px-3 text-right">{st.bizRatePct}%</td>
                                     <td className="py-1.5 px-3 text-right">{st.withBagsCount}</td>
@@ -4397,8 +4596,8 @@ export const FlightAnalyticsDashboardView: React.FC<
                           <BarChart
                             data={
                               isExpanded
-                                ? analytics.webCheckinStationBreakdown
-                                : analytics.webCheckinStationBreakdown.slice(0, 8)
+                                ? sortedWebCheckinStations
+                                : sortedWebCheckinStations.slice(0, 8)
                             }
                             layout="vertical"
                             margin={{ top: 6, right: 24, left: 4, bottom: 4 }}
@@ -4412,6 +4611,10 @@ export const FlightAnalyticsDashboardView: React.FC<
                             <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} horizontal={false} />
                             <XAxis
                               type="number"
+                              domain={wbStationSortMode === "RATE" ? [0, 100] : [0, "auto"]}
+                              tickFormatter={(v) =>
+                                wbStationSortMode === "RATE" ? `${v}%` : `${v}`
+                              }
                               tick={{ fill: axisTickColor, fontSize: 10, fontFamily: "monospace" }}
                               axisLine={false}
                               tickLine={false}
@@ -4430,10 +4633,33 @@ export const FlightAnalyticsDashboardView: React.FC<
                               axisLine={false}
                               tickLine={false}
                             />
-                            <Tooltip contentStyle={tooltipStyle} />
+                            <Tooltip
+                              contentStyle={tooltipStyle}
+                              formatter={(value: unknown, name: unknown, item: { payload?: { webCheckinCount?: number; webCheckinRatePct?: number; localTotal?: number } }) => {
+                                const p = item?.payload;
+                                if (wbStationSortMode === "RATE") {
+                                  return [
+                                    `${value}% (${(p?.webCheckinCount ?? 0).toLocaleString(locale)} / ${(p?.localTotal ?? 0).toLocaleString(locale)})`,
+                                    String(name ?? ""),
+                                  ];
+                                }
+                                return [
+                                  `${Number(value ?? 0).toLocaleString(locale)} (${p?.webCheckinRatePct ?? 0}%)`,
+                                  String(name ?? ""),
+                                ];
+                              }}
+                            />
                             <Bar
-                              dataKey="webCheckinCount"
-                              name={pick("Passagers WB", "WB Passengers")}
+                              dataKey={
+                                wbStationSortMode === "RATE"
+                                  ? "webCheckinRatePct"
+                                  : "webCheckinCount"
+                              }
+                              name={
+                                wbStationSortMode === "RATE"
+                                  ? pick("Taux WB (%)", "WB Rate (%)")
+                                  : pick("Passagers WB", "WB Passengers")
+                              }
                               maxBarSize={18}
                               className="cursor-pointer"
                               onClick={(data) => {
@@ -5136,6 +5362,325 @@ export const FlightAnalyticsDashboardView: React.FC<
                       heightClass={isExpanded ? "h-full min-h-[380px]" : "min-h-[256px]"}
                     />
                   )}
+                </ExpandableChartCard>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <ExpandableChartCard
+                  variant="slate"
+                  expandLabel={pick("Agrandir", "Expand")}
+                  closeLabel={pick("Fermer", "Close")}
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col gap-3"
+                  title={pick(
+                    "Poids Total des Bagages par Escale (kg)",
+                    "Total Baggage Weight by Station (kg)"
+                  )}
+                  headerRight={
+                    originFilter !== "ALL" ? (
+                      <button
+                        type="button"
+                        onClick={() => setOriginFilter("ALL")}
+                        className="text-[11px] font-semibold text-indigo-600 dark:text-amber-400 hover:underline cursor-pointer"
+                      >
+                        {originFilter} ✕
+                      </button>
+                    ) : undefined
+                  }
+                  expandedDetails={
+                    baggageStationsByWeight.length > 0 ? (
+                      <div className="space-y-3">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          {pick(
+                            "Poids Total Bagages par Escale de Départ",
+                            "Total Baggage Weight by Departure Station"
+                          )}{" "}
+                          ({baggageStationsByWeight.length})
+                        </div>
+                        <div className="max-h-60 overflow-y-auto rounded-lg border border-slate-200/80 dark:border-slate-700/80">
+                          <table className="w-full text-left text-xs border-collapse">
+                            <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 text-[10px] uppercase font-bold text-slate-600 dark:text-slate-300">
+                              <tr>
+                                <th className="py-2 px-3">{pick("Escale", "Station")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Vols", "Segs")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Pax", "Pax")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Poids (kg)", "Weight (kg)")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Moy. kg/bag", "Avg kg/bag")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Moy. kg/pax", "Avg kg/pax")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Manq.", "Miss.")}</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800 font-mono tabular-nums">
+                              {baggageStationsByWeight.map((st) => (
+                                <tr key={st.station} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                                  <td className="py-1.5 px-3 font-bold text-slate-900 dark:text-slate-100">
+                                    {st.station}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right">{st.segmentsCount}</td>
+                                  <td className="py-1.5 px-3 text-right">{st.traveledTotal.toLocaleString(locale)}</td>
+                                  <td className="py-1.5 px-3 text-right font-bold text-teal-600 dark:text-teal-400">
+                                    {st.totalWeightRounded.toLocaleString(locale)}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right">{st.avgKgPerBag}</td>
+                                  <td className="py-1.5 px-3 text-right">{st.avgKgPerPax}</td>
+                                  <td className="py-1.5 px-3 text-right text-amber-600 dark:text-amber-400 font-semibold">
+                                    {st.missingBagWeightCount}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ) : undefined
+                  }
+                >
+                  {(isExpanded) =>
+                    baggageStationsByWeight.length === 0 ? (
+                      <div className="h-64 flex items-center justify-center text-xs text-slate-400 dark:text-slate-500">
+                        {pick(
+                          "Aucune donnée bagages disponible pour cette sélection.",
+                          "No baggage data available for this selection."
+                        )}
+                      </div>
+                    ) : (
+                      <div className={isExpanded ? "h-full w-full" : "h-64 w-full"}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart
+                            data={
+                              isExpanded
+                                ? baggageStationsByWeight
+                                : baggageStationsByWeight.slice(0, 10)
+                            }
+                            margin={{ top: 14, right: 16, left: 4, bottom: 5 }}
+                          >
+                            <defs>
+                              <linearGradient id="grad3dStationBagWeight" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="0%" stopColor="#2DD4BF" />
+                                <stop offset="100%" stopColor="#0F766E" />
+                              </linearGradient>
+                            </defs>
+                            <CartesianGrid
+                              strokeDasharray="3 3"
+                              stroke={gridStroke}
+                              vertical={false}
+                            />
+                            <XAxis
+                              dataKey="station"
+                              tick={{
+                                fill: axisTickColor,
+                                fontSize: 11,
+                                fontFamily: "monospace",
+                                fontWeight: 700,
+                              }}
+                              axisLine={false}
+                              tickLine={false}
+                            />
+                            <YAxis
+                              tick={{
+                                fill: axisTickColor,
+                                fontSize: 10,
+                                fontFamily: "monospace",
+                              }}
+                              axisLine={false}
+                              tickLine={false}
+                              tickFormatter={(v) =>
+                                v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}t` : `${v}`
+                              }
+                            />
+                            <Tooltip
+                              contentStyle={tooltipStyle}
+                              formatter={(value, name, item) => {
+                                const num = Number(value ?? 0);
+                                const p = (item?.payload ?? {}) as { avgKgPerBag?: number };
+                                return [
+                                  `${num.toLocaleString(locale)} kg (${p.avgKgPerBag ?? 0} kg/bag)`,
+                                  String(name ?? ""),
+                                ];
+                              }}
+                            />
+                            <Bar
+                              dataKey="totalWeightRounded"
+                              name={pick("Poids Total (kg)", "Total Weight (kg)")}
+                              fill={CHART_COLORS.teal}
+                              maxBarSize={32}
+                              className="cursor-pointer"
+                              onClick={(data) => {
+                                const st = (data as unknown as { station?: string })?.station;
+                                if (st) setOriginFilter((curr) => (curr === st ? "ALL" : st));
+                              }}
+                              shape={(props: unknown) => (
+                                <IsometricBar3DShape
+                                  {...(props as Bar3DProps)}
+                                  gradId="grad3dStationBagWeight"
+                                  sideColor="#115E59"
+                                  topColor="#5EEAD4"
+                                  showShadow
+                                />
+                              )}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )
+                  }
+                </ExpandableChartCard>
+
+                <ExpandableChartCard
+                  variant="slate"
+                  expandLabel={pick("Agrandir", "Expand")}
+                  closeLabel={pick("Fermer", "Close")}
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col gap-3"
+                  title={pick(
+                    "Nombre Total de Bagages par Escale (Pièces)",
+                    "Total Baggage Count by Station (Pieces)"
+                  )}
+                  headerRight={
+                    originFilter !== "ALL" ? (
+                      <button
+                        type="button"
+                        onClick={() => setOriginFilter("ALL")}
+                        className="text-[11px] font-semibold text-indigo-600 dark:text-amber-400 hover:underline cursor-pointer"
+                      >
+                        {originFilter} ✕
+                      </button>
+                    ) : undefined
+                  }
+                  expandedDetails={
+                    baggageStationsByCount.length > 0 ? (
+                      <div className="space-y-3">
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          {pick(
+                            "Nombre Total de Pièces par Escale de Départ",
+                            "Total Baggage Pieces by Departure Station"
+                          )}{" "}
+                          ({baggageStationsByCount.length})
+                        </div>
+                        <div className="max-h-60 overflow-y-auto rounded-lg border border-slate-200/80 dark:border-slate-700/80">
+                          <table className="w-full text-left text-xs border-collapse">
+                            <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 text-[10px] uppercase font-bold text-slate-600 dark:text-slate-300">
+                              <tr>
+                                <th className="py-2 px-3">{pick("Escale", "Station")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Vols", "Segs")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Pax", "Pax")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Pièces", "Bags")}</th>
+                                <th className="py-2 px-3 text-right">{pick("Bag./pax", "Bags/pax")}</th>
+                                <th className="py-2 px-3 text-right">EMD</th>
+                                <th className="py-2 px-3 text-right">{pick("Écarts", "Dev.")}</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800 font-mono tabular-nums">
+                              {baggageStationsByCount.map((st) => (
+                                <tr key={st.station} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                                  <td className="py-1.5 px-3 font-bold text-slate-900 dark:text-slate-100">
+                                    {st.station}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right">{st.segmentsCount}</td>
+                                  <td className="py-1.5 px-3 text-right">{st.traveledTotal.toLocaleString(locale)}</td>
+                                  <td className="py-1.5 px-3 text-right font-bold text-indigo-600 dark:text-indigo-400">
+                                    {st.bagsCount.toLocaleString(locale)}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right">{st.avgBagsPerPax}</td>
+                                  <td className="py-1.5 px-3 text-right text-indigo-600 dark:text-indigo-400 font-semibold">
+                                    {st.emdCount}
+                                  </td>
+                                  <td className="py-1.5 px-3 text-right text-rose-600 dark:text-rose-400 font-semibold">
+                                    {st.uncoveredDeviations}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ) : undefined
+                  }
+                >
+                  {(isExpanded) =>
+                    baggageStationsByCount.length === 0 ? (
+                      <div className="h-64 flex items-center justify-center text-xs text-slate-400 dark:text-slate-500">
+                        {pick(
+                          "Aucune donnée bagages disponible pour cette sélection.",
+                          "No baggage data available for this selection."
+                        )}
+                      </div>
+                    ) : (
+                      <div className={isExpanded ? "h-full w-full" : "h-64 w-full"}>
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart
+                            data={
+                              isExpanded
+                                ? baggageStationsByCount
+                                : baggageStationsByCount.slice(0, 10)
+                            }
+                            margin={{ top: 14, right: 16, left: 4, bottom: 5 }}
+                          >
+                            <defs>
+                              <linearGradient id="grad3dStationBagCount" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="0%" stopColor="#818CF8" />
+                                <stop offset="100%" stopColor="#4338CA" />
+                              </linearGradient>
+                            </defs>
+                            <CartesianGrid
+                              strokeDasharray="3 3"
+                              stroke={gridStroke}
+                              vertical={false}
+                            />
+                            <XAxis
+                              dataKey="station"
+                              tick={{
+                                fill: axisTickColor,
+                                fontSize: 11,
+                                fontFamily: "monospace",
+                                fontWeight: 700,
+                              }}
+                              axisLine={false}
+                              tickLine={false}
+                            />
+                            <YAxis
+                              tick={{
+                                fill: axisTickColor,
+                                fontSize: 10,
+                                fontFamily: "monospace",
+                              }}
+                              axisLine={false}
+                              tickLine={false}
+                            />
+                            <Tooltip
+                              contentStyle={tooltipStyle}
+                              formatter={(value, name, item) => {
+                                const num = Number(value ?? 0);
+                                const p = (item?.payload ?? {}) as { avgBagsPerPax?: number };
+                                return [
+                                  `${num.toLocaleString(locale)} ${pick("pièces", "pcs")} (${p.avgBagsPerPax ?? 0}/pax)`,
+                                  String(name ?? ""),
+                                ];
+                              }}
+                            />
+                            <Bar
+                              dataKey="bagsCount"
+                              name={pick("Nombre de Bagages", "Total Bags")}
+                              fill="#6366F1"
+                              maxBarSize={32}
+                              className="cursor-pointer"
+                              onClick={(data) => {
+                                const st = (data as unknown as { station?: string })?.station;
+                                if (st) setOriginFilter((curr) => (curr === st ? "ALL" : st));
+                              }}
+                              shape={(props: unknown) => (
+                                <IsometricBar3DShape
+                                  {...(props as Bar3DProps)}
+                                  gradId="grad3dStationBagCount"
+                                  sideColor="#312E81"
+                                  topColor="#A5B4FC"
+                                  showShadow
+                                />
+                              )}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )
+                  }
                 </ExpandableChartCard>
               </div>
 
@@ -5960,6 +6505,7 @@ export const FlightAnalyticsDashboardView: React.FC<
             </Suspense>
           )}
         </div>
+        </ErrorBoundary>
       )}
     </div>
   );

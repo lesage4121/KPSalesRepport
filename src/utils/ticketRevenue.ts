@@ -6,6 +6,7 @@
 import jsPDF from "jspdf";
 import autoTableImport from "jspdf-autotable";
 import * as XLSX from "xlsx";
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
 import {
   EmdDocumentDetail,
   ManifestFlight,
@@ -1488,7 +1489,7 @@ export function parseVcrOutputFile(content: string): VcrParseResult {
 export function loadStoredTicketDetails(): Record<string, TicketVcrDetail> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(TICKET_VCR_STORAGE_KEY);
+    const raw = idbGetItem(TICKET_VCR_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -1505,7 +1506,7 @@ export function saveStoredTicketDetails(
 ): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(TICKET_VCR_STORAGE_KEY, JSON.stringify(map));
+    idbSetItem(TICKET_VCR_STORAGE_KEY, JSON.stringify(map));
     window.dispatchEvent(new CustomEvent("kp-ticket-details-updated"));
   } catch {
     // Ignore storage quota overflow gracefully
@@ -1528,7 +1529,7 @@ export function upsertTicketDetails(
 export function clearStoredTicketDetails(): void {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.removeItem(TICKET_VCR_STORAGE_KEY);
+    idbRemoveItem(TICKET_VCR_STORAGE_KEY);
     window.dispatchEvent(new CustomEvent("kp-ticket-details-updated"));
   } catch {
     // Ignore

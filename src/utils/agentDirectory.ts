@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import * as XLSX from "xlsx";
+import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
 import {
   AgentEprParseResult,
   AgentEprRecord,
@@ -292,10 +293,10 @@ export function loadStoredAgentDirectory(): AgentEprParseResult {
 
   try {
     for (const legacyKey of LEGACY_STORAGE_KEYS) {
-      window.localStorage.removeItem(legacyKey);
+      idbRemoveItem(legacyKey);
     }
 
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = idbGetItem(STORAGE_KEY);
     if (!raw) {
       cachedDirectory = EMPTY_RESULT;
       cachedIndex = buildAgentLookupIndex([]);
@@ -331,7 +332,7 @@ export function saveStoredAgentDirectory(
   cachedIndex = buildAgentLookupIndex(result.agents);
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(result));
+      idbSetItem(STORAGE_KEY, JSON.stringify(result));
     } catch {
       // Ignore storage quota overflow gracefully (memory cache remains populated)
     }
@@ -381,7 +382,7 @@ export function clearStoredAgentDirectory(): void {
   cachedIndex = buildAgentLookupIndex([]);
   if (typeof window !== "undefined") {
     try {
-      window.localStorage.removeItem(STORAGE_KEY);
+      idbRemoveItem(STORAGE_KEY);
     } catch {
       // ignore
     }

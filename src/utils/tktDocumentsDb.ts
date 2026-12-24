@@ -4,6 +4,7 @@
  */
 
 import { TktDocumentRow } from "../types";
+import { idbGetItem, idbSetItem } from "./idbStorage";
 
 export const TKT_DOCUMENT_COLUMNS: ReadonlyArray<keyof TktDocumentRow> = [
   "record_indicator",
@@ -2107,8 +2108,7 @@ export async function clearTktDocumentsStorage(): Promise<void> {
 
 export function loadTktDocFolderPath(): string {
   try {
-    if (typeof localStorage === "undefined") return "";
-    return localStorage.getItem(TKT_DOCS_FOLDER_PATH_KEY) || "";
+    return idbGetItem(TKT_DOCS_FOLDER_PATH_KEY) || "";
   } catch {
     return "";
   }
@@ -2117,9 +2117,7 @@ export function loadTktDocFolderPath(): string {
 export async function saveTktDocFolderPath(folderPath: string): Promise<void> {
   const clean = (folderPath || "").trim();
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(TKT_DOCS_FOLDER_PATH_KEY, clean);
-    }
+    idbSetItem(TKT_DOCS_FOLDER_PATH_KEY, clean);
   } catch {
     // Ignore
   }
