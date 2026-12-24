@@ -348,6 +348,12 @@ export interface SavedData {
   data: SalesData[];
 }
 
+export interface CurrencyRate {
+  code: string;
+  name: string;
+  rate: number;
+}
+
 export interface ManifestCabinTotals {
   male: number;
   female: number;
