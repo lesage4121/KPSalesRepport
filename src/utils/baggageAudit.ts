@@ -25,9 +25,11 @@ import {
 import { resolveAgentDisplayName } from "./agentDirectory";
 import {
   classifyEmdBaggagePieces,
+  formatCleanNumber,
   normalizeEmdNumber,
   summarizeBaggageAncillariesForEmd,
 } from "./emdAudit";
+import { sanitizePdfText } from "./emdPdfExport";
 
 const BAG_PNR_BT_STORAGE_KEY = "kp_bag_pnr_bt_details_v1";
 
@@ -977,6 +979,22 @@ export interface BagItemAuditRow {
   reconciled: ReconciledPassengerBaggage;
 }
 
+const sanitizeBagTableRow = (row: unknown[]): unknown[] =>
+  row.map((cell) => {
+    if (typeof cell === "string") return sanitizePdfText(cell);
+    if (cell && typeof cell === "object" && "content" in cell) {
+      const c = cell as Record<string, unknown>;
+      return {
+        ...c,
+        content:
+          typeof c.content === "string" || typeof c.content === "number"
+            ? sanitizePdfText(c.content)
+            : c.content,
+      };
+    }
+    return cell;
+  });
+
 const pdfAutoTable = (
   doc: jsPDF,
   options: Parameters<typeof autoTableImport>[1]
@@ -985,7 +1003,30 @@ const pdfAutoTable = (
     (autoTableImport as unknown as {
       default?: typeof autoTableImport;
     }).default || autoTableImport;
-  return fn(doc, options);
+  const sanitizedOptions = { ...options };
+  if (Array.isArray(options.head)) {
+    sanitizedOptions.head = options.head.map((row) =>
+      Array.isArray(row) ? sanitizeBagTableRow(row) : row
+    ) as typeof options.head;
+  }
+  if (Array.isArray(options.body)) {
+    sanitizedOptions.body = options.body.map((row) =>
+      Array.isArray(row) ? sanitizeBagTableRow(row) : row
+    ) as typeof options.body;
+  }
+  if (Array.isArray(options.foot)) {
+    sanitizedOptions.foot = options.foot.map((row) =>
+      Array.isArray(row) ? sanitizeBagTableRow(row) : row
+    ) as typeof options.foot;
+  }
+  const userDidParseCell = options.didParseCell;
+  sanitizedOptions.didParseCell = (data) => {
+    if (Array.isArray(data.cell.text)) {
+      data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+    }
+    userDidParseCell?.(data);
+  };
+  return fn(doc, sanitizedOptions);
 };
 
 export function exportBagExcessListToPDF(params: {
@@ -1006,9 +1047,11 @@ export function exportBagExcessListToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(14);
   doc.text(
-    isEn
-      ? "ASKY Airlines - Baggage & Excess List"
-      : "ASKY Airlines - Liste Bagages & Excédents",
+    sanitizePdfText(
+      isEn
+        ? "ASKY Airlines - Baggage & Excess List"
+        : "ASKY Airlines - Liste Bagages & Excédents"
+    ),
     14,
     13
   );
@@ -1016,7 +1059,11 @@ export function exportBagExcessListToPDF(params: {
   doc.setTextColor(243, 233, 216);
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
-  doc.text(`${scopeLabel} · ${rows.length} ${isEn ? "bags" : "bagages"}`, 14, 21);
+  doc.text(
+    sanitizePdfText(`${scopeLabel} · ${rows.length} ${isEn ? "bags" : "bagages"}`),
+    14,
+    21
+  );
 
   pdfAutoTable(doc, {
     startY: 36,
@@ -1076,7 +1123,7 @@ export function exportBagExcessListToPDF(params: {
     doc.setFontSize(8);
     doc.setTextColor(120, 90, 65);
     doc.text(
-      `ASKY Airlines · Bag & Excess · Page ${i}/${pageCount}`,
+      sanitizePdfText(`ASKY Airlines · Bag & Excess · Page ${i}/${pageCount}`),
       14,
       203
     );
@@ -1155,9 +1202,11 @@ export function exportBagExcessStationSummaryToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(14);
   doc.text(
-    isEn
-      ? "ASKY Airlines - General Baggage & Excess Station Report"
-      : "ASKY Airlines - Rapport Général Bagages & Excédents par Station",
+    sanitizePdfText(
+      isEn
+        ? "ASKY Airlines - General Baggage & Excess Station Report"
+        : "ASKY Airlines - Rapport Général Bagages & Excédents par Station"
+    ),
     14,
     13
   );
@@ -1166,9 +1215,11 @@ export function exportBagExcessStationSummaryToPDF(params: {
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
   doc.text(
-    `${scopeLabel} · ${stations.length} stations · ${totals.totalBags} ${
-      isEn ? "bags" : "bagages"
-    } · ${totals.totalWeightKg.toLocaleString("fr-FR")} kg`,
+    sanitizePdfText(
+      `${scopeLabel} · ${stations.length} stations · ${totals.totalBags} ${
+        isEn ? "bags" : "bagages"
+      } · ${formatCleanNumber(totals.totalWeightKg, isEn ? "en-US" : "fr-FR", 0, 2)} kg`
+    ),
     14,
     21
   );
@@ -1185,11 +1236,16 @@ export function exportBagExcessStationSummaryToPDF(params: {
     },
     {
       label: isEn ? "Total Weight" : "Poids Total",
-      value: `${totals.totalWeightKg.toLocaleString("fr-FR")} kg`,
+      value: `${formatCleanNumber(totals.totalWeightKg, isEn ? "en-US" : "fr-FR", 0, 2)} kg`,
     },
     {
       label: isEn ? "Excess Pcs / Kg" : "Excédents",
-      value: `${totals.excessPieces} pcs (${totals.excessWeightKg} kg)`,
+      value: `${totals.excessPieces} pcs (${formatCleanNumber(
+        totals.excessWeightKg,
+        isEn ? "en-US" : "fr-FR",
+        0,
+        2
+      )} kg)`,
     },
     {
       label: "CXLD / VOLSEP",
@@ -1211,10 +1267,10 @@ export function exportBagExcessStationSummaryToPDF(params: {
     doc.setTextColor(140, 82, 20);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(7);
-    doc.text(box.label.toUpperCase(), x + 2.5, 39);
+    doc.text(sanitizePdfText(box.label.toUpperCase()), x + 2.5, 39);
     doc.setTextColor(50, 27, 10);
     doc.setFontSize(9.5);
-    doc.text(box.value, x + 2.5, 45);
+    doc.text(sanitizePdfText(box.value), x + 2.5, 45);
   });
 
   pdfAutoTable(doc, {
@@ -1272,9 +1328,9 @@ export function exportBagExcessStationSummaryToPDF(params: {
       String(s.activeBags),
       String(s.cancelledBags),
       String(s.volSepBags),
-      s.totalWeightKg.toLocaleString("fr-FR"),
+      formatCleanNumber(s.totalWeightKg, isEn ? "en-US" : "fr-FR", 0, 2),
       String(s.excessPieces),
-      s.excessWeightKg.toLocaleString("fr-FR"),
+      formatCleanNumber(s.excessWeightKg, isEn ? "en-US" : "fr-FR", 0, 2),
       String(s.infantPax),
       String(s.coveredEmdPax),
       String(s.uncoveredExcessPax),
@@ -1288,9 +1344,9 @@ export function exportBagExcessStationSummaryToPDF(params: {
         String(totals.activeBags),
         String(totals.cancelledBags),
         String(totals.volSepBags),
-        totals.totalWeightKg.toLocaleString("fr-FR"),
+        formatCleanNumber(totals.totalWeightKg, isEn ? "en-US" : "fr-FR", 0, 2),
         String(totals.excessPieces),
-        totals.excessWeightKg.toLocaleString("fr-FR"),
+        formatCleanNumber(totals.excessWeightKg, isEn ? "en-US" : "fr-FR", 0, 2),
         String(totals.infantPax),
         String(totals.coveredEmdPax),
         String(totals.uncoveredExcessPax),
@@ -1304,9 +1360,11 @@ export function exportBagExcessStationSummaryToPDF(params: {
     doc.setFontSize(8);
     doc.setTextColor(120, 90, 65);
     doc.text(
-      `ASKY Airlines · ${
-        isEn ? "Station Baggage Report" : "Rapport Général Stations Bagages"
-      } · Page ${i}/${pageCount}`,
+      sanitizePdfText(
+        `ASKY Airlines · ${
+          isEn ? "Station Baggage Report" : "Rapport Général Stations Bagages"
+        } · Page ${i}/${pageCount}`
+      ),
       14,
       203
     );
@@ -1411,9 +1469,11 @@ export function exportCancelledBagsToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(14);
   doc.text(
-    isEn
-      ? "ASKY Airlines - Audit of Cancelled Bags (CXLD)"
-      : "ASKY Airlines - Audit des Bagages Supprimés (CXLD)",
+    sanitizePdfText(
+      isEn
+        ? "ASKY Airlines - Audit of Cancelled Bags (CXLD)"
+        : "ASKY Airlines - Audit des Bagages Supprimés (CXLD)"
+    ),
     14,
     13
   );
@@ -1422,9 +1482,11 @@ export function exportCancelledBagsToPDF(params: {
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
   doc.text(
-    `${scopeLabel} · ${rows.length} CXLD (${
-      isEn ? "excluded from excess totals" : "exclus des calculs d'excédents"
-    })`,
+    sanitizePdfText(
+      `${scopeLabel} · ${rows.length} CXLD (${
+        isEn ? "excluded from excess totals" : "exclus des calculs d'excédents"
+      })`
+    ),
     14,
     21
   );
@@ -1481,7 +1543,7 @@ export function exportCancelledBagsToPDF(params: {
     doc.setFontSize(8);
     doc.setTextColor(120, 90, 65);
     doc.text(
-      `ASKY Airlines · Audit CXLD · Page ${i}/${pageCount}`,
+      sanitizePdfText(`ASKY Airlines · Audit CXLD · Page ${i}/${pageCount}`),
       14,
       203
     );
@@ -1557,9 +1619,11 @@ export function exportDestMismatchToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(14);
   doc.text(
-    isEn
-      ? "ASKY Airlines - Pax Dest vs Bag Dest Mismatch Audit"
-      : "ASKY Airlines - Audit des Écarts Pax Dest / Bag Dest",
+    sanitizePdfText(
+      isEn
+        ? "ASKY Airlines - Pax Dest vs Bag Dest Mismatch Audit"
+        : "ASKY Airlines - Audit des Écarts Pax Dest / Bag Dest"
+    ),
     14,
     13
   );
@@ -1568,7 +1632,9 @@ export function exportDestMismatchToPDF(params: {
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
   doc.text(
-    `${scopeLabel} · ${rows.length} ${isEn ? "mismatched bag(s)" : "bagage(s) avec écart"}`,
+    sanitizePdfText(
+      `${scopeLabel} · ${rows.length} ${isEn ? "mismatched bag(s)" : "bagage(s) avec écart"}`
+    ),
     14,
     21
   );
@@ -1628,7 +1694,9 @@ export function exportDestMismatchToPDF(params: {
     doc.setFontSize(8);
     doc.setTextColor(120, 90, 65);
     doc.text(
-      `ASKY Airlines · Audit Écarts Destinations · Page ${i}/${pageCount}`,
+      sanitizePdfText(
+        `ASKY Airlines · Audit Écarts Destinations · Page ${i}/${pageCount}`
+      ),
       14,
       203
     );

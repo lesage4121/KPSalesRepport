@@ -11,7 +11,7 @@ const downloadWorkbook = (wb: XLSX.WorkBook, fileName: string) => {
 const buildMetadataRows = (title: string, filters: FilterState) => {
   return [
     [title],
-    [`Généré le: ${new Date().toLocaleString("fr-FR")}`],
+    [`Généré le: ${new Date().toLocaleString("fr-FR").replace(/[\u202F\u00A0]/g, " ")}`],
     [`Filtres appliqués: Date: ${filters.dateStr || "Toutes"}, Station: ${filters.stationNumber || "Toutes"}, Ville: ${filters.cityName || "Toutes"}, Devise: ${filters.currency || "Toutes"}`],
     [] // Empty spacer row
   ];

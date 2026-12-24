@@ -11,7 +11,7 @@ import { FilterState } from "../components/InteractiveFilters";
  */
 const escapeCSV = (val: string | number | null | undefined): string => {
   if (val === null || val === undefined) return '""';
-  const str = String(val);
+  const str = String(val).replace(/[\u202F\u00A0]/g, " ");
   // If value contains quotes, commas, or newlines, escape it
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
@@ -57,7 +57,7 @@ export const exportSummaryToCSV = (summary: AuditSummary, filters: FilterState) 
 
   const csvRows = [
     ["# RAPPORT DES VENTES SYNTHÉTIQUE PAR DEVISE"],
-    [`# Généré le: ${new Date().toLocaleString("fr-FR")}`],
+    [`# Généré le: ${new Date().toLocaleString("fr-FR").replace(/[\u202F\u00A0]/g, " ")}`],
     [`# Filtres appliqués: Date: ${filters.dateStr || "Toutes"}, Station: ${filters.stationNumber || "Toutes"}, Ville: ${filters.cityName || "Toutes"}, Devise: ${filters.currency || "Toutes"}`],
     [],
     headers
@@ -101,7 +101,7 @@ export const exportDetailedReportsToCSV = (reports: StationReport[], filters: Fi
 
   const csvRows = [
     ["# RAPPORT D'AUDIT DÉTAILLÉ DES STATIONS"],
-    [`# Généré le: ${new Date().toLocaleString("fr-FR")}`],
+    [`# Généré le: ${new Date().toLocaleString("fr-FR").replace(/[\u202F\u00A0]/g, " ")}`],
     [`# Filtres appliqués: Date: ${filters.dateStr || "Toutes"}, Station: ${filters.stationNumber || "Toutes"}, Ville: ${filters.cityName || "Toutes"}, Devise: ${filters.currency || "Toutes"}`],
     [],
     headers
@@ -185,7 +185,7 @@ export const exportTransactionsToCSV = (reports: StationReport[], filters: Filte
 
   const csvRows = [
     ["# RELEVÉ DÉTAILLÉ DES TRANSACTIONS PAR MODE DE PAIEMENT"],
-    [`# Généré le: ${new Date().toLocaleString("fr-FR")}`],
+    [`# Généré le: ${new Date().toLocaleString("fr-FR").replace(/[\u202F\u00A0]/g, " ")}`],
     [`# Filtres appliqués: Date: ${filters.dateStr || "Toutes"}, Station: ${filters.stationNumber || "Toutes"}, Ville: ${filters.cityName || "Toutes"}, Devise: ${filters.currency || "Toutes"}`],
     [],
     headers

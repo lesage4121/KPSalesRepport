@@ -5,6 +5,53 @@
 
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
+import { sanitizePdfText } from "./emdPdfExport";
+
+function sanitizeArchTableRow(row: unknown[]): unknown[] {
+  return row.map((cell) => {
+    if (typeof cell === "string" || typeof cell === "number") {
+      return sanitizePdfText(cell);
+    }
+    if (cell && typeof cell === "object" && "content" in cell) {
+      const c = cell as Record<string, unknown>;
+      return {
+        ...c,
+        content:
+          typeof c.content === "string" || typeof c.content === "number"
+            ? sanitizePdfText(c.content)
+            : c.content,
+      };
+    }
+    return cell;
+  });
+}
+
+function pdfAutoTable(doc: jsPDF, options: Parameters<typeof autoTable>[1]) {
+  const sanitizedOptions = { ...options };
+  if (Array.isArray(options.head)) {
+    sanitizedOptions.head = options.head.map((row) =>
+      Array.isArray(row) ? sanitizeArchTableRow(row) : row
+    ) as typeof options.head;
+  }
+  if (Array.isArray(options.body)) {
+    sanitizedOptions.body = options.body.map((row) =>
+      Array.isArray(row) ? sanitizeArchTableRow(row) : row
+    ) as typeof options.body;
+  }
+  if (Array.isArray(options.foot)) {
+    sanitizedOptions.foot = options.foot.map((row) =>
+      Array.isArray(row) ? sanitizeArchTableRow(row) : row
+    ) as typeof options.foot;
+  }
+  const userDidParseCell = options.didParseCell;
+  sanitizedOptions.didParseCell = (data) => {
+    if (Array.isArray(data.cell.text)) {
+      data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+    }
+    userDidParseCell?.(data);
+  };
+  return autoTable(doc, sanitizedOptions);
+}
 
 const ASKY_DARK: [number, number, number] = [50, 27, 10]; // #321B0A
 const ASKY_GOLD: [number, number, number] = [232, 156, 29]; // #E89C1D
@@ -36,18 +83,18 @@ function drawPageBanner(
   doc.setTextColor(...ASKY_LIGHT_GOLD);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(8.5);
-  doc.text(sectionTag.toUpperCase(), 14, 10);
+  doc.text(sanitizePdfText(sectionTag.toUpperCase()), 14, 10);
 
   doc.setTextColor(255, 255, 255);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(13.5);
-  doc.text(title, 14, 18.5);
+  doc.text(sanitizePdfText(title), 14, 18.5);
 
   doc.setTextColor(243, 233, 216);
   doc.setFont("helvetica", "normal");
   doc.setFontSize(8.5);
-  doc.text(subtitle, 14, 25.5);
-  doc.text(dateLabel, pageWidth - 14, 25.5, { align: "right" });
+  doc.text(sanitizePdfText(subtitle), 14, 25.5);
+  doc.text(sanitizePdfText(dateLabel), pageWidth - 14, 25.5, { align: "right" });
 }
 
 function ensureSpace(doc: jsPDF, currentY: number, neededHeight: number): number {
@@ -76,7 +123,7 @@ function drawSectionHeading(
   doc.setTextColor(...ASKY_DARK);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(11);
-  doc.text(`${numberLabel}. ${title}`, 19, nextY + 6);
+  doc.text(sanitizePdfText(`${numberLabel}. ${title}`), 19, nextY + 6);
 
   return nextY + 13;
 }
@@ -88,7 +135,7 @@ function drawParagraph(
   fontSize = 9.2
 ): number {
   const pageWidth = doc.internal.pageSize.getWidth();
-  const lines = doc.splitTextToSize(text, pageWidth - 28) as string[];
+  const lines = doc.splitTextToSize(sanitizePdfText(text), pageWidth - 28) as string[];
   const blockHeight = lines.length * (fontSize * 0.44) + 3;
   const startY = ensureSpace(doc, y, blockHeight);
 
@@ -109,7 +156,9 @@ function drawBulletList(
   let curY = y;
 
   for (const item of items) {
-    const fullText = `- ${item.label} : ${item.detail}`;
+    const cleanLabel = sanitizePdfText(item.label);
+    const cleanDetail = sanitizePdfText(item.detail);
+    const fullText = `- ${cleanLabel} : ${cleanDetail}`;
     const lines = doc.splitTextToSize(fullText, pageWidth - 32) as string[];
     const needed = lines.length * 4.1 + 1.8;
     curY = ensureSpace(doc, curY, needed);
@@ -117,15 +166,15 @@ function drawBulletList(
     doc.setFont("helvetica", "bold");
     doc.setFontSize(8.8);
     doc.setTextColor(...ASKY_DARK);
-    doc.text(`- ${item.label} :`, 16, curY);
+    doc.text(`- ${cleanLabel} :`, 16, curY);
 
-    const labelWidth = doc.getTextWidth(`- ${item.label} : `);
+    const labelWidth = doc.getTextWidth(`- ${cleanLabel} : `);
     const firstLineMax = pageWidth - 14 - (16 + labelWidth);
 
     doc.setFont("helvetica", "normal");
     doc.setTextColor(...TEXT_DARK);
     if (firstLineMax > 45) {
-      const wrappedFirst = doc.splitTextToSize(item.detail, firstLineMax) as string[];
+      const wrappedFirst = doc.splitTextToSize(cleanDetail, firstLineMax) as string[];
       if (wrappedFirst.length === 1) {
         doc.text(wrappedFirst[0], 16 + labelWidth, curY);
         curY += 4.6;
@@ -133,7 +182,7 @@ function drawBulletList(
       }
     }
 
-    const detailLines = doc.splitTextToSize(item.detail, pageWidth - 35) as string[];
+    const detailLines = doc.splitTextToSize(cleanDetail, pageWidth - 35) as string[];
     curY += 4.1;
     doc.text(detailLines, 20, curY);
     curY += detailLines.length * 4.0 + 1.5;
@@ -157,7 +206,7 @@ function addPageFooters(doc: jsPDF) {
     doc.setFontSize(8);
     doc.setTextColor(...TEXT_MUTED);
     doc.text(
-      "ASKY Airlines · Documentation d'Architecture & Conception Technique (v5.0)",
+      sanitizePdfText("ASKY Airlines · Documentation d'Architecture & Conception Technique (v5.0)"),
       14,
       pageHeight - 8
     );
@@ -170,11 +219,13 @@ function addPageFooters(doc: jsPDF) {
 export function buildApplicationArchitecturePdfDoc(): jsPDF {
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const pageWidth = doc.internal.pageSize.getWidth();
-  const todayStr = new Date().toLocaleDateString("fr-FR", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
+  const todayStr = sanitizePdfText(
+    new Date().toLocaleDateString("fr-FR", {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    })
+  );
 
   // =========================================================================
   // PAGE 1 : COUVERTURE / SYNTHESE EXECUTIVE
@@ -187,21 +238,23 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
   doc.setTextColor(...ASKY_LIGHT_GOLD);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(10);
-  doc.text("ASKY AIRLINES · DOCUMENT D'ARCHITECTURE LOGICIELLE", 14, 18);
+  doc.text(sanitizePdfText("ASKY AIRLINES · DOCUMENT D'ARCHITECTURE LOGICIELLE"), 14, 18);
 
   doc.setTextColor(255, 255, 255);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(22);
-  doc.text("Rapport de Conception de Bout en Bout", 14, 31);
+  doc.text(sanitizePdfText("Rapport de Conception de Bout en Bout"), 14, 31);
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(12);
   doc.setTextColor(243, 233, 216);
-  doc.text("Sales, Flight & Manifest Manager — Audit Stations, Programmes & BI Vols", 14, 41);
+  doc.text(sanitizePdfText("Sales, Flight & Manifest Manager — Audit Stations, Programmes & BI Vols"), 14, 41);
 
   doc.setFontSize(9);
   doc.text(
-    `Version applicative : v5.0   |   Date d'edition : ${todayStr}   |   Architecture : React SPA Client-First`,
+    sanitizePdfText(
+      `Version applicative : v5.0   |   Date d'edition : ${todayStr}   |   Architecture : React SPA Client-First`
+    ),
     14,
     58
   );
@@ -222,14 +275,14 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
     doc.setFont("helvetica", "bold");
     doc.setFontSize(7);
     doc.setTextColor(...TEXT_MUTED);
-    doc.text(c.title, x + 3, 84);
+    doc.text(sanitizePdfText(c.title), x + 3, 84);
     doc.setFontSize(12);
     doc.setTextColor(...ASKY_DARK);
-    doc.text(c.value, x + 3, 92);
+    doc.text(sanitizePdfText(c.value), x + 3, 92);
     doc.setFont("helvetica", "normal");
     doc.setFontSize(7.5);
     doc.setTextColor(...TEXT_MUTED);
-    doc.text(c.sub, x + 3, 98.5);
+    doc.text(sanitizePdfText(c.sub), x + 3, 98.5);
   });
 
   let y = 112;
@@ -246,7 +299,7 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
   );
 
   y = drawSectionHeading(doc, y + 2, "2", "Architecture Technique & Stack Technologique");
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: y,
     head: [["Couche Technique", "Technologies & Librairies", "Role dans l'Application"]],
     body: [
@@ -307,7 +360,7 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
 
   y = 40;
   y = drawSectionHeading(doc, y, "3", "Pipeline de Bout en Bout (End-to-End Data Flow)");
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: y,
     head: [["Etape", "Entrees / Composants", "Transformations & Regles Appliquees", "Sorties / Consommateurs"]],
     body: [
@@ -363,7 +416,7 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
     "L'application repose sur trois contextes React globaux (LanguageContext pour la bascule FR/EN instantanee via la fonction pick(), ThemeContext pour le mode Clair/ASKY Sombre persiste, et AuditContext pour la session d'audit stations) encapsules dans AppLayout."
   );
 
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: y,
     head: [["Route / Parametre URL", "Page / Vue Associee", "Comportement & Historique Navigateur"]],
     body: [
@@ -452,7 +505,7 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
     "Le parseur de manifestes constitue le coeur analytique de la plateforme. Il analyse les sorties brutes G*L... pour reconstituer chaque vol (compagnie, numero, date, origine, porte, ETD, type appareil, configuration C/Y) ainsi que la fiche complete de chaque passager."
   );
 
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: y,
     head: [["Domaine Metier", "Logique & Regles Implementees"]],
     body: [
@@ -545,7 +598,7 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
   ]);
 
   y = drawSectionHeading(doc, y + 2, "10", "Architecture Modulaire des 6 Vues BI & Carte Plein Ecran");
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: y,
     head: [["Module BI", "Visualisations & Indicateurs Cles", "Specificites d'Ergonomie"]],
     body: [
@@ -621,7 +674,7 @@ export function buildApplicationArchitecturePdfDoc(): jsPDF {
   ]);
 
   y = drawSectionHeading(doc, y + 2, "12", "Cartographie Principale des Modules Source (src/)");
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: y,
     head: [["Repertoire / Fichier", "Responsabilite Architecturale"]],
     body: [

@@ -38,9 +38,9 @@ export class CurrencyService {
     });
     
     try {
-      return formatter.format(amount);
+      return formatter.format(amount).replace(/[\u202F\u00A0]/g, " ");
     } catch {
-      return `${amount.toLocaleString('fr-FR', { minimumFractionDigits: 2 })} ${currency}`;
+      return `${amount.toLocaleString('fr-FR', { minimumFractionDigits: 2 }).replace(/[\u202F\u00A0]/g, " ")} ${currency}`;
     }
   }
 }

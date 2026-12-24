@@ -1127,6 +1127,11 @@ export function exportEmdPaymentAuditToPDF(
     styles: { fontSize: 7.5, cellPadding: 2 },
     headStyles: { fillColor: [76, 40, 18], textColor: [247, 186, 66] },
     alternateRowStyles: { fillColor: [250, 247, 242] },
+    didParseCell: (data) => {
+      if (Array.isArray(data.cell.text)) {
+        data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+      }
+    },
   });
 
   doc.save(`AUDIT_ECARTS_PAIEMENTS_EMD_${displayCurrency}.pdf`);

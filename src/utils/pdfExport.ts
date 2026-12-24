@@ -7,6 +7,51 @@ import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { AuditSummary, StationReport } from "../types";
 import { FilterState } from "../components/InteractiveFilters";
+import { formatCleanNumber } from "./emdAudit";
+import { sanitizePdfText } from "./emdPdfExport";
+
+const sanitizePdfRow = (row: unknown[]): unknown[] =>
+  row.map((cell) => {
+    if (typeof cell === "string") return sanitizePdfText(cell);
+    if (cell && typeof cell === "object" && "content" in cell) {
+      const c = cell as Record<string, unknown>;
+      return {
+        ...c,
+        content:
+          typeof c.content === "string" || typeof c.content === "number"
+            ? sanitizePdfText(c.content)
+            : c.content,
+      };
+    }
+    return cell;
+  });
+
+const pdfAutoTable = (doc: jsPDF, options: Parameters<typeof autoTable>[1]) => {
+  const sanitized = { ...options };
+  if (Array.isArray(options.head)) {
+    sanitized.head = options.head.map((r) =>
+      Array.isArray(r) ? sanitizePdfRow(r) : r
+    ) as typeof options.head;
+  }
+  if (Array.isArray(options.body)) {
+    sanitized.body = options.body.map((r) =>
+      Array.isArray(r) ? sanitizePdfRow(r) : r
+    ) as typeof options.body;
+  }
+  if (Array.isArray(options.foot)) {
+    sanitized.foot = options.foot.map((r) =>
+      Array.isArray(r) ? sanitizePdfRow(r) : r
+    ) as typeof options.foot;
+  }
+  const userDidParseCell = options.didParseCell;
+  sanitized.didParseCell = (data) => {
+    if (Array.isArray(data.cell.text)) {
+      data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+    }
+    userDidParseCell?.(data);
+  };
+  return autoTable(doc, sanitized);
+};
 
 export const exportAuditToPDF = (summary: AuditSummary, reports: StationReport[], filters: FilterState) => {
   const doc = new jsPDF();
@@ -34,8 +79,13 @@ export const exportAuditToPDF = (summary: AuditSummary, reports: StationReport[]
   } else {
     dateRangeText += "All dates";
   }
-  doc.text(dateRangeText, 15, 32);
-  doc.text(`Generated on: ${new Date().toLocaleString("en-US")}`, pageWidth - 15, 32, { align: "right" });
+  doc.text(sanitizePdfText(dateRangeText), 15, 32);
+  doc.text(
+    sanitizePdfText(`Generated on: ${new Date().toLocaleString("en-US")}`),
+    pageWidth - 15,
+    32,
+    { align: "right" }
+  );
 
   // Summary Information
   doc.setTextColor(30, 41, 59);
@@ -49,7 +99,7 @@ export const exportAuditToPDF = (summary: AuditSummary, reports: StationReport[]
     ["Detected Anomalies", summary.errorCount.toString()],
   ];
 
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: 55,
     head: [["Indicator", "Value"]],
     body: summaryData,
@@ -65,12 +115,12 @@ export const exportAuditToPDF = (summary: AuditSummary, reports: StationReport[]
 
   const currencyData = Object.entries(summary.totalSalesByCurrency).map(([cur, stats]: [string, any]) => [
     cur,
-    stats.total.toLocaleString("en-US"),
-    stats.refund.toLocaleString("en-US"),
-    stats.netFare.toLocaleString("en-US"),
+    formatCleanNumber(stats.total, "en-US", 0, 2),
+    formatCleanNumber(stats.refund, "en-US", 0, 2),
+    formatCleanNumber(stats.netFare, "en-US", 0, 2),
   ]);
 
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: (doc as any).lastAutoTable.finalY + 20,
     head: [["Currency", "Total Sales", "Refunds", "Net Fare"]],
     body: currencyData,
@@ -95,13 +145,13 @@ export const exportAuditToPDF = (summary: AuditSummary, reports: StationReport[]
       rep.stationName,
       rep.dateStr,
       rep.cityName || "-",
-      `${totalVolume.toLocaleString("en-US")} ${primaryCurrency}`,
+      `${formatCleanNumber(totalVolume, "en-US", 0, 2)} ${primaryCurrency}`,
       rep.isEmpty ? "Empty" : "Active",
       rep.hasErrors ? `${rep.errorMessages.length} Error(s)` : "OK"
     ];
   });
 
-  autoTable(doc, {
+  pdfAutoTable(doc, {
     startY: 25,
     head: [["Station", "Date", "City", "Total Sales", "Status", "Audit"]],
     body: reportData,
@@ -125,7 +175,7 @@ export const exportAuditToPDF = (summary: AuditSummary, reports: StationReport[]
     doc.setFontSize(8);
     doc.setTextColor(150);
     doc.text(
-      `Page ${i} of ${totalPages} - KP Sales Analyser Confidential`,
+      sanitizePdfText(`Page ${i} of ${totalPages} - KP Sales Analyser Confidential`),
       pageWidth / 2,
       doc.internal.pageSize.getHeight() - 10,
       { align: "center" }

@@ -45,11 +45,21 @@ import { normalizeDcsFlightDate } from "./manifestParser";
 export function sanitizePdfText(val: unknown): string {
   if (val === null || val === undefined) return "";
   return String(val)
-    .replace(/[\u202F\u00A0]/g, " ")
+    .replace(/[\u202F\u00A0\u2000-\u200A\u205F\u3000]/g, " ")
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
     .replace(/≈/g, "~")
     .replace(/→/g, "->")
+    .replace(/←/g, "<-")
+    .replace(/↔/g, "<->")
     .replace(/×/g, "x")
-    .replace(/—/g, "-");
+    .replace(/≤/g, "<=")
+    .replace(/≥/g, ">=")
+    .replace(/≠/g, "!=")
+    .replace(/[—–−]/g, "-")
+    .replace(/[‘’]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/•/g, "-")
+    .replace(/…/g, "...");
 }
 
 function sanitizeTableRow(row: unknown[]): unknown[] {
@@ -89,6 +99,13 @@ function pdfAutoTable(
       Array.isArray(row) ? sanitizeTableRow(row) : row
     ) as typeof options.foot;
   }
+  const userDidParseCell = options.didParseCell;
+  sanitizedOptions.didParseCell = (data) => {
+    if (Array.isArray(data.cell.text)) {
+      data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+    }
+    userDidParseCell?.(data);
+  };
   return autoTable(doc, sanitizedOptions);
 }
 

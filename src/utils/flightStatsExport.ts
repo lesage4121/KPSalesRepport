@@ -30,6 +30,7 @@ import {
 } from "./manifestParser";
 import { resolveFlightStatusDetail } from "./flightStatusParser";
 import { sanitizePdfText } from "./emdPdfExport";
+import { formatCleanNumber } from "./emdAudit";
 
 function sanitizeTableRow(row: unknown[]): unknown[] {
   return row.map((cell) => {
@@ -65,6 +66,13 @@ function pdfAutoTable(doc: jsPDF, options: Parameters<typeof autoTable>[1]) {
       Array.isArray(row) ? sanitizeTableRow(row) : row
     ) as typeof options.foot;
   }
+  const userDidParseCell = options.didParseCell;
+  sanitizedOptions.didParseCell = (data) => {
+    if (Array.isArray(data.cell.text)) {
+      data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+    }
+    userDidParseCell?.(data);
+  };
   return autoTable(doc, sanitizedOptions);
 }
 
@@ -102,7 +110,7 @@ export interface ManifestOverviewDateGroupExport {
 
 const escapeCSV = (val: string | number | null | undefined): string => {
   if (val === null || val === undefined) return '""';
-  const str = String(val);
+  const str = String(val).replace(/[\u202F\u00A0]/g, " ");
   if (/[",;\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -128,6 +136,12 @@ const downloadCSV = (rows: (string | number)[][], filename: string) => {
 };
 
 const todayIso = () => new Date().toISOString().split("T")[0];
+
+const fmtNum = (val: number, locale: string, maxDecimals = 2) =>
+  formatCleanNumber(val, locale, 0, maxDecimals);
+
+const fmtDateTime = (date: Date, locale: string) =>
+  date.toLocaleString(locale).replace(/[\u202F\u00A0]/g, " ");
 
 function drawAskyPdfHeader(
   doc: jsPDF,
@@ -248,8 +262,8 @@ export function exportDailyOperationsStatsToCSV(
     ],
     [
       isEn
-        ? `# Generated on: ${new Date().toLocaleString(locale)}`
-        : `# Généré le : ${new Date().toLocaleString(locale)}`,
+        ? `# Generated on: ${fmtDateTime(new Date(), locale)}`
+        : `# Généré le : ${fmtDateTime(new Date(), locale)}`,
     ],
     [],
     isEn
@@ -360,7 +374,7 @@ export function exportDailyOperationsStatsToPDF(
     isEn
       ? "Daily passenger volume breakdown by cabin and category"
       : "Répartition quotidienne des passagers transportés par cabine et catégorie",
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   const totals = days.reduce(
@@ -441,13 +455,13 @@ export function exportDailyOperationsStatsToPDF(
       [
         days.length.toString(),
         totals.flights.toString(),
-        totals.transported.toLocaleString(locale),
-        `${totals.webCheckin.toLocaleString(locale)} (${wbPct}%)`,
-        `${totals.eco.toLocaleString(locale)} (${ecoPct}%)`,
-        `${totals.biz.toLocaleString(locale)} (${bizPct}%)`,
+        fmtNum(totals.transported, locale),
+        `${fmtNum(totals.webCheckin, locale)} (${wbPct}%)`,
+        `${fmtNum(totals.eco, locale)} (${ecoPct}%)`,
+        `${fmtNum(totals.biz, locale)} (${bizPct}%)`,
         `${totals.male} M / ${totals.female} F`,
         `${totals.child} CHD / ${totals.infant} INF`,
-        `${totals.bags.toLocaleString(locale)} pcs | ${totals.weight.toLocaleString(locale)} kg`,
+        `${fmtNum(totals.bags, locale)} pcs | ${fmtNum(totals.weight, locale)} kg`,
       ],
     ],
     theme: "grid",
@@ -522,7 +536,7 @@ export function exportDailyOperationsStatsToPDF(
           d.child,
           d.infant,
           d.bagsCount,
-          d.totalWeight.toLocaleString(locale),
+          fmtNum(d.totalWeight, locale),
           d.uncoveredDeviations,
         ];
       }),
@@ -540,7 +554,7 @@ export function exportDailyOperationsStatsToPDF(
         totals.child,
         totals.infant,
         totals.bags,
-        totals.weight.toLocaleString(locale),
+        fmtNum(totals.weight, locale),
         totals.uncovered,
       ],
     ],
@@ -594,8 +608,8 @@ export function exportManifestOverviewReportToCSV(
     ],
     [
       isEn
-        ? `# Generated on: ${new Date().toLocaleString(locale)} | Scope: Traveled passengers only (with assigned seat)`
-        : `# Généré le : ${new Date().toLocaleString(locale)} | Périmètre : Passagers ayant voyagé uniquement (avec siège attribué)`,
+        ? `# Generated on: ${fmtDateTime(new Date(), locale)} | Scope: Traveled passengers only (with assigned seat)`
+        : `# Généré le : ${fmtDateTime(new Date(), locale)} | Périmètre : Passagers ayant voyagé uniquement (avec siège attribué)`,
     ],
     [],
     [
@@ -760,16 +774,18 @@ export function exportManifestOverviewReportToPDF(
     isEn
       ? `${dateGroups.length} departure date(s) | ${flights.length} flight segment(s) | Seated / traveled pax`
       : `${dateGroups.length} date(s) de départ | ${flights.length} tronçon(s) | Passagers ayant voyagé (avec siège)`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   doc.setFont("helvetica", "bold");
   doc.setFontSize(10);
   doc.setTextColor(50, 27, 10);
   doc.text(
-    isEn
-      ? "1. Daily Summary - Transported Passengers"
-      : "1. Synthèse Quotidienne - Passagers Transportés",
+    sanitizePdfText(
+      isEn
+        ? "1. Daily Summary - Transported Passengers"
+        : "1. Synthèse Quotidienne - Passagers Transportés"
+    ),
     14,
     43
   );
@@ -826,7 +842,7 @@ export function exportManifestOverviewReportToPDF(
         g.transported.child,
         g.transported.infant,
         g.totalBags,
-        g.totalWeight.toLocaleString(locale),
+        fmtNum(g.totalWeight, locale),
         g.totalUncovered,
       ];
     }),
@@ -848,7 +864,7 @@ export function exportManifestOverviewReportToPDF(
   doc.setFontSize(10);
   doc.setTextColor(50, 27, 10);
   doc.text(
-    isEn ? "2. Detailed Breakdown by Flight" : "2. Détail par Vol",
+    sanitizePdfText(isEn ? "2. Detailed Breakdown by Flight" : "2. Détail par Vol"),
     14,
     lastY + 9
   );
@@ -893,7 +909,7 @@ export function exportManifestOverviewReportToPDF(
       `${f.grandTotals.passengersCount} (${f.businessTotals.passengersCount}C/${f.economyTotals.passengersCount}Y)`,
       getFlightWebCheckinCount(f, priorLegPaxKeysMap?.get(f.id)),
       `${f.grandTotals.male}/${f.grandTotals.female}/${f.grandTotals.child}/${f.grandTotals.infant}`,
-      `${f.grandTotals.bagsCount} pcs | ${f.grandTotals.totalWeight.toLocaleString(locale)} kg`,
+      `${f.grandTotals.bagsCount} pcs | ${fmtNum(f.grandTotals.totalWeight, locale)} kg`,
       f.baggageUncoveredDeviationsCount > 0
         ? `${f.baggageUncoveredDeviationsCount} ${isEn ? "uncov." : "sans EMD"}`
         : "OK",
@@ -951,8 +967,8 @@ export function exportFlightEvolutionStatsToCSV(
     ],
     [
       isEn
-        ? `# Generated on: ${new Date().toLocaleString(locale)}`
-        : `# Généré le : ${new Date().toLocaleString(locale)}`,
+        ? `# Generated on: ${fmtDateTime(new Date(), locale)}`
+        : `# Généré le : ${fmtDateTime(new Date(), locale)}`,
     ],
     [],
     isEn
@@ -1038,7 +1054,7 @@ export function exportFlightEvolutionStatsToPDF(
     isEn
       ? `${points.length} recorded day(s) | Avg. ${flightMeta.avgPassengers} pax | Avg. ${flightMeta.avgWeight} kg`
       : `${points.length} jour(s) archivé(s) | Moy. ${flightMeta.avgPassengers} pax | Moy. ${flightMeta.avgWeight} kg`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   pdfAutoTable(doc, {
@@ -1088,7 +1104,7 @@ export function exportFlightEvolutionStatsToPDF(
       pt.businessCount,
       pt.economyCount,
       pt.bagsCount,
-      pt.totalWeight.toLocaleString(locale),
+      fmtNum(pt.totalWeight, locale),
       pt.avgWeightPerPax,
       pt.uncoveredDeviations,
       pt.emdCount,
@@ -1184,8 +1200,8 @@ export function exportFlightAnalyticsReportToCSV(
     ],
     [
       isEn
-        ? `# Generated on: ${new Date().toLocaleString(locale)} | Scope: ${summary.scopeLabel}`
-        : `# Généré le : ${new Date().toLocaleString(locale)} | Périmètre : ${summary.scopeLabel}`,
+        ? `# Generated on: ${fmtDateTime(new Date(), locale)} | Scope: ${summary.scopeLabel}`
+        : `# Généré le : ${fmtDateTime(new Date(), locale)} | Périmètre : ${summary.scopeLabel}`,
     ],
     [],
     isEn
@@ -1349,7 +1365,7 @@ export function exportFlightAnalyticsReportToPDF(
       ? "Aviation Statistics, Load Factor & Fleet Performance"
       : "Statistiques & Analyse Avancée — Remplissage & Performance Flotte",
     `${summary.scopeLabel} | ${summary.totalDays} ${isEn ? "day(s)" : "jour(s)"} | ${summary.totalSegments} ${isEn ? "segments" : "tronçons"}`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   pdfAutoTable(doc, {
@@ -1383,11 +1399,11 @@ export function exportFlightAnalyticsReportToPDF(
     ],
     body: [
       [
-        summary.traveledTotal.toLocaleString(locale),
-        `${(summary.webCheckinTotal ?? 0).toLocaleString(locale)} (${summary.webCheckinRatePct ?? 0}%)`,
+        fmtNum(summary.traveledTotal, locale),
+        `${fmtNum(summary.webCheckinTotal ?? 0, locale)} (${summary.webCheckinRatePct ?? 0}%)`,
         `${summary.traveledEco}Y / ${summary.traveledBiz}C`,
         summary.offeredTotalCapacity > 0
-          ? summary.offeredTotalCapacity.toLocaleString(locale)
+          ? fmtNum(summary.offeredTotalCapacity, locale)
           : "-",
         summary.globalLoadFactorPct !== null
           ? `${summary.globalLoadFactorPct}%`
@@ -1396,7 +1412,7 @@ export function exportFlightAnalyticsReportToPDF(
           summary.bizLoadFactorPct !== null ? `${summary.bizLoadFactorPct}%` : "-"
         }`,
         `${summary.noShowTotal} (${summary.noShowRatePct}%)`,
-        `${summary.totalBags.toLocaleString(locale)} pcs | ${summary.totalWeight.toLocaleString(locale)} kg`,
+        `${fmtNum(summary.totalBags, locale)} pcs | ${fmtNum(summary.totalWeight, locale)} kg`,
         `${summary.avgWeightPerPax} kg`,
         `${summary.uncoveredDeviations} / ${summary.emdCount}`,
       ],
@@ -1465,7 +1481,7 @@ export function exportFlightAnalyticsReportToPDF(
       r.ecoLfPct !== null ? `${r.ecoLfPct}%` : "-",
       r.bizLfPct !== null ? `${r.bizLfPct}%` : "-",
       `${r.noShowTotal} (${r.noShowRatePct}%)`,
-      r.totalWeight.toLocaleString(locale),
+      fmtNum(r.totalWeight, locale),
       r.avgWeightPerPax,
       r.uncoveredDeviations,
     ]),
@@ -1556,8 +1572,8 @@ export function exportNoShowReportToCSV(
     ],
     [
       isEn
-        ? `# Generated on: ${new Date().toLocaleString(locale)} | Scope: ${summary.scopeLabel}`
-        : `# Généré le : ${new Date().toLocaleString(locale)} | Périmètre : ${summary.scopeLabel}`,
+        ? `# Generated on: ${fmtDateTime(new Date(), locale)} | Scope: ${summary.scopeLabel}`
+        : `# Généré le : ${fmtDateTime(new Date(), locale)} | Périmètre : ${summary.scopeLabel}`,
     ],
     [],
     isEn
@@ -1832,7 +1848,7 @@ export function exportNoShowReportToPDF(
       ? "No-Show Report — Unseated Manifest Passengers"
       : "Rapport No-Show — Passagers Sans Siège sur Liste",
     `${summary.scopeLabel} | ${summary.totalNoShow} No-Show (${summary.noShowRatePct}%)`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   pdfAutoTable(doc, {
@@ -1858,10 +1874,10 @@ export function exportNoShowReportToPDF(
     ],
     body: [
       [
-        summary.totalNoShow.toLocaleString(locale),
+        fmtNum(summary.totalNoShow, locale),
         `${summary.noShowEco}Y / ${summary.noShowBiz}C`,
-        summary.traveledTotal.toLocaleString(locale),
-        summary.listedTotal.toLocaleString(locale),
+        fmtNum(summary.traveledTotal, locale),
+        fmtNum(summary.listedTotal, locale),
         `${summary.noShowRatePct}%`,
         `${summary.flightsAffectedCount} / ${summary.totalFlightsCount}`,
       ],
@@ -2030,7 +2046,8 @@ export function exportScheduledFlightsToPdf(
       ? `FLIGHT SCHEDULE — ${scheduleDate}`
       : `PROGRAMME DES VOLS — ${scheduleDate}`,
     subtitleParts.join(" | "),
-    `${isEn ? "Generated" : "Généré le"} ${new Date().toLocaleString(
+    `${isEn ? "Generated" : "Généré le"} ${fmtDateTime(
+      new Date(),
       isEn ? "en-GB" : "fr-FR"
     )}`
   );
@@ -2417,7 +2434,7 @@ export function exportFlightDetailReportToPDF(params: {
       ? `Flight Report & Passengers — ${flight.airline} ${flight.flightNumber} (${normDate})`
       : `Rapport Vol & Passagers — ${flight.airline} ${flight.flightNumber} (${normDate})`,
     `${isEn ? "Origin" : "Départ"}: ${flight.origin} | ${flight.departureTimeFormatted} | ${acInfo} | ${passengers.length}/${flight.passengers.length} pax${activeFilterSummary ? ` | ${activeFilterSummary}` : ""}`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   // Filtered vs Flight KPIs
@@ -2447,9 +2464,11 @@ export function exportFlightDetailReportToPDF(params: {
   doc.setFontSize(9.5);
   doc.setTextColor(50, 27, 10);
   doc.text(
-    isEn
-      ? "1. Flight Summary (Filtered Selection)"
-      : "1. Rapport Général du Vol (Sélection affichée)",
+    sanitizePdfText(
+      isEn
+        ? "1. Flight Summary (Filtered Selection)"
+        : "1. Rapport Général du Vol (Sélection affichée)"
+    ),
     14,
     42
   );
@@ -2487,7 +2506,7 @@ export function exportFlightDetailReportToPDF(params: {
       [
         seated.length,
         `C${biz}Y${eco}`,
-        `${bags} / ${weight.toLocaleString(locale)} kg`,
+        `${bags} / ${fmtNum(weight, locale)} kg`,
         uncovered,
         emdSet.size,
         `${ffCount + fqtvCount} (${ffCount}/${fqtvCount})`,
@@ -2515,9 +2534,11 @@ export function exportFlightDetailReportToPDF(params: {
   doc.setFontSize(9.5);
   doc.setTextColor(50, 27, 10);
   doc.text(
-    isEn
-      ? `2. Passenger List (${passengers.length})`
-      : `2. Liste des Passagers (${passengers.length})`,
+    sanitizePdfText(
+      isEn
+        ? `2. Passenger List (${passengers.length})`
+        : `2. Liste des Passagers (${passengers.length})`
+    ),
     14,
     afterSummaryY + 7
   );
@@ -2865,7 +2886,7 @@ export function exportFilteredPassengersReportToPDF(params: {
       ? "Passengers Report (Filtered Selection)"
       : "Rapport Passagers (Sélection Filtrée)",
     `${scopeLabel}${activeFilterSummary ? ` | ${activeFilterSummary}` : ""}`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   let business = 0;
@@ -2911,7 +2932,7 @@ export function exportFilteredPassengersReportToPDF(params: {
   doc.setFontSize(9.5);
   doc.setTextColor(50, 27, 10);
   doc.text(
-    isEn ? "1. General Summary" : "1. Rapport Général",
+    sanitizePdfText(isEn ? "1. General Summary" : "1. Rapport Général"),
     14,
     42
   );
@@ -2952,7 +2973,7 @@ export function exportFilteredPassengersReportToPDF(params: {
         `${business} / ${economy}`,
         `${male} / ${female} / ${child} / ${infant}`,
         `${wb} (${wbPct}%)`,
-        `${bags} / ${weight.toLocaleString(locale)} kg`,
+        `${bags} / ${fmtNum(weight, locale)} kg`,
         noEt,
         tkt,
         noShow,
@@ -2977,9 +2998,11 @@ export function exportFilteredPassengersReportToPDF(params: {
   doc.setFontSize(9.5);
   doc.setTextColor(50, 27, 10);
   doc.text(
-    isEn
-      ? `2. Filtered Passengers List (${entries.length})`
-      : `2. Liste des Passagers Filtrés (${entries.length})`,
+    sanitizePdfText(
+      isEn
+        ? `2. Filtered Passengers List (${entries.length})`
+        : `2. Liste des Passagers Filtrés (${entries.length})`
+    ),
     14,
     afterSummaryY + 7
   );
@@ -3162,7 +3185,7 @@ export function exportGlobalStationDailyReportToPDF(params: {
     isEn
       ? `All flights (${flights.length}) across ${dateGroups.length} day(s) — Unfiltered global scope (WB +1 bag / +5 kg allowance applied)`
       : `Tous les vols (${flights.length}) sur ${dateGroups.length} journée(s) — Périmètre global sans filtre (Franchise WB +1 sac / +5 kg appliquée)`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   const buildStationRows = (targetFlights: ManifestFlight[]) => {
@@ -3307,9 +3330,11 @@ export function exportGlobalStationDailyReportToPDF(params: {
     doc.setFontSize(10);
     doc.setTextColor(50, 27, 10);
     doc.text(
-      isEn
-        ? `Date: ${group.date} — ${group.flights.length} flight(s)`
-        : `Journée : ${group.date} — ${group.flights.length} vol(s)`,
+      sanitizePdfText(
+        isEn
+          ? `Date: ${group.date} — ${group.flights.length} flight(s)`
+          : `Journée : ${group.date} — ${group.flights.length} vol(s)`
+      ),
       14,
       cursorY
     );
@@ -3592,7 +3617,7 @@ export function exportBiMatrixToPDF(params: {
     `${
       mode === "FLIGHTS" ? flightsRows.length : mode === "FLEET" ? fleetRows.length : sectorRows.length
     } ${isEn ? "row(s)" : "ligne(s)"}`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   if (mode === "FLIGHTS") {
@@ -3618,7 +3643,7 @@ export function exportBiMatrixToPDF(params: {
         fg.segmentsCount,
         fg.avgCapacity ?? "-",
         fg.avgTraveled,
-        fg.traveledTotal.toLocaleString(locale),
+        fmtNum(fg.traveledTotal, locale),
         fg.loadFactorPct !== null ? `${fg.loadFactorPct}%` : "-",
         fg.ecoLfPct !== null ? `${fg.ecoLfPct}%` : "-",
         fg.bizLfPct !== null ? `${fg.bizLfPct}%` : "-",
@@ -3649,9 +3674,9 @@ export function exportBiMatrixToPDF(params: {
         t.tailNbr,
         `${t.equipmentType} (${t.aircraftConfig})`,
         t.segmentsCount,
-        t.offeredSeats.toLocaleString(locale),
-        t.traveledTotal.toLocaleString(locale),
-        t.emptySeats.toLocaleString(locale),
+        fmtNum(t.offeredSeats, locale),
+        fmtNum(t.traveledTotal, locale),
+        fmtNum(t.emptySeats, locale),
         `${t.loadFactorPct}%`,
         t.flightTimeLabel,
         t.groundTimeLabel,
@@ -3677,12 +3702,12 @@ export function exportBiMatrixToPDF(params: {
       body: sectorRows.map((s) => [
         s.sector,
         s.segmentsCount,
-        s.traveledTotal.toLocaleString(locale),
+        fmtNum(s.traveledTotal, locale),
         s.avgTraveled,
-        s.offeredSeats > 0 ? s.offeredSeats.toLocaleString(locale) : "-",
+        s.offeredSeats > 0 ? fmtNum(s.offeredSeats, locale) : "-",
         s.loadFactorPct !== null ? `${s.loadFactorPct}%` : "-",
         `${s.noShowRatePct}% (${s.noShowTotal})`,
-        `${s.totalWeight.toLocaleString(locale)} kg`,
+        `${fmtNum(s.totalWeight, locale)} kg`,
       ]),
       theme: "striped",
       headStyles: { fillColor: [50, 27, 10], textColor: [247, 186, 66], fontStyle: "bold", fontSize: 8 },
@@ -3868,7 +3893,7 @@ export function exportWebCheckinTableToPDF(params: {
     doc,
     subTitle,
     scopeLabel,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   if (mode === "BY_ORIGIN") {
@@ -3889,8 +3914,8 @@ export function exportWebCheckinTableToPDF(params: {
       body: stations.map((s) => [
         s.origin,
         s.segmentsCount,
-        s.traveledTotal.toLocaleString(locale),
-        s.localTotal.toLocaleString(locale),
+        fmtNum(s.traveledTotal, locale),
+        fmtNum(s.localTotal, locale),
         s.webCheckinCount,
         s.airportCount,
         `${s.webCheckinRatePct}%`,
@@ -3919,8 +3944,8 @@ export function exportWebCheckinTableToPDF(params: {
         f.flightLabel,
         f.origins,
         f.segmentsCount,
-        f.traveledTotal.toLocaleString(locale),
-        f.localTraveledTotal.toLocaleString(locale),
+        fmtNum(f.traveledTotal, locale),
+        fmtNum(f.localTraveledTotal, locale),
         f.webCheckinCount,
         f.airportCheckinCount,
         `${f.webCheckinRatePct}%`,
@@ -4101,7 +4126,7 @@ export function exportBaggageAuditToPDF(params: {
     doc,
     isEn ? "Baggage Audit by Flight" : "Audit Bagages par Vol",
     `${scopeLabel} · ${rows.length} ${isEn ? "flight(s)" : "vol(s)"}`,
-    `${isEn ? "Generated" : "Généré le"}: ${new Date().toLocaleString(locale)}`
+    `${isEn ? "Generated" : "Généré le"}: ${fmtDateTime(new Date(), locale)}`
   );
 
   pdfAutoTable(doc, {
@@ -4124,7 +4149,7 @@ export function exportBaggageAuditToPDF(params: {
       r.sector,
       r.traveledTotal,
       r.bagsCount,
-      Math.round(r.totalWeight).toLocaleString(locale),
+      fmtNum(Math.round(r.totalWeight), locale),
       r.avgKgPerPax,
       r.emdCount,
       r.uncoveredDeviations,

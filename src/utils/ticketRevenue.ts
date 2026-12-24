@@ -25,6 +25,7 @@ import {
 } from "../types";
 import { getAirportGeoInfo } from "./airportCoordinates";
 import { resolveAgentDisplayName } from "./agentDirectory";
+import { sanitizePdfText } from "./emdPdfExport";
 import {
   DEFAULT_XOF_RATES,
   ZERO_DECIMAL_CURRENCIES,
@@ -3331,6 +3332,22 @@ export function analyzeTicketsAndRevenue(params: {
   };
 }
 
+const sanitizeTicketTableRow = (row: unknown[]): unknown[] =>
+  row.map((cell) => {
+    if (typeof cell === "string") return sanitizePdfText(cell);
+    if (cell && typeof cell === "object" && "content" in cell) {
+      const c = cell as Record<string, unknown>;
+      return {
+        ...c,
+        content:
+          typeof c.content === "string" || typeof c.content === "number"
+            ? sanitizePdfText(c.content)
+            : c.content,
+      };
+    }
+    return cell;
+  });
+
 const pdfAutoTable = (
   doc: jsPDF,
   options: Parameters<typeof autoTableImport>[1]
@@ -3339,7 +3356,30 @@ const pdfAutoTable = (
     (autoTableImport as unknown as {
       default?: typeof autoTableImport;
     }).default || autoTableImport;
-  return fn(doc, options);
+  const sanitizedOptions = { ...options };
+  if (Array.isArray(options.head)) {
+    sanitizedOptions.head = options.head.map((row) =>
+      Array.isArray(row) ? sanitizeTicketTableRow(row) : row
+    ) as typeof options.head;
+  }
+  if (Array.isArray(options.body)) {
+    sanitizedOptions.body = options.body.map((row) =>
+      Array.isArray(row) ? sanitizeTicketTableRow(row) : row
+    ) as typeof options.body;
+  }
+  if (Array.isArray(options.foot)) {
+    sanitizedOptions.foot = options.foot.map((row) =>
+      Array.isArray(row) ? sanitizeTicketTableRow(row) : row
+    ) as typeof options.foot;
+  }
+  const userDidParseCell = options.didParseCell;
+  sanitizedOptions.didParseCell = (data) => {
+    if (Array.isArray(data.cell.text)) {
+      data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+    }
+    userDidParseCell?.(data);
+  };
+  return fn(doc, sanitizedOptions);
 };
 
 export function exportTicketFinancialReportToPDF(params: {
@@ -3362,9 +3402,11 @@ export function exportTicketFinancialReportToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(14);
   doc.text(
-    isEn
-      ? `ASKY Airlines - Ticket & Revenue Financial Report (${currency})`
-      : `ASKY Airlines - Rapport Financier Billets, EMDs & Taxes (${currency})`,
+    sanitizePdfText(
+      isEn
+        ? `ASKY Airlines - Ticket & Revenue Financial Report (${currency})`
+        : `ASKY Airlines - Rapport Financier Billets, EMDs & Taxes (${currency})`
+    ),
     14,
     13
   );
@@ -3373,11 +3415,13 @@ export function exportTicketFinancialReportToPDF(params: {
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
   doc.text(
-    `${scopeLabel} · ${analysis.totalTickets} ${isEn ? "tickets" : "billets"} (${
-      analysis.vcrLoadedCount
-    } VCR*) · ${analysis.totalUsedSegmentsInScope} ${
-      isEn ? "used segments" : "segments utilisés"
-    }`,
+    sanitizePdfText(
+      `${scopeLabel} · ${analysis.totalTickets} ${isEn ? "tickets" : "billets"} (${
+        analysis.vcrLoadedCount
+      } VCR*) · ${analysis.totalUsedSegmentsInScope} ${
+        isEn ? "used segments" : "segments utilisés"
+      }`
+    ),
     14,
     21
   );
@@ -3419,10 +3463,10 @@ export function exportTicketFinancialReportToPDF(params: {
     doc.setTextColor(140, 82, 20);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(6.8);
-    doc.text(box.label.toUpperCase(), x + 2.5, 39);
+    doc.text(sanitizePdfText(box.label.toUpperCase()), x + 2.5, 39);
     doc.setTextColor(50, 27, 10);
     doc.setFontSize(8.5);
-    doc.text(box.value, x + 2.5, 45);
+    doc.text(sanitizePdfText(box.value), x + 2.5, 45);
   });
 
   // Table 1: Revenue by Flight
@@ -3464,9 +3508,11 @@ export function exportTicketFinancialReportToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(12);
   doc.text(
-    isEn
-      ? `Payable Taxes & Carrier Surcharges Breakdown (${currency})`
-      : `Rapport Détaillé des Taxes à Reverser & Surcharges Compagnie (${currency})`,
+    sanitizePdfText(
+      isEn
+        ? `Payable Taxes & Carrier Surcharges Breakdown (${currency})`
+        : `Rapport Détaillé des Taxes à Reverser & Surcharges Compagnie (${currency})`
+    ),
     14,
     15
   );
@@ -3517,7 +3563,9 @@ export function exportTicketFinancialReportToPDF(params: {
     doc.setFontSize(8);
     doc.setTextColor(120, 90, 65);
     doc.text(
-      `ASKY Airlines · Ticket & Revenue Expert Audit · Page ${i}/${pageCount}`,
+      sanitizePdfText(
+        `ASKY Airlines · Ticket & Revenue Expert Audit · Page ${i}/${pageCount}`
+      ),
       14,
       203
     );
@@ -3545,16 +3593,22 @@ export function exportTicketTaxesReportToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(13);
   doc.text(
-    isEn
-      ? `ASKY Airlines - Payable Taxes & YQ/YR Audit Report (${currency})`
-      : `ASKY Airlines - Rapport des Taxes à Payer & Surcharges YQ/YR (${currency})`,
+    sanitizePdfText(
+      isEn
+        ? `ASKY Airlines - Payable Taxes & YQ/YR Audit Report (${currency})`
+        : `ASKY Airlines - Rapport des Taxes à Payer & Surcharges YQ/YR (${currency})`
+    ),
     14,
     12
   );
   doc.setTextColor(243, 233, 216);
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
-  doc.text(`${scopeLabel} · ${taxRows.length} ${isEn ? "tax codes" : "codes taxe"}`, 14, 20);
+  doc.text(
+    sanitizePdfText(`${scopeLabel} · ${taxRows.length} ${isEn ? "tax codes" : "codes taxe"}`),
+    14,
+    20
+  );
 
   pdfAutoTable(doc, {
     startY: 34,

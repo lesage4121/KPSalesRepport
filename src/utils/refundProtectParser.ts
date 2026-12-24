@@ -7,7 +7,8 @@ import jsPDF from "jspdf";
 import autoTableImport from "jspdf-autotable";
 import * as XLSX from "xlsx";
 import { TktDocumentRow } from "../types";
-import { convertAmountBetweenCurrencies } from "./emdAudit";
+import { convertAmountBetweenCurrencies, formatCleanNumber } from "./emdAudit";
+import { sanitizePdfText } from "./emdPdfExport";
 import { idbGetItem, idbRemoveItem, idbSetItem } from "./idbStorage";
 import {
   lookupRefundProtectTktDocuments,
@@ -1330,6 +1331,53 @@ export function exportRefundProtectReportToPDF(params: {
 }): void {
   const { records, scopeLabel, currency, language, shares, xofRates = {} } = params;
   const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+
+  const sanitizeRow = (row: unknown[]): unknown[] =>
+    row.map((cell) => {
+      if (typeof cell === "string") return sanitizePdfText(cell);
+      if (cell && typeof cell === "object" && "content" in cell) {
+        const c = cell as Record<string, unknown>;
+        return {
+          ...c,
+          content:
+            typeof c.content === "string" || typeof c.content === "number"
+              ? sanitizePdfText(c.content)
+              : c.content,
+        };
+      }
+      return cell;
+    });
+
+  const pdfAutoTable = (
+    pdfDoc: jsPDF,
+    options: Parameters<typeof autoTableImport>[1]
+  ) => {
+    const sanitized = { ...options };
+    if (Array.isArray(options.head)) {
+      sanitized.head = options.head.map((r) =>
+        Array.isArray(r) ? sanitizeRow(r) : r
+      ) as typeof options.head;
+    }
+    if (Array.isArray(options.body)) {
+      sanitized.body = options.body.map((r) =>
+        Array.isArray(r) ? sanitizeRow(r) : r
+      ) as typeof options.body;
+    }
+    if (Array.isArray(options.foot)) {
+      sanitized.foot = options.foot.map((r) =>
+        Array.isArray(r) ? sanitizeRow(r) : r
+      ) as typeof options.foot;
+    }
+    const userDidParseCell = options.didParseCell;
+    sanitized.didParseCell = (data) => {
+      if (Array.isArray(data.cell.text)) {
+        data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+      }
+      userDidParseCell?.(data);
+    };
+    return autoTableImport(pdfDoc, sanitized);
+  };
 
   const doc = new jsPDF("l", "mm", "a4");
   const primaryColor: [number, number, number] = [76, 40, 18];
@@ -1342,14 +1390,21 @@ export function exportRefundProtectReportToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(14);
   doc.text(
-    isEn ? "ASKY AIRLINES - EMD REFUND PROTECT REPORT" : "ASKY AIRLINES - RAPPORT EMD REFUND PROTECT",
+    sanitizePdfText(
+      isEn ? "ASKY AIRLINES - EMD REFUND PROTECT REPORT" : "ASKY AIRLINES - RAPPORT EMD REFUND PROTECT"
+    ),
     14,
     14
   );
 
   doc.setFontSize(9);
   doc.setFont("helvetica", "normal");
-  doc.text(`${isEn ? "Period" : "Période"} : ${scopeLabel}`, 283, 14, { align: "right" });
+  doc.text(
+    sanitizePdfText(`${isEn ? "Period" : "Période"} : ${scopeLabel}`),
+    283,
+    14,
+    { align: "right" }
+  );
 
   const { totalGross, totalAsky, totalRefundProtect, effectiveCurrency } = computeConvertedTotals(
     records,
@@ -1361,7 +1416,9 @@ export function exportRefundProtectReportToPDF(params: {
   doc.setTextColor(50, 50, 50);
   doc.setFontSize(10);
   doc.text(
-    `Total EMDs : ${records.length} | ${isEn ? "Amount" : "Montant"} : ${totalGross.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${effectiveCurrency} | ${isEn ? "ASKY Share" : "Part ASKY"} : ${totalAsky.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${effectiveCurrency} | ${isEn ? "Refund Protect Share" : "Part Refund Protect"} : ${totalRefundProtect.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${effectiveCurrency}`,
+    sanitizePdfText(
+      `Total EMDs : ${records.length} | ${isEn ? "Amount" : "Montant"} : ${formatCleanNumber(totalGross, locale, 0, 2)} ${effectiveCurrency} | ${isEn ? "ASKY Share" : "Part ASKY"} : ${formatCleanNumber(totalAsky, locale, 0, 2)} ${effectiveCurrency} | ${isEn ? "Refund Protect Share" : "Part Refund Protect"} : ${formatCleanNumber(totalRefundProtect, locale, 0, 2)} ${effectiveCurrency}`
+    ),
     14,
     30
   );
@@ -1371,9 +1428,9 @@ export function exportRefundProtectReportToPDF(params: {
     r.emdNumber,
     r.emdCreateDate,
     r.currency,
-    r.chargeAmount.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-    (r.chargeAmount * shares.askySharePct).toLocaleString("en-US", { maximumFractionDigits: 2 }),
-    (r.chargeAmount * shares.refundProtectSharePct).toLocaleString("en-US", { maximumFractionDigits: 2 }),
+    formatCleanNumber(r.chargeAmount, locale, 0, 2),
+    formatCleanNumber(r.chargeAmount * shares.askySharePct, locale, 0, 2),
+    formatCleanNumber(r.chargeAmount * shares.refundProtectSharePct, locale, 0, 2),
   ]);
 
   // Append totals row strictly as the LAST line of the table
@@ -1383,12 +1440,12 @@ export function exportRefundProtectReportToPDF(params: {
     `${records.length} EMD(s)`,
     "",
     effectiveCurrency,
-    totalGross.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-    totalAsky.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-    totalRefundProtect.toLocaleString("en-US", { maximumFractionDigits: 2 }),
+    formatCleanNumber(totalGross, locale, 0, 2),
+    formatCleanNumber(totalAsky, locale, 0, 2),
+    formatCleanNumber(totalRefundProtect, locale, 0, 2),
   ]);
 
-  autoTableImport(doc, {
+  pdfAutoTable(doc, {
     startY: 35,
     head: [[
       "PNR",
@@ -1523,6 +1580,53 @@ export function exportRefundProtectCurrencySummaryToPDF(params: {
     shares,
   } = params;
   const isEn = language === "en";
+  const locale = isEn ? "en-US" : "fr-FR";
+
+  const sanitizeRow = (row: unknown[]): unknown[] =>
+    row.map((cell) => {
+      if (typeof cell === "string") return sanitizePdfText(cell);
+      if (cell && typeof cell === "object" && "content" in cell) {
+        const c = cell as Record<string, unknown>;
+        return {
+          ...c,
+          content:
+            typeof c.content === "string" || typeof c.content === "number"
+              ? sanitizePdfText(c.content)
+              : c.content,
+        };
+      }
+      return cell;
+    });
+
+  const pdfAutoTable = (
+    pdfDoc: jsPDF,
+    options: Parameters<typeof autoTableImport>[1]
+  ) => {
+    const sanitized = { ...options };
+    if (Array.isArray(options.head)) {
+      sanitized.head = options.head.map((r) =>
+        Array.isArray(r) ? sanitizeRow(r) : r
+      ) as typeof options.head;
+    }
+    if (Array.isArray(options.body)) {
+      sanitized.body = options.body.map((r) =>
+        Array.isArray(r) ? sanitizeRow(r) : r
+      ) as typeof options.body;
+    }
+    if (Array.isArray(options.foot)) {
+      sanitized.foot = options.foot.map((r) =>
+        Array.isArray(r) ? sanitizeRow(r) : r
+      ) as typeof options.foot;
+    }
+    const userDidParseCell = options.didParseCell;
+    sanitized.didParseCell = (data) => {
+      if (Array.isArray(data.cell.text)) {
+        data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+      }
+      userDidParseCell?.(data);
+    };
+    return autoTableImport(pdfDoc, sanitized);
+  };
 
   const doc = new jsPDF("l", "mm", "a4");
   const primaryColor: [number, number, number] = [76, 40, 18];
@@ -1534,16 +1638,23 @@ export function exportRefundProtectCurrencySummaryToPDF(params: {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(14);
   doc.text(
-    isEn
-      ? "ASKY AIRLINES - REFUND PROTECT CURRENCY BREAKDOWN"
-      : "ASKY AIRLINES - VENTILATION PAR DEVISE REFUND PROTECT",
+    sanitizePdfText(
+      isEn
+        ? "ASKY AIRLINES - REFUND PROTECT CURRENCY BREAKDOWN"
+        : "ASKY AIRLINES - VENTILATION PAR DEVISE REFUND PROTECT"
+    ),
     14,
     14
   );
 
   doc.setFontSize(9);
   doc.setFont("helvetica", "normal");
-  doc.text(`${isEn ? "Period" : "Période"} : ${scopeLabel}`, 283, 14, { align: "right" });
+  doc.text(
+    sanitizePdfText(`${isEn ? "Period" : "Période"} : ${scopeLabel}`),
+    283,
+    14,
+    { align: "right" }
+  );
 
   let totalEmds = 0;
   let totalConvertedGross = 0;
@@ -1557,10 +1668,10 @@ export function exportRefundProtectCurrencySummaryToPDF(params: {
     return [
       ct.currency,
       ct.count,
-      ct.gross.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-      ct.company.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-      ct.parent.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-      `${equivGross.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${displayCurrency}`,
+      formatCleanNumber(ct.gross, locale, 0, 2),
+      formatCleanNumber(ct.company, locale, 0, 2),
+      formatCleanNumber(ct.parent, locale, 0, 2),
+      `${formatCleanNumber(equivGross, locale, 0, 2)} ${displayCurrency}`,
     ];
   });
 
@@ -1571,13 +1682,13 @@ export function exportRefundProtectCurrencySummaryToPDF(params: {
   tableRows.push([
     isEn ? "TOTALS" : "TOTAUX",
     totalEmds,
-    `${totalConvertedGross.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${displayCurrency}`,
-    `${totalConvertedAsky.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${displayCurrency}`,
-    `${totalConvertedRef.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${displayCurrency}`,
-    `${totalConvertedGross.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${displayCurrency}`,
+    `${formatCleanNumber(totalConvertedGross, locale, 0, 2)} ${displayCurrency}`,
+    `${formatCleanNumber(totalConvertedAsky, locale, 0, 2)} ${displayCurrency}`,
+    `${formatCleanNumber(totalConvertedRef, locale, 0, 2)} ${displayCurrency}`,
+    `${formatCleanNumber(totalConvertedGross, locale, 0, 2)} ${displayCurrency}`,
   ]);
 
-  autoTableImport(doc, {
+  pdfAutoTable(doc, {
     startY: 30,
     head: [[
       isEn ? "Currency" : "Devise",
@@ -1646,9 +1757,9 @@ export function exportRefundProtectCurrencySummaryToPDF(params: {
           r.emdNumber,
           r.emdCreateDate,
           r.currency,
-          r.chargeAmount.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-          (r.chargeAmount * shares.askySharePct).toLocaleString("en-US", { maximumFractionDigits: 2 }),
-          (r.chargeAmount * shares.refundProtectSharePct).toLocaleString("en-US", { maximumFractionDigits: 2 }),
+          formatCleanNumber(r.chargeAmount, locale, 0, 2),
+          formatCleanNumber(r.chargeAmount * shares.askySharePct, locale, 0, 2),
+          formatCleanNumber(r.chargeAmount * shares.refundProtectSharePct, locale, 0, 2),
         ];
       });
 
@@ -1660,9 +1771,9 @@ export function exportRefundProtectCurrencySummaryToPDF(params: {
         `${sortedGroup.length} EMD(s)`,
         "",
         cur,
-        curGross.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-        curAsky.toLocaleString("en-US", { maximumFractionDigits: 2 }),
-        curRef.toLocaleString("en-US", { maximumFractionDigits: 2 }),
+        formatCleanNumber(curGross, locale, 0, 2),
+        formatCleanNumber(curAsky, locale, 0, 2),
+        formatCleanNumber(curRef, locale, 0, 2),
       ]);
 
       const lastY =
@@ -1677,12 +1788,14 @@ export function exportRefundProtectCurrencySummaryToPDF(params: {
       doc.setFont("helvetica", "bold");
       doc.setFontSize(10.5);
       doc.text(
-        `${isEn ? "Currency Details" : "Détails Devise"} : ${cur} (${sortedGroup.length} EMD)`,
+        sanitizePdfText(
+          `${isEn ? "Currency Details" : "Détails Devise"} : ${cur} (${sortedGroup.length} EMD)`
+        ),
         14,
         nextY
       );
 
-      autoTableImport(doc, {
+      pdfAutoTable(doc, {
         startY: nextY + 3,
         head: [[
           "PNR",

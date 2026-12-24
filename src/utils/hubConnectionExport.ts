@@ -1340,6 +1340,11 @@ export function exportHubConnectionMatrixToPDF(
       valign: "middle",
     },
     columnStyles,
+    didParseCell: (data) => {
+      if (Array.isArray(data.cell.text)) {
+        data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+      }
+    },
   });
 
   const pdfModeTag = matrix.mode === "FORECAST" ? "PREVISIONNEL" : "REEL";

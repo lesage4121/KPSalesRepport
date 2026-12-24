@@ -9,6 +9,7 @@ import { FileDown, FileSpreadsheet, Maximize2, X } from "lucide-react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
+import { sanitizePdfText } from "../../utils/emdPdfExport";
 
 interface ExpandableChartCardProps {
   title: React.ReactNode;
@@ -35,6 +36,31 @@ function sanitizeExportSlug(raw: string): string {
     .replace(/^_+|_+$/g, "")
     .slice(0, 60);
   return cleaned || "tableau";
+}
+
+function cloneAndSanitizeTableForPdf(tbl: HTMLTableElement): HTMLTableElement {
+  const cloned = tbl.cloneNode(true) as HTMLTableElement;
+  const walker = document.createTreeWalker(cloned, NodeFilter.SHOW_TEXT);
+  let node: Node | null = walker.nextNode();
+  while (node) {
+    if (node.nodeValue) {
+      node.nodeValue = sanitizePdfText(node.nodeValue);
+    }
+    node = walker.nextNode();
+  }
+  return cloned;
+}
+
+function sanitizeWorksheetUnicodeSpaces(ws: XLSX.WorkSheet): void {
+  Object.keys(ws).forEach((key) => {
+    if (key.startsWith("!")) return;
+    const cell = ws[key] as XLSX.CellObject | undefined;
+    if (!cell || cell.t !== "s" || typeof cell.v !== "string") return;
+    cell.v = cell.v.replace(/[\u202F\u00A0]/g, " ");
+    if (typeof cell.w === "string") {
+      cell.w = cell.w.replace(/[\u202F\u00A0]/g, " ");
+    }
+  });
 }
 
 /**
@@ -102,7 +128,9 @@ export const ExpandableChartCard: React.FC<ExpandableChartCardProps> = ({
 
     const wb = XLSX.utils.book_new();
     tables.forEach((tbl, idx) => {
-      const ws = XLSX.utils.table_to_sheet(tbl);
+      const sanitizedTbl = cloneAndSanitizeTableForPdf(tbl);
+      const ws = XLSX.utils.table_to_sheet(sanitizedTbl);
+      sanitizeWorksheetUnicodeSpaces(ws);
       const sheetName = `Tableau ${idx + 1}`.slice(0, 31);
       XLSX.utils.book_append_sheet(wb, ws, sheetName);
     });
@@ -125,13 +153,14 @@ export const ExpandableChartCard: React.FC<ExpandableChartCardProps> = ({
 
     doc.setFontSize(13);
     doc.setTextColor(76, 40, 18);
-    doc.text(baseTitle, 14, 14);
+    doc.text(sanitizePdfText(baseTitle), 14, 14);
 
     tables.forEach((tbl, idx) => {
       const prevFinalY = (doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY;
       const startY = idx === 0 ? 20 : (prevFinalY ? prevFinalY + 10 : 20);
+      const sanitizedTbl = cloneAndSanitizeTableForPdf(tbl);
       autoTable(doc, {
-        html: tbl,
+        html: sanitizedTbl,
         startY,
         theme: "grid",
         styles: {
@@ -146,6 +175,11 @@ export const ExpandableChartCard: React.FC<ExpandableChartCardProps> = ({
         },
         alternateRowStyles: {
           fillColor: [250, 247, 242],
+        },
+        didParseCell: (data) => {
+          if (Array.isArray(data.cell.text)) {
+            data.cell.text = data.cell.text.map((line) => sanitizePdfText(line));
+          }
         },
       });
     });
